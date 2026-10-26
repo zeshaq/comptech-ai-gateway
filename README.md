@@ -1,3 +1,14 @@
+# Comptech AI Gateway
+
+**Comptech AI Gateway** is CompTech's OpenAI-compatible LLM gateway and admin UI, a lightly rebranded fork of
+[LiteLLM](https://github.com/BerriAI/litellm) by BerriAI. It is distributed under the original MIT license
+(see [LICENSE](LICENSE) and [NOTICE](NOTICE)). API paths, environment variables and Python modules are unchanged,
+so upstream docs at https://docs.litellm.ai apply. Branding changes are listed in [BRANDING.md](BRANDING.md).
+
+---
+
+_Upstream README follows._
+
 <h1 align="center">
         🚅 LiteLLM
     </h1>

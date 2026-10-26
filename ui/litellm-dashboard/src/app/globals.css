@@ -1064,3 +1064,28 @@
     -webkit-text-fill-color: currentColor;
   }
 }
+
+/* ===== Comptech AI Gateway branding (see BRANDING.md) ===== */
+:root {
+  --brand-navy: #0c0c1e;
+  --brand-mint: #01da8c;
+  --primary: var(--brand-navy);
+  --primary-foreground: #ffffff;
+  --ring: var(--brand-mint);
+  --sidebar-primary: var(--brand-navy);
+  --sidebar-primary-foreground: #ffffff;
+}
+.dark {
+  --background: var(--brand-navy);
+  --card: #14142b;
+  --popover: #1a1a36;
+  --primary: var(--brand-mint);
+  --primary-foreground: var(--brand-navy);
+  --ring: var(--brand-mint);
+  --sidebar: var(--brand-navy);
+  --sidebar-primary: var(--brand-mint);
+  --sidebar-primary-foreground: var(--brand-navy);
+}
+h1, h2, h3, h4 {
+  font-family: var(--font-poppins), var(--font-inter), ui-sans-serif, system-ui, sans-serif;
+}

@@ -1,0 +1,8 @@
+Comptech AI Gateway
+Copyright (c) 2026 CompTech
+
+This product is a fork of LiteLLM (https://github.com/BerriAI/litellm),
+Copyright (c) 2023 Berri AI, licensed under the MIT License (see LICENSE).
+The MIT license and copyright notice in LICENSE are retained unmodified.
+Content under enterprise/ is upstream's and remains under its own license
+(enterprise/LICENSE.md); it has not been modified.

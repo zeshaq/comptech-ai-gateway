@@ -1175,7 +1175,7 @@ custom_swagger_message: Final = (
 )
 
 ### CUSTOM BRANDING [ENTERPRISE FEATURE] ###
-title: Final = os.getenv("DOCS_TITLE", "LiteLLM API") if premium_user else "LiteLLM API"
+title: Final = os.getenv("DOCS_TITLE", "Comptech AI Gateway API") if premium_user else "Comptech AI Gateway API"
 
 _title: Final = title
 _description: Final = (

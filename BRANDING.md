@@ -25,3 +25,7 @@ deep in-app help strings that mention LiteLLM.
 ## Rebuilding the UI
 `cd ui/litellm-dashboard && npm ci && npm run build` (needs Node >= 24.14), then copy `out/` to
 `litellm/proxy/_experimental/out/` (the upstream `build_ui.sh` does this) before building the image.
+
+## CI: OpenShift Pipelines
+
+- `deploy/pipelines/` (namespace, Pipeline `comptech-ai-gateway-build`, PipelineRun template, README): Tekton build of the root Dockerfile on `ocp`, pushing to `quay.apps.ocp.comptech-lab.com/zahid/comptech-ai-gateway`.

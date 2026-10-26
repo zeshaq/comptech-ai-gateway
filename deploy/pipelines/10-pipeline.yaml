@@ -1,0 +1,77 @@
+# Comptech AI Gateway image build: git-clone -> buildah (root Dockerfile) -> Quay.
+# Secrets (not in git): github-deploy-key (ssh-directory workspace) and quay-push
+# (dockerconfigjson, linked to SA "pipeline"). See README.md here.
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: comptech-ai-gateway-build
+  namespace: comptech-ai-gateway-ci
+spec:
+  params:
+    - name: git-url
+      default: git@github.com:zeshaq/comptech-ai-gateway.git
+    - name: git-revision
+      default: main
+    - name: image
+      default: quay.apps.ocp.comptech-lab.com/zahid/comptech-ai-gateway
+  workspaces:
+    - name: source
+    - name: ssh-creds
+    - name: dockerconfig
+  tasks:
+    - name: clone
+      taskRef:
+        resolver: cluster
+        params:
+          - {name: kind, value: task}
+          - {name: name, value: git-clone}
+          - {name: namespace, value: openshift-pipelines}
+      params:
+        - {name: URL, value: $(params.git-url)}
+        - {name: REVISION, value: $(params.git-revision)}
+        - {name: DEPTH, value: "1"}
+      workspaces:
+        - {name: output, workspace: source}
+        - {name: ssh-directory, workspace: ssh-creds}
+    - name: build-push
+      runAfter: [clone]
+      taskRef:
+        resolver: cluster
+        params:
+          - {name: kind, value: task}
+          - {name: name, value: buildah}
+          - {name: namespace, value: openshift-pipelines}
+      params:
+        - name: IMAGE
+          value: $(params.image):$(tasks.clone.results.COMMIT)
+        - {name: DOCKERFILE, value: ./Dockerfile}
+        - {name: CONTEXT, value: .}
+        - name: BUILD_EXTRA_ARGS
+          value: "--jobs=1"
+      workspaces:
+        - {name: source, workspace: source}
+        - {name: dockerconfig, workspace: dockerconfig}
+    - name: tag-short-and-latest
+      runAfter: [build-push]
+      params:
+        - {name: image, value: $(params.image)}
+        - {name: commit, value: $(tasks.clone.results.COMMIT)}
+        - {name: digest, value: $(tasks.build-push.results.IMAGE_DIGEST)}
+      workspaces:
+        - {name: dockerconfig, workspace: dockerconfig}
+      taskSpec:
+        params: [{name: image}, {name: commit}, {name: digest}]
+        workspaces: [{name: dockerconfig}]
+        steps:
+          - name: skopeo-tag
+            image: registry.redhat.io/rhel9/skopeo:latest
+            computeResources:
+              requests: {cpu: 100m, memory: 128Mi}
+            script: |
+              set -e
+              SHORT=$(echo "$(params.commit)" | cut -c1-10)
+              SRC="docker://$(params.image)@$(params.digest)"
+              AUTH="--authfile $(workspaces.dockerconfig.path)/.dockerconfigjson"
+              skopeo copy $AUTH --all "$SRC" "docker://$(params.image):$SHORT"
+              skopeo copy $AUTH --all "$SRC" "docker://$(params.image):latest"
+              echo "pushed $(params.image):$SHORT and :latest @ $(params.digest)"

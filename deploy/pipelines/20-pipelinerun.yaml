@@ -1,0 +1,37 @@
+# Create with: oc create -f 20-pipelinerun.yaml
+apiVersion: tekton.dev/v1
+kind: PipelineRun
+metadata:
+  generateName: comptech-ai-gateway-build-
+  namespace: comptech-ai-gateway-ci
+spec:
+  pipelineRef:
+    name: comptech-ai-gateway-build
+  taskRunTemplate:
+    serviceAccountName: pipeline
+    podTemplate:
+      affinity:
+        nodeAffinity:   # keep builds off GPU nodes
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: node-role.kubernetes.io/gpu
+                    operator: DoesNotExist
+                  - key: node-role.kubernetes.io/master
+                    operator: DoesNotExist
+  timeouts:
+    pipeline: 2h
+  workspaces:
+    - name: source
+      volumeClaimTemplate:
+        spec:
+          accessModes: [ReadWriteOnce]
+          resources:
+            requests:
+              storage: 20Gi
+    - name: ssh-creds
+      secret:
+        secretName: github-deploy-key
+    - name: dockerconfig
+      secret:
+        secretName: quay-push

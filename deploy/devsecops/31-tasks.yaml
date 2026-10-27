@@ -33,7 +33,7 @@ spec:
       script: |
         #!/bin/sh
         set -e
-        export ROX_API_TOKEN=$(cat /rox/ROX_API_TOKEN) E=$(cat /rox/ROX_CENTRAL_ENDPOINT)
+        export GRPC_ENFORCE_ALPN_ENABLED=false ROX_API_TOKEN=$(cat /rox/ROX_API_TOKEN) E=$(cat /rox/ROX_CENTRAL_ENDPOINT)
         curl -sfk -H "Authorization: Bearer $ROX_API_TOKEN" -o /tmp/roxctl "https://$E/api/cli/download/roxctl-linux" && chmod +x /tmp/roxctl
         R=$(workspaces.source.path)/reports/$(params.label)
         /tmp/roxctl -e "$E" image scan --image "$(params.ref)" --force -o json > $R/rhacs-scan.json || true
@@ -44,11 +44,11 @@ spec:
         # Gate 2: fixable CRITICAL CVEs not in the allowlist
         ALLOW=$(workspaces.source.path)/src/deploy/devsecops/cve-allowlist.txt
         microdnf -q -y install jq >/dev/null 2>&1
-        jq -r '.result.vulnerabilities[]? | select(.componentVulnerabilitySeverity=="CRITICAL_VULNERABILITY_SEVERITY" or .cveSeverity=="CRITICAL") | select((.componentVulnerabilityFixedBy // .fixedBy // "")!="") | .cveId // .cve' $R/rhacs-scan.json 2>/dev/null | sort -u > /tmp/crit
+        jq -r '.result.vulnerabilities[]? | select(.cveSeverity=="CRITICAL") | select((.componentFixedVersion // "")!="") | .cveId' $R/rhacs-scan.json 2>/dev/null | sort -u > /tmp/crit
         grep -v '^#' $ALLOW 2>/dev/null | awk '{print $1}' | sort -u > /tmp/allow
         comm -23 /tmp/crit /tmp/allow > /tmp/block
-        C=$(jq '[.result.vulnerabilities[]? | select(.cveSeverity=="CRITICAL" or .componentVulnerabilitySeverity=="CRITICAL_VULNERABILITY_SEVERITY")] | length' $R/rhacs-scan.json 2>/dev/null)
-        H=$(jq '[.result.vulnerabilities[]? | select(.cveSeverity=="IMPORTANT" or .componentVulnerabilitySeverity=="IMPORTANT_VULNERABILITY_SEVERITY")] | length' $R/rhacs-scan.json 2>/dev/null)
+        C=$(jq -r '.result.summary.CRITICAL // 0' $R/rhacs-scan.json)
+        H=$(jq -r '.result.summary.IMPORTANT // 0' $R/rhacs-scan.json)
         printf 'critical=%s important=%s fixable-critical-not-allowlisted=%s policy-check-rc=%s' "$C" "$H" "$(wc -l < /tmp/block)" "$CHECK" | tee $(results.rhacs-summary.path); echo
         [ -s /tmp/block ] && { echo "BLOCKING CVEs:"; cat /tmp/block; }
         [ "$CHECK" = 0 ] && [ ! -s /tmp/block ]

@@ -1,6 +1,7 @@
 # Comptech AI Gateway CD: clone -> (skip CD bump commits) -> buildah -> smoke test the
-# built digest -> tag :<sha10> and :latest -> commit digest into deploy/openshift -> Argo CD syncs.
-# Secrets (not in git): github-deploy-key (read), github-cd-write-key (write deploy key),
+# built digest -> tag :<sha10> and :latest -> commit digest to zeshaq/comptech-ai-gateway-deploy
+# (openshift/kustomization.yaml) -> Argo CD syncs.
+# Secrets (not in git): github-deploy-key (read), github-cd-write-key (write deploy key on the -deploy repo),
 # quay-push (dockerconfigjson, linked to SA "pipeline" for mount+pull). See deploy/README.md.
 apiVersion: tekton.dev/v1
 kind: Pipeline
@@ -12,6 +13,7 @@ spec:
     - {name: git-url, default: "git@github.com:zeshaq/comptech-ai-gateway.git"}
     - {name: git-revision, default: main}
     - {name: image, default: quay.apps.ocp.comptech-lab.com/zahid/comptech-ai-gateway}
+    - {name: deploy-repo-url, default: "git@github.com:zeshaq/comptech-ai-gateway-deploy.git"}
   workspaces:
     - name: source
     - name: ssh-creds
@@ -125,7 +127,7 @@ spec:
     - name: bump-manifest
       runAfter: [tag]
       params:
-        - {name: git-url, value: $(params.git-url)}
+        - {name: git-url, value: $(params.deploy-repo-url)}
         - {name: commit, value: $(tasks.clone.results.COMMIT)}
         - {name: digest, value: $(tasks.build-push.results.IMAGE_DIGEST)}
       workspaces: [{name: ssh, workspace: ssh-write}]
@@ -146,9 +148,9 @@ spec:
               SHORT=$(echo "$(params.commit)" | cut -c1-10)
               for attempt in 1 2 3; do
                 rm -rf /tmp/repo && git clone --depth 5 --branch main "$(params.git-url)" /tmp/repo && cd /tmp/repo
-                sed -i "s|^\(    digest: \)sha256:[0-9a-f]*|\1$(params.digest)|" deploy/openshift/kustomization.yaml
+                sed -i "s|^\(    digest: \)sha256:[0-9a-f]*|\1$(params.digest)|" openshift/kustomization.yaml
                 if git diff --quiet; then echo "digest already deployed"; exit 0; fi
-                git commit -am "cd: deploy $SHORT ($(params.digest)) [skip ci]"
+                git commit -am "cd: deploy $SHORT ($(params.digest))" -m "Source: zeshaq/comptech-ai-gateway@$(params.commit)"
                 git push origin HEAD:main && exit 0
                 cd /; sleep 5
               done

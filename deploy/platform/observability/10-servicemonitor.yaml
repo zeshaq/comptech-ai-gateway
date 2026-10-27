@@ -1,0 +1,23 @@
+# /metrics requires auth (require_auth_for_metrics_endpoint defaults to true). We scrape with a
+# dedicated zero-budget virtual key (alias prometheus-scraper) synced from OpenBao.
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata: {name: litellm-metrics-token, namespace: llm-gateway}
+spec:
+  refreshInterval: 1h
+  secretStoreRef: {name: openbao, kind: SecretStore}
+  target: {name: litellm-metrics-token, creationPolicy: Owner}
+  data: [{secretKey: token, remoteRef: {key: llm-gateway/metrics, property: token}}]
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata: {name: litellm, namespace: llm-gateway}
+spec:
+  selector: {matchLabels: {app: litellm}}
+  endpoints:
+    - targetPort: 4000
+      path: /metrics/
+      interval: 30s
+      authorization:
+        type: Bearer
+        credentials: {name: litellm-metrics-token, key: token}

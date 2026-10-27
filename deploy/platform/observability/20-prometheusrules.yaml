@@ -1,0 +1,37 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata: {name: comptech-ai-gateway, namespace: llm-gateway}
+spec:
+  groups:
+    - name: comptech-ai-gateway
+      rules:
+        - alert: GatewayDown
+          expr: absent(up{namespace="llm-gateway",service="litellm"} == 1)
+          for: 3m
+          labels: {severity: critical}
+          annotations: {summary: "Comptech AI Gateway has no healthy scrape target"}
+        - alert: GatewayHighErrorRate
+          expr: sum(rate(litellm_proxy_failed_requests_metric_total{namespace="llm-gateway"}[5m])) / clamp_min(sum(rate(litellm_proxy_total_requests_metric_total{namespace="llm-gateway"}[5m])),1e-9) > 0.05
+          for: 10m
+          labels: {severity: warning}
+          annotations: {summary: "Gateway error rate > 5% for 10m"}
+        - alert: GatewayHighLatency
+          expr: histogram_quantile(0.95, sum by (le) (rate(litellm_request_total_latency_metric_bucket{namespace="llm-gateway"}[5m]))) > 30
+          for: 10m
+          labels: {severity: warning}
+          annotations: {summary: "Gateway p95 latency > 30s"}
+        - alert: GatewayPodNotReady
+          expr: kube_deployment_status_replicas_available{namespace="llm-gateway",deployment="litellm"} < kube_deployment_spec_replicas{namespace="llm-gateway",deployment="litellm"}
+          for: 5m
+          labels: {severity: warning}
+          annotations: {summary: "Gateway has unavailable replicas"}
+        - alert: GatewayDatabaseDown
+          expr: sum(kube_pod_status_ready{namespace="llm-gateway",condition="true",pod=~"litellm-pg-pg-.*"}) < 2
+          for: 3m
+          labels: {severity: critical}
+          annotations: {summary: "Fewer than 2 ready Postgres instances for the gateway"}
+        - alert: GatewayValkeyDown
+          expr: sum(kube_pod_status_ready{namespace="valkey",condition="true"}) < 2
+          for: 3m
+          labels: {severity: critical}
+          annotations: {summary: "Fewer than 2 ready Valkey pods"}

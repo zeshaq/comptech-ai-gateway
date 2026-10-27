@@ -207,13 +207,16 @@ spec:
               set -e
               # Runtime deps live in /app/.venv (Wolfi image). A fresh venv hides them, so keep
               # that site-packages on PYTHONPATH and install only test-only packages into /tmp/testdeps.
+              cd "$(workspaces.source.path)/src"
               APP_SITE=$(ls -d /app/.venv/lib/python*/site-packages | head -1)
               export PYTHONPATH="$APP_SITE${PYTHONPATH:+:$PYTHONPATH}"
-              python3 -c "import pydantic,litellm; print('runtime-ok', pydantic.__version__)"
+              # Avoid dotenv find_dotenv() crashing if cwd is missing
+              python3 -c "import os; os.chdir('/tmp'); import pydantic; print('runtime-ok', pydantic.__version__)"
               python3 -m ensurepip --upgrade >/dev/null 2>&1 || true
               python3 -m pip install -q --no-input --timeout 120 --target /tmp/testdeps \
                 pytest pytest-asyncio pytest-mock pytest-socket respx boto3 hypothesis
               export PYTHONPATH="/tmp/testdeps:$PYTHONPATH"
+              cd "$(workspaces.source.path)/src"
               python3 -m pytest -q -x -p no:cacheprovider --rootdir=. $(grep -v '^#' deploy/devsecops/unit-tests.txt)
 
     - name: smoke-upstream

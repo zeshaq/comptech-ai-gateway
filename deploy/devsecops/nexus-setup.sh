@@ -13,6 +13,7 @@ c POST /v1/repositories/npm/proxy "{\"name\":\"npm-proxy\",\"online\":true,$ST,$
 c POST /v1/repositories/npm/group "{\"name\":\"npm-group\",\"online\":true,$ST,\"group\":{\"memberNames\":[\"npm-proxy\"]}}"
 c POST /v1/repositories/apt/proxy "{\"name\":\"apt-debian-proxy\",\"online\":true,$ST,$(PX http://deb.debian.org/debian),\"apt\":{\"distribution\":\"bookworm\",\"flat\":false}}"
 c POST /v1/repositories/yum/proxy "{\"name\":\"yum-ubi9-proxy\",\"online\":true,$ST,$(PX https://cdn-ubi.redhat.com/content/public/ubi/dist/ubi9/9)}"
+c POST /v1/repositories/cargo/proxy "{\"name\":\"cargo-proxy\",\"online\":true,$ST,$(PX https://index.crates.io/)}"
 for r in dockerhub:https://registry-1.docker.io ghcr:https://ghcr.io cgr:https://cgr.dev redhat-access:https://registry.access.redhat.com; do
   n=${r%%:*}; u=${r#*:}; idx=REGISTRY; [ $n = dockerhub ] && idx=HUB
   c POST /v1/repositories/docker/proxy "{\"name\":\"docker-$n-proxy\",\"online\":true,$ST,$(PX $u),\"docker\":{\"v1Enabled\":false,\"forceBasicAuth\":false},\"dockerProxy\":{\"indexType\":\"$idx\"}}"

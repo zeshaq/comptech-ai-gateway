@@ -157,7 +157,7 @@ spec:
         - {name: IMAGE, value: "$(params.image):$(params.git-revision)-ubi"}
         - {name: DOCKERFILE, value: ./src/Dockerfile.ubi}
         - {name: CONTEXT, value: src}
-        - {name: BUILD_EXTRA_ARGS, value: "--jobs=1 --build-arg NPM_REGISTRY=$(params.nexus)/npm-group/ --build-arg PIP_INDEX_URL=$(params.nexus)/pypi-group/simple"}
+        - {name: BUILD_EXTRA_ARGS, value: "--jobs=1 --build-arg NPM_REGISTRY=$(params.nexus)/npm-group/ --build-arg PIP_INDEX_URL=$(params.nexus)/pypi-group/simple --build-arg CARGO_REGISTRY=$(params.nexus)/cargo-proxy/"}
       workspaces: [{name: source, workspace: source}, {name: dockerconfig, workspace: dockerconfig}]
 
     # ---------------------------------------------------------------- per-image gates

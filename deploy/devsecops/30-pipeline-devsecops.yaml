@@ -48,7 +48,7 @@ spec:
               rm -rf "$S"; mkdir -p "$S"; cd "$S"
               git init -q . && git config --global --add safe.directory '*'
               git remote add origin "$(echo $(params.url) | sed "s#https://#https://ci:${T}@#")"
-              git fetch -q --filter=blob:none --depth=50 origin "$(params.rev)" "+refs/heads/main:refs/remotes/origin/main"
+              git fetch -q --depth=50 origin "$(params.rev)" "+refs/heads/main:refs/remotes/origin/main"
               git checkout -q FETCH_HEAD 2>/dev/null || git checkout -q "$(params.rev)"
               git remote set-url origin "$(params.url)"
               MSG=$(git log -1 --format=%s); echo "HEAD $(git rev-parse HEAD): $MSG"
@@ -80,7 +80,7 @@ spec:
               if [ -z "$B" ] || ! git cat-file -e "$B^{commit}" 2>/dev/null || echo "$B" | grep -q '^0*$'; then RANGE="-1"; else RANGE="$B..$(params.rev)"; fi
               echo "gitleaks range: $RANGE"
               CFG=""; [ -f deploy/devsecops/gitleaks.toml ] && CFG="--config deploy/devsecops/gitleaks.toml"
-              gitleaks git $CFG --log-opts="$RANGE" --redact --no-banner -v --exit-code 1 .
+              gitleaks git $CFG --log-opts="$RANGE --" --redact --no-banner -v --exit-code 1 .
 
     - name: semgrep
       runAfter: [clone]

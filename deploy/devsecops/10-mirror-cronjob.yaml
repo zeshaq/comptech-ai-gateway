@@ -39,13 +39,13 @@ spec:
               cp /keys/id_ecdsa /tmp/id && chmod 600 /tmp/id
               export GIT_SSH_COMMAND="ssh -i /tmp/id -o UserKnownHostsFile=/keys/known_hosts -o StrictHostKeyChecking=yes"
               R=/cache/mirror.git
-              if [ ! -f $R/.complete ]; then rm -rf $R; git clone --bare --progress git@github.com:zeshaq/comptech-ai-gateway.git $R; touch $R/.complete; fi
+              if [ ! -f $R/.complete ]; then rm -rf $R; git clone --bare --depth=20 --no-tags --progress git@github.com:zeshaq/comptech-ai-gateway.git $R; touch $R/.complete; fi
               cd $R
-              git fetch --prune origin '+refs/heads/*:refs/heads/*' '+refs/tags/*:refs/tags/*'
+              git fetch --prune --no-tags origin '+refs/heads/*:refs/heads/*'   # shallow: lab->GitHub is ~40 KB/s, full history is 1.4 GB
               T=$(cat /tok/token)
               git -c http.postBuffer=524288000 push --force --prune \
                 "https://mirror:${T}@gitlab.ocp.comptech-lab.com/comptech/comptech-ai-gateway.git" \
-                '+refs/heads/*:refs/heads/*' '+refs/tags/*:refs/tags/*'
+                '+refs/heads/*:refs/heads/*'
               echo "mirrored $(git rev-parse main)"
             volumeMounts:
             - {name: cache, mountPath: /cache}

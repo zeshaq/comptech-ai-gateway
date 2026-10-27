@@ -1,7 +1,7 @@
 # Comptech AI Gateway DevSecOps pipeline (OpenShift Pipelines / Tekton), namespace comptech-devsecops.
 # Trigger: GitLab CE webhook (push to main, merge requests) -> EventListener (40-triggers.yaml).
 # Secrets (never in git; ExternalSecret-ready names, see README): gitlab-ci-token, quay-push,
-# rhacs-ci-token, github-cd-write-key (optional, only when deploy=true).
+# rhacs-ci-token. This pipeline gates and publishes; it never deploys (deploy/cd owns CD).
 apiVersion: tekton.dev/v1
 kind: Pipeline
 metadata:
@@ -16,12 +16,9 @@ spec:
     - {name: gitlab-project-id, default: "1"}
     - {name: image, default: quay.apps.ocp.comptech-lab.com/zahid/comptech-ai-gateway}
     - {name: nexus, default: "https://nexus.apps.ocp.comptech-lab.com/repository"}
-    - {name: deploy, default: "false", description: "true = bump deploy/openshift digest on GitHub (GitOps hand-off)"}
-    - {name: github-url, default: "git@github.com:zeshaq/comptech-ai-gateway.git"}
   workspaces:
     - name: source
     - name: dockerconfig
-    - {name: ssh-write, optional: true}
   results:
     - {name: image-digest, value: $(tasks.build-upstream.results.IMAGE_DIGEST)}
     - {name: image-ubi-digest, value: $(tasks.build-ubi.results.IMAGE_DIGEST)}
@@ -212,7 +209,7 @@ spec:
       taskRef: {name: smoke-test}
       params: [{name: ref, value: "$(params.image)@$(tasks.build-ubi.results.IMAGE_DIGEST)"}]
 
-    # ---------------------------------------------------------------- tag + GitOps hand-off (main only)
+    # ---------------------------------------------------------------- tag scanned images (main only)
     - name: tag
       runAfter: [gate-upstream, smoke-upstream, gate-ubi, smoke-ubi]
       when: [{input: $(params.event), operator: in, values: ["push"]}]
@@ -234,37 +231,6 @@ spec:
               skopeo copy $A --all docker://$(params.image)@$(params.d1) docker://$(params.image):$(params.short)-secure
               skopeo copy $A --all docker://$(params.image)@$(params.d2) docker://$(params.image):$(params.short)-ubi
 
-    - name: gitops-bump
-      runAfter: [tag]
-      when:
-        - {input: $(params.deploy), operator: in, values: ["true"]}
-        - {input: $(params.event), operator: in, values: ["push"]}
-      params:
-        - {name: git-url, value: $(params.github-url)}
-        - {name: short, value: $(tasks.clone.results.short)}
-        - {name: digest, value: $(tasks.build-upstream.results.IMAGE_DIGEST)}
-      workspaces: [{name: ssh, workspace: ssh-write}]
-      taskSpec:
-        params: [{name: git-url}, {name: short}, {name: digest}]
-        workspaces: [{name: ssh}]
-        steps:
-          - name: commit-push
-            image: registry.redhat.io/openshift-pipelines/pipelines-git-init-rhel9@sha256:c68bcae03c8df30c59b2940518dbdf97d21349b0a7824ffd608a884c6cbc7c4d
-            env: [{name: HOME, value: /tmp}]
-            script: |
-              #!/bin/sh
-              # Same convention as deploy/cd (bump-manifest): Argo CD syncs deploy/openshift.
-              set -e
-              mkdir -p /tmp/.ssh && cp $(workspaces.ssh.path)/* /tmp/.ssh/ && chmod 600 /tmp/.ssh/*
-              export GIT_SSH_COMMAND="ssh -i /tmp/.ssh/id_ecdsa -o UserKnownHostsFile=/tmp/.ssh/known_hosts -o IdentitiesOnly=yes"
-              git config --global user.name "Comptech DevSecOps"; git config --global user.email "devsecops@comptech-lab.com"
-              for a in 1 2 3; do
-                rm -rf /tmp/r && git clone -q --depth 5 --branch main "$(params.git-url)" /tmp/r && cd /tmp/r
-                sed -i "s|^\(    digest: \)sha256:[0-9a-f]*|\1$(params.digest)|" deploy/openshift/kustomization.yaml
-                git diff --quiet && { echo "already deployed"; exit 0; }
-                git commit -qam "cd: deploy $(params.short) ($(params.digest)) [skip ci] (devsecops-gated)"
-                git push -q origin HEAD:main && exit 0; cd /; sleep 5
-              done; exit 1
 
   finally:
     - name: report-gitlab

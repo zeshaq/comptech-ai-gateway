@@ -6,13 +6,12 @@ OpenShift Pipelines (Tekton) runs it; Quay stores images; RHACS gates them; Open
 
 ```
 GitHub zeshaq/comptech-ai-gateway (PRs/reviews here)
-  └─(CronJob */5, read-only deploy key)─> GitLab CE comptech/comptech-ai-gateway (main protected)
+  └─(CronJob */5, read-only deploy key, shallow depth 20: lab→GitHub ≈40 KB/s)─> GitLab CE comptech/comptech-ai-gateway (main protected)
         └─ webhook (Push Hook main, Merge Request Hook) ─> EventListener route devsecops-hook.apps.ocp…
               └─ PipelineRun comptech-ai-gateway-devsecops (ns comptech-devsecops)
                    clone → [gitleaks | semgrep | trivy-fs | unit-tests] → buildah ×2 (Dockerfile, Dockerfile.ubi)
                    → per image: Syft SBOM (+cosign attach) → RHACS scan+check (blocking) → Trivy image (info)
                    → smoke test (/health/liveliness, UI + Swagger title) → tag :<sha10>-secure / :<sha10>-ubi
-                   → (deploy=true) bump deploy/openshift digest on GitHub → Argo CD syncs
                    finally: commit status "devsecops" on GitLab
 Tekton Chains (cluster-wide) signs every buildah image (cosign, ECDSA P-256) + in-toto provenance → Quay.
 Builds pull through Nexus CE (npm, PyPI, Docker proxies).
@@ -78,7 +77,6 @@ like the upstream image. Production stays on the upstream image unless Zahid dec
 | `quay-push` | comptech-devsecops | .dockerconfigjson (robot zahid+citest) | `kv/ci/quay-robot` |
 | `rhacs-ci-token` | comptech-devsecops | ROX_API_TOKEN, ROX_CENTRAL_ENDPOINT (role Continuous Integration) | `kv/ci/rhacs` |
 | `signing-secrets` | openshift-pipelines | cosign.key/.password/.pub (Chains) | `kv/ci/cosign` |
-| `github-cd-write-key` | comptech-devsecops | only if deploy=true | `kv/ci/github-cd-write` |
 
 Pipelines reference secrets only by name, so switching to the External Secrets Operator is a drop-in: create an
 `ExternalSecret` per row with the same `target.name` (and `template.type: kubernetes.io/dockerconfigjson` for quay-push),
@@ -86,11 +84,14 @@ then delete the hand-made Secret. Public verification key: `cosign.pub` in this 
 
 Verify a signature: `cosign verify --key deploy/devsecops/cosign.pub --insecure-ignore-tlog quay.apps.ocp.comptech-lab.com/zahid/comptech-ai-gateway@<digest>`
 
-## GitOps hand-off
-The TriggerTemplate passes `deploy=false`, so today this pipeline gates and publishes but does not deploy; `deploy/cd`
-(poller) still owns deployment. To make the DevSecOps run the only path to prod: copy `github-cd-write-key` into
-`comptech-devsecops`, add the `ssh-write` workspace + `deploy: "true"` in `40-triggers.yaml`, and suspend `cd-git-poller`.
-Bump commits use the same `cd: deploy <sha10> (<digest>) [skip ci]` format, so neither pipeline loops.
+## Relation to CD (deploy/cd) – gate, not a second deploy path
+`deploy/cd` (poller → `comptech-ai-gateway-cd` → bump in `zeshaq/comptech-ai-gateway-deploy` → Argo CD) is the only
+deploy path. This pipeline never deploys; it publishes scanned/signed `:<sha10>-secure` and `:<sha10>-ubi` tags and a
+GitLab commit status `devsecops` (success/failed) on the same commit sha.
+**Turning it into a hard gate** (Zahid's call, small change in deploy/cd): add a first task to
+`comptech-ai-gateway-cd` that polls `GET /api/v4/projects/1/repository/commits/<sha>/statuses?name=devsecops`
+on GitLab and fails unless `success`, or have the CD bump step deploy the `-secure` digest instead of rebuilding.
+Docs-only commits: use `[skip ci]` (skips CD); `[skip devsecops]` skips this pipeline.
 
 ## Operate
 ```

@@ -32,7 +32,6 @@ spec:
           - {name: git-revision, value: $(tt.params.rev)}
           - {name: git-before, value: $(tt.params.before)}
           - {name: event, value: $(tt.params.event)}
-          - {name: deploy, value: "false"}   # flip to "true" once this replaces deploy/cd's poller
         timeouts: {pipeline: 3h}
         taskRunTemplate:
           serviceAccountName: pipeline

@@ -20,7 +20,7 @@ spec:
   jobTemplate:
     spec:
       backoffLimit: 0
-      activeDeadlineSeconds: 1500
+      activeDeadlineSeconds: 7200   # first (seed) run downloads ~80 MB at ~40 KB/s
       template:
         spec:
           restartPolicy: Never
@@ -39,7 +39,7 @@ spec:
               cp /keys/id_ecdsa /tmp/id && chmod 600 /tmp/id
               export GIT_SSH_COMMAND="ssh -i /tmp/id -o UserKnownHostsFile=/keys/known_hosts -o StrictHostKeyChecking=yes"
               R=/cache/mirror.git
-              if [ ! -f $R/.complete ]; then rm -rf $R; git clone --bare --depth=20 --no-tags --progress git@github.com:zeshaq/comptech-ai-gateway.git $R; touch $R/.complete; fi
+              if [ ! -f $R/.complete ]; then [ -e $R ] && mv $R /cache/stale.$(date +%s); rm -rf /cache/stale.* 2>/dev/null || true; git clone --bare --depth=20 --no-tags --progress git@github.com:zeshaq/comptech-ai-gateway.git $R; touch $R/.complete; fi
               cd $R
               git fetch --prune --no-tags origin '+refs/heads/*:refs/heads/*'   # shallow: lab->GitHub is ~40 KB/s, full history is 1.4 GB
               T=$(cat /tok/token)

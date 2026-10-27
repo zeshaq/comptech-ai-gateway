@@ -1,0 +1,37 @@
+# OpenShift AI NIM Account API key (Account redhat-ods-applications/odh-nim-account -> spec.apiKeySecret).
+# Keeps label opendatahub.io/managed=true. odh-nim-account-pull is NOT managed here: it is owned (controller=true) by the Account.
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: openbao-reader, namespace: redhat-ods-applications}
+---
+apiVersion: external-secrets.io/v1
+kind: SecretStore
+metadata: {name: openbao, namespace: redhat-ods-applications}
+spec:
+  provider:
+    vault:
+      server: http://openbao-active.openbao.svc:8200
+      path: secret
+      version: v2
+      auth: {kubernetes: {mountPath: kubernetes, role: eso-models, serviceAccountRef: {name: openbao-reader}}}
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata: {name: nvidia-nim-access, namespace: redhat-ods-applications}
+spec:
+  refreshInterval: 1h
+  secretStoreRef: {name: openbao, kind: SecretStore}
+  target:
+    name: nvidia-nim-access
+    creationPolicy: Owner
+    deletionPolicy: Retain
+    template:
+      type: Opaque
+      engineVersion: v2
+      metadata:
+        labels: {opendatahub.io/managed: "true"}
+      data:
+        api_key: "{{ .api_key }}"
+  data:
+    - secretKey: api_key
+      remoteRef: {key: models/rhoai-nim/nvidia-nim-access, property: api_key_b64, decodingStrategy: Base64}

@@ -1,0 +1,19 @@
+# Combined Quay + nvcr.io mirror auth used by L40s-BOT's image-mirror / download jobs.
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata: {name: lab-mirror-auth, namespace: llm-models}
+spec:
+  refreshInterval: 1h
+  secretStoreRef: {name: openbao, kind: SecretStore}
+  target:
+    name: lab-mirror-auth
+    creationPolicy: Owner
+    deletionPolicy: Retain
+    template:
+      type: kubernetes.io/dockerconfigjson
+      engineVersion: v2
+      data:
+        .dockerconfigjson: "{{ .dockerconfigjson }}"
+  data:
+    - secretKey: dockerconfigjson
+      remoteRef: {key: models/lab-mirror-auth, property: dockerconfigjson_b64, decodingStrategy: Base64}

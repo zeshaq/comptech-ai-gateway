@@ -159,7 +159,7 @@ spec:
         - {name: IMAGE, value: "$(params.image):$(params.git-revision)-ubi"}
         - {name: DOCKERFILE, value: ./src/Dockerfile.ubi}
         - {name: CONTEXT, value: src}
-        - {name: BUILD_EXTRA_ARGS, value: "--jobs=1 --build-arg NPM_REGISTRY=$(params.nexus)/npm-group/ --build-arg PIP_INDEX_URL=$(params.nexus)/pypi-group/simple --build-arg CARGO_REGISTRY=$(params.nexus)/cargo-proxy/ --build-arg UV_IMAGE=nexus-docker.apps.ocp.comptech-lab.com/astral-sh/uv:0.11.7@sha256:240fb85ab0f263ef12f492d8476aa3a2e4e1e333f7d67fbdd923d00a506a516a"}
+        - {name: BUILD_EXTRA_ARGS, value: "--jobs=1 --build-arg NPM_REGISTRY=$(params.nexus)/npm-group/ --build-arg PIP_INDEX_URL=$(params.nexus)/pypi-group/simple --build-arg CARGO_REGISTRY=$(params.nexus)/cargo-proxy/ --build-arg UBI_MIRROR=$(params.nexus)/yum-ubi9-proxy --build-arg UV_IMAGE=nexus-docker.apps.ocp.comptech-lab.com/astral-sh/uv:0.11.7@sha256:240fb85ab0f263ef12f492d8476aa3a2e4e1e333f7d67fbdd923d00a506a516a"}
       workspaces: [{name: source, workspace: source}, {name: dockerconfig, workspace: dockerconfig}]
 
     # ---------------------------------------------------------------- per-image gates

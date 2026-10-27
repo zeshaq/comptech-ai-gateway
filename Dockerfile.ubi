@@ -11,13 +11,16 @@ ARG PGBOUNCER_SHA256=afd25dd61ee6775d37b40629b87ce08736b3e6955f3057bb212e410fbf2
 ARG NPM_REGISTRY=""
 ARG PIP_INDEX_URL=""
 ARG CARGO_REGISTRY=""
+# Optional UBI RPM mirror (e.g. Nexus yum proxy of https://cdn-ubi.redhat.com/content/public/ubi/dist/ubi9/9)
+ARG UBI_MIRROR=""
 
 FROM $UV_IMAGE AS uvbin
 
 FROM $UBI_BUILD_IMAGE AS pgbouncer-builder
 ARG PGBOUNCER_VERSION
 ARG PGBOUNCER_SHA256
-RUN dnf -y install gcc make pkgconf-pkg-config libevent-devel openssl-devel && dnf clean all
+ARG UBI_MIRROR
+RUN if [ -n "$UBI_MIRROR" ]; then sed -i.orig "s#https://cdn-ubi.redhat.com/content/public/ubi/dist/ubi9/9#${UBI_MIRROR%/}#" /etc/yum.repos.d/ubi.repo; fi && dnf -y install gcc make pkgconf-pkg-config libevent-devel openssl-devel && dnf clean all && if [ -f /etc/yum.repos.d/ubi.repo.orig ]; then mv /etc/yum.repos.d/ubi.repo.orig /etc/yum.repos.d/ubi.repo; fi
 WORKDIR /build
 RUN curl -fsSL -o pgbouncer.tar.gz "https://www.pgbouncer.org/downloads/files/${PGBOUNCER_VERSION}/pgbouncer-${PGBOUNCER_VERSION}.tar.gz" && \
     echo "${PGBOUNCER_SHA256}  pgbouncer.tar.gz" | sha256sum -c - && \
@@ -39,9 +42,10 @@ RUN npm run build
 FROM $UBI_BUILD_IMAGE AS builder
 ARG PIP_INDEX_URL
 ARG CARGO_REGISTRY
+ARG UBI_MIRROR
 WORKDIR /app
-RUN dnf -y module enable nodejs:22 && \
-    dnf -y install python3.12 python3.12-devel gcc gcc-c++ rust cargo openssl-devel nodejs npm libsndfile && dnf clean all
+RUN if [ -n "$UBI_MIRROR" ]; then sed -i.orig "s#https://cdn-ubi.redhat.com/content/public/ubi/dist/ubi9/9#${UBI_MIRROR%/}#" /etc/yum.repos.d/ubi.repo; fi && dnf -y module enable nodejs:22 && \
+    dnf -y install python3.12 python3.12-devel gcc gcc-c++ rust cargo openssl-devel nodejs npm libsndfile && dnf clean all && if [ -f /etc/yum.repos.d/ubi.repo.orig ]; then mv /etc/yum.repos.d/ubi.repo.orig /etc/yum.repos.d/ubi.repo; fi
 COPY --from=uvbin /uv /usr/local/bin/uv
 # Optional crates.io mirror (e.g. Nexus cargo proxy) for the maturin/Rust build of litellm's extension
 RUN if [ -n "$CARGO_REGISTRY" ]; then mkdir -p /root/.cargo && printf '[source.crates-io]\nreplace-with = "mirror"\n[source.mirror]\nregistry = "sparse+%s"\n[net]\nretry = 10\n' "$CARGO_REGISTRY" > /root/.cargo/config.toml; fi
@@ -67,9 +71,10 @@ RUN sed -i 's/\r$//' docker/entrypoint.sh docker/prod_entrypoint.sh && chmod +x 
 
 FROM $UBI_RUNTIME_IMAGE AS runtime
 LABEL name="comptech-ai-gateway-ubi" vendor="CompTech" summary="Comptech AI Gateway (LiteLLM fork) on UBI 9"
-RUN microdnf -y module enable nodejs:22 && \
+ARG UBI_MIRROR
+RUN if [ -n "$UBI_MIRROR" ]; then sed -i.orig "s#https://cdn-ubi.redhat.com/content/public/ubi/dist/ubi9/9#${UBI_MIRROR%/}#" /etc/yum.repos.d/ubi.repo; fi && microdnf -y module enable nodejs:22 && \
     microdnf -y install bash openssl tzdata nodejs python3.12 libsndfile libevent shadow-utils && \
-    microdnf clean all
+    microdnf clean all && if [ -f /etc/yum.repos.d/ubi.repo.orig ]; then mv /etc/yum.repos.d/ubi.repo.orig /etc/yum.repos.d/ubi.repo; fi
 COPY --from=pgbouncer-builder /usr/local/bin/pgbouncer /usr/local/bin/pgbouncer
 WORKDIR /app
 ENV PATH="/app/.venv/bin:${PATH}" \

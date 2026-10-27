@@ -49,8 +49,8 @@ spec:
         jq -r '.result.vulnerabilities[]? | select(.cveSeverity=="CRITICAL") | select((.componentFixedVersion // "")!="") | .cveId' $R/rhacs-scan.json 2>/dev/null | sort -u > /tmp/crit
         grep -v '^#' $ALLOW 2>/dev/null | awk '{print $1}' | sort -u > /tmp/allow
         comm -23 /tmp/crit /tmp/allow > /tmp/block
-        C=$(jq -r '.result.summary.CRITICAL // 0' $R/rhacs-scan.json)
-        H=$(jq -r '.result.summary.IMPORTANT // 0' $R/rhacs-scan.json)
+        C=$(grep -o '"CRITICAL": *[0-9]*' $R/rhacs-scan.json | head -1 | grep -o '[0-9]*$')
+        H=$(grep -o '"IMPORTANT": *[0-9]*' $R/rhacs-scan.json | head -1 | grep -o '[0-9]*$')
         printf 'critical=%s important=%s fixable-critical-not-allowlisted=%s policy-check-rc=%s' "$C" "$H" "$(wc -l < /tmp/block)" "$CHECK" | tee $(results.rhacs-summary.path); echo
         [ -s /tmp/block ] && { echo "BLOCKING CVEs:"; cat /tmp/block; }
         [ "$CHECK" = 0 ] && [ ! -s /tmp/block ]

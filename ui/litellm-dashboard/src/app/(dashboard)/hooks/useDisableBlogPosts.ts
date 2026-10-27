@@ -1,3 +1,4 @@
+import { COMPTECH_OFFLINE } from "@/lib/comptechOffline";
 import { LOCAL_STORAGE_EVENT, getLocalStorageItem } from "@/utils/localStorageUtils";
 import { useSyncExternalStore } from "react";
 
@@ -29,5 +30,6 @@ function getSnapshot() {
 }
 
 export function useDisableBlogPosts() {
-  return useSyncExternalStore(subscribe, getSnapshot, () => false);
+  const disabled = useSyncExternalStore(subscribe, getSnapshot, () => false);
+  return COMPTECH_OFFLINE || disabled;
 }

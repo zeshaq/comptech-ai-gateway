@@ -1,3 +1,4 @@
+import { COMPTECH_OFFLINE } from "@/lib/comptechOffline";
 import { useDisableShowPrompts } from "@/app/(dashboard)/hooks/useDisableShowPrompts";
 import { buttonVariants } from "@/components/ui/button";
 import { ButtonGroup } from "@/components/ui/button-group";
@@ -24,7 +25,7 @@ const COMMUNITY_LINKS = [
 export const CommunityEngagementButtons: React.FC = () => {
   const disableShowPrompts = useDisableShowPrompts();
 
-  if (disableShowPrompts) {
+  if (COMPTECH_OFFLINE || disableShowPrompts) {
     return null;
   }
 

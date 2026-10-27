@@ -1,3 +1,4 @@
+import { COMPTECH_OFFLINE } from "@/lib/comptechOffline";
 import React, { useEffect, useState } from "react";
 import { UiLoadingSpinner } from "@/components/ui/ui-loading-spinner";
 import { cn } from "@/lib/cva.config";
@@ -79,7 +80,7 @@ const OpenAPIQuickPicker: React.FC<OpenAPIQuickPickerProps> = ({ accessToken, se
                 isSelected ? "border-primary bg-accent shadow-xs" : "border-border hover:bg-accent",
               )}
             >
-              {imgFailed ? (
+              {COMPTECH_OFFLINE || imgFailed ? (
                 <span className="flex h-7 w-7 items-center justify-center rounded-full bg-muted text-sm font-bold text-muted-foreground">
                   {api.title.charAt(0)}
                 </span>

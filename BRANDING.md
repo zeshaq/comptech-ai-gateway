@@ -29,3 +29,25 @@ deep in-app help strings that mention LiteLLM.
 ## CI: OpenShift Pipelines
 
 - `deploy/pipelines/` (namespace, Pipeline `comptech-ai-gateway-build`, PipelineRun template, README): Tekton build of the root Dockerfile on `ocp`, pushing to `quay.apps.ocp.comptech-lab.com/zahid/comptech-ai-gateway`.
+
+## Air-gapped / offline patch set
+
+Everything the proxy or UI would fetch from the internet on its own is off. Backend uses upstream switches
+(set in the deploy repo): `LITELLM_OFFLINE_MODE=true` (bundled model cost map, blog feed, release check,
+policy templates, autorouter presets, Anthropic beta headers), `LITELLM_LOCAL_MODEL_COST_MAP=true`,
+`LITELLM_LOCAL_BLOG_POSTS=true`, `LITELLM_DISABLE_LATEST_RELEASE_CHECK=true`, `LITELLM_TELEMETRY_DISABLED=true`,
+`LITELLM_DONT_SHOW_FEEDBACK_BOX=true`, `litellm_settings.telemetry: false`.
+
+UI patch, all behind `src/lib/comptechOffline.ts` (`COMPTECH_OFFLINE`, on unless built with
+`NEXT_PUBLIC_COMPTECH_OFFLINE=false`):
+
+| File | Change |
+|---|---|
+| `src/lib/comptechOffline.ts` | New flag |
+| `app/(dashboard)/hooks/useDisableBlogPosts.ts` | Hides the "Updates" (LiteLLM blog) feed |
+| `components/Navbar/CommunityEngagementButtons/...tsx` | Hides Slack/GitHub community buttons |
+| `app/chat/layout.tsx` | Drops the Fontshare (General Sans) stylesheet/preconnects; system/bundled fonts used |
+| `app/(dashboard)/mcp-servers/_components/OpenAPIQuickPicker.tsx` | Letter badges instead of cdn.simpleicons.org icons |
+
+Poppins/Inter come from `next/font/google`, which downloads them at build time and serves them from
+`/_next/static/media`, so nothing is loaded from Google at runtime. Plain doc/pricing links remain as links.

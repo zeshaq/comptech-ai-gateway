@@ -116,21 +116,23 @@ spec:
       workspaces: [{name: source, workspace: source}]
       taskSpec:
         workspaces: [{name: source}]
+        volumes: [{name: trivy-cache, persistentVolumeClaim: {claimName: trivy-cache}}]
         steps:
           - name: trivy-fs
+            volumeMounts: [{name: trivy-cache, mountPath: /trivy-cache}]
             onError: continue   # supplementary (RHACS is the primary gate); also tolerates trivy-db download failures on the thin lab link
             image: nexus-docker.apps.ocp.comptech-lab.com/aquasec/trivy:0.76.1
             workingDir: $(workspaces.source.path)/src
-            env: [{name: TRIVY_CACHE_DIR, value: $(workspaces.source.path)/.trivy}, {name: TRIVY_DB_REPOSITORY, value: "nexus-docker.apps.ocp.comptech-lab.com/aquasecurity/trivy-db:2"}, {name: HOME, value: /tmp}]
+            env: [{name: TRIVY_CACHE_DIR, value: /trivy-cache}, {name: TRIVY_DB_REPOSITORY, value: "nexus-docker.apps.ocp.comptech-lab.com/aquasecurity/trivy-db:2"}, {name: HOME, value: /tmp}]
             computeResources: {requests: {cpu: 300m, memory: 1Gi}, limits: {memory: 4Gi}}
             script: |
               #!/bin/sh
               set -e
               IGN=deploy/devsecops/trivyignore.yaml
-              trivy fs --quiet --scanners vuln,license --severity HIGH,CRITICAL --skip-dirs tests --skip-dirs enterprise \
+              timeout 900 trivy fs --quiet --scanners vuln,license --severity HIGH,CRITICAL --skip-dirs tests --skip-dirs enterprise \
                 --format table --ignorefile $IGN . | tail -80 || true
               # Gate: fixable CRITICAL vulns in lockfiles (uv.lock, package-lock.json) after allowlist
-              trivy fs --quiet --scanners vuln --severity CRITICAL --ignore-unfixed --skip-dirs tests \
+              timeout 900 trivy fs --quiet --scanners vuln --severity CRITICAL --ignore-unfixed --skip-dirs tests \
                 --ignorefile $IGN --exit-code 1 --format table .
 
     # ---------------------------------------------------------------- build (both images)

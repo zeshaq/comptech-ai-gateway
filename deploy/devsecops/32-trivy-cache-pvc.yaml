@@ -1,0 +1,8 @@
+# Shared Trivy DB cache (downloaded once; lab internet is thin)
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: trivy-cache, namespace: comptech-devsecops}
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: ontap-nas
+  resources: {requests: {storage: 5Gi}}

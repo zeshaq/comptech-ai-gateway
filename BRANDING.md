@@ -47,6 +47,7 @@ UI patch, all behind `src/lib/comptechOffline.ts` (`COMPTECH_OFFLINE`, on unless
 | `app/(dashboard)/hooks/useDisableBlogPosts.ts` | Hides the "Updates" (LiteLLM blog) feed |
 | `components/Navbar/CommunityEngagementButtons/...tsx` | Hides Slack/GitHub community buttons |
 | `app/chat/layout.tsx` | Drops the Fontshare (General Sans) stylesheet/preconnects; system/bundled fonts used |
+| `components/Navbar/ViewSwitcher.tsx` | Removes the "Moyai — Cloud Coding Agent" entry (external cloud service) from the product switcher. Chat stays: it only calls this proxy |
 | `app/(dashboard)/mcp-servers/_components/OpenAPIQuickPicker.tsx` | Letter badges instead of cdn.simpleicons.org icons |
 
 Poppins/Inter come from `next/font/google`, which downloads them at build time and serves them from

@@ -13,6 +13,7 @@ import { usePluginMode } from "@/contexts/PluginModeContext";
 import { useUISettings } from "@/app/(dashboard)/hooks/uiSettings/useUISettings";
 import { uiHref } from "@/utils/uiHref";
 import { cn } from "@/lib/cva.config";
+import { COMPTECH_OFFLINE } from "@/lib/comptechOffline";
 import moyaiHead from "../../../public/assets/moyai/moyai-head.svg";
 
 const GATEWAY = "ai-gateway";
@@ -147,7 +148,7 @@ export default function ViewSwitcher({ className, contentClassName }: ViewSwitch
       onClick: () => selectMode(e.key),
     })),
     chatItem,
-    {
+    ...(COMPTECH_OFFLINE ? [] : [{
       key: MOYAI,
       label: (
         <div className="flex w-full items-center justify-between gap-6 py-0.5">
@@ -162,7 +163,7 @@ export default function ViewSwitcher({ className, contentClassName }: ViewSwitch
         </div>
       ),
       onClick: () => window.location.assign(moyaiUrl ?? uiHref(MOYAI)),
-    },
+    }]),
   ];
 
   return (

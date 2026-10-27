@@ -1,0 +1,79 @@
+# Git poller: GitHub can't call into the lab, so every 5 min a CronJob checks main's HEAD
+# and starts the CD PipelineRun once per new commit (label cd.comptech-lab.com/sha).
+# Needs the ConfigMap cd-pipelinerun-template (from 20-pipelinerun-cd.yaml), see deploy/README.md.
+# Suspend:  oc -n comptech-ai-gateway-ci patch cronjob cd-git-poller -p '{"spec":{"suspend":true}}'
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: cd-poller, namespace: comptech-ai-gateway-ci}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: cd-poller, namespace: comptech-ai-gateway-ci}
+rules:
+  - apiGroups: [tekton.dev]
+    resources: [pipelineruns]
+    verbs: [get, list, create]
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: cd-poller, namespace: comptech-ai-gateway-ci}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: cd-poller}
+subjects: [{kind: ServiceAccount, name: cd-poller, namespace: comptech-ai-gateway-ci}]
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: cd-git-poller, namespace: comptech-ai-gateway-ci}
+spec:
+  schedule: "*/5 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      ttlSecondsAfterFinished: 3600
+      template:
+        spec:
+          serviceAccountName: cd-poller
+          restartPolicy: Never
+          affinity:
+            nodeAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                nodeSelectorTerms:
+                  - matchExpressions:
+                      - {key: node-role.kubernetes.io/gpu, operator: DoesNotExist}
+          initContainers:
+            - name: ls-remote
+              image: registry.redhat.io/openshift-pipelines/pipelines-git-init-rhel9@sha256:c68bcae03c8df30c59b2940518dbdf97d21349b0a7824ffd608a884c6cbc7c4d
+              env: [{name: HOME, value: /tmp}]
+              command: [sh, -c]
+              args:
+                - |
+                  set -e
+                  mkdir -p /tmp/.ssh && cp /ssh/* /tmp/.ssh/ && chmod 600 /tmp/.ssh/*
+                  GIT_SSH_COMMAND="ssh -i /tmp/.ssh/id_ecdsa -o UserKnownHostsFile=/tmp/.ssh/known_hosts" \
+                    git ls-remote git@github.com:zeshaq/comptech-ai-gateway.git refs/heads/main | cut -c1-10 > /work/sha
+                  echo "main=$(cat /work/sha)"
+              volumeMounts:
+                - {name: ssh, mountPath: /ssh, readOnly: true}
+                - {name: work, mountPath: /work}
+              resources: {requests: {cpu: 10m, memory: 32Mi}}
+          containers:
+            - name: trigger
+              image: image-registry.openshift-image-registry.svc:5000/openshift/cli:latest
+              command: [bash, -c]
+              args:
+                - |
+                  set -e
+                  SHA=$(cat /work/sha); [ -n "$SHA" ] || exit 1
+                  if [ -n "$(oc get pipelinerun -l cd.comptech-lab.com/sha=$SHA -o name)" ]; then echo "$SHA already handled"; exit 0; fi
+                  oc get cm cd-pipelinerun-template -o jsonpath='{.data.pipelinerun\.yaml}' \
+                    | oc label -f - --local -o yaml cd.comptech-lab.com/sha=$SHA | oc create -f -
+              volumeMounts: [{name: work, mountPath: /work}]
+              resources: {requests: {cpu: 10m, memory: 64Mi}}
+          volumes:
+            - {name: ssh, secret: {secretName: github-deploy-key}}
+            - {name: work, emptyDir: {}}

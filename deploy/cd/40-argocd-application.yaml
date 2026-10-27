@@ -1,0 +1,20 @@
+# Argo CD (OpenShift GitOps default instance) syncs deploy/openshift on main into llm-gateway.
+# Requires: namespace llm-gateway labelled argocd.argoproj.io/managed-by=openshift-gitops and
+# the repo secret repo-comptech-ai-gateway in openshift-gitops (read-only deploy key). See deploy/README.md.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: comptech-ai-gateway
+  namespace: openshift-gitops
+spec:
+  project: default
+  source:
+    repoURL: git@github.com:zeshaq/comptech-ai-gateway.git
+    targetRevision: main
+    path: deploy/openshift
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: llm-gateway
+  syncPolicy:
+    automated: {prune: false, selfHeal: true}
+    syncOptions: [ApplyOutOfSyncOnly=true]

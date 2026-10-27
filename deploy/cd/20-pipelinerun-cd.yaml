@@ -1,0 +1,30 @@
+# Manual trigger: oc create -f deploy/cd/20-pipelinerun-cd.yaml   (the poller creates the same thing)
+apiVersion: tekton.dev/v1
+kind: PipelineRun
+metadata:
+  generateName: comptech-ai-gateway-cd-
+  namespace: comptech-ai-gateway-ci
+  labels: {app.kubernetes.io/part-of: comptech-ai-gateway-cd}
+spec:
+  pipelineRef: {name: comptech-ai-gateway-cd}
+  params: [{name: git-revision, value: main}]
+  taskRunTemplate:
+    serviceAccountName: pipeline
+    podTemplate:
+      affinity:
+        nodeAffinity:   # keep CI off GPU nodes and masters
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - {key: node-role.kubernetes.io/gpu, operator: DoesNotExist}
+                  - {key: node-role.kubernetes.io/master, operator: DoesNotExist}
+  timeouts: {pipeline: 2h}
+  workspaces:
+    - name: source
+      volumeClaimTemplate:
+        spec:
+          accessModes: [ReadWriteOnce]
+          resources: {requests: {storage: 20Gi}}
+    - {name: ssh-creds, secret: {secretName: github-deploy-key}}
+    - {name: ssh-write, secret: {secretName: github-cd-write-key}}
+    - {name: dockerconfig, secret: {secretName: quay-push}}

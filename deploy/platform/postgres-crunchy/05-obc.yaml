@@ -1,0 +1,7 @@
+# S3 bucket for pgBackRest on ODF (Ceph RGW)
+apiVersion: objectbucket.io/v1alpha1
+kind: ObjectBucketClaim
+metadata: {name: litellm-pgbackrest, namespace: llm-gateway}
+spec:
+  generateBucketName: litellm-pgbackrest
+  storageClassName: ocs-storagecluster-ceph-rgw

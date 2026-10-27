@@ -1,0 +1,13 @@
+# Red Hat ESO ships deny-all policies; allow the main controller to reach OpenBao.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: allow-egress-to-openbao, namespace: external-secrets}
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: external-secrets}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: openbao}
+      ports: [{port: 8200, protocol: TCP}]

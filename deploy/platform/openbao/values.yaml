@@ -1,0 +1,60 @@
+global:
+  openshift: true
+injector:
+  enabled: false
+server:
+  image:
+    registry: quay.io
+    repository: openbao/openbao
+  resources:
+    requests: {cpu: 100m, memory: 256Mi}
+    limits: {memory: 512Mi}
+  affinity: |
+    podAntiAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: openbao
+              component: server
+          topologyKey: kubernetes.io/hostname
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+          - matchExpressions:
+              - key: node-role.kubernetes.io/gpu
+                operator: DoesNotExist
+  dataStorage:
+    enabled: true
+    size: 5Gi
+    storageClass: ocs-storagecluster-ceph-rbd
+  auditStorage:
+    enabled: true
+    size: 5Gi
+    storageClass: ocs-storagecluster-ceph-rbd
+  ha:
+    enabled: true
+    replicas: 3
+    raft:
+      enabled: true
+      setNodeId: true
+      config: |
+        ui = true
+        listener "tcp" {
+          tls_disable = 1
+          address = "[::]:8200"
+          cluster_address = "[::]:8201"
+        }
+        storage "raft" {
+          path = "/openbao/data"
+          retry_join { leader_api_addr = "http://openbao-0.openbao-internal:8200" }
+          retry_join { leader_api_addr = "http://openbao-1.openbao-internal:8200" }
+          retry_join { leader_api_addr = "http://openbao-2.openbao-internal:8200" }
+        }
+        service_registration "kubernetes" {}
+  route:
+    enabled: true
+    host: openbao.apps.ocp.comptech-lab.com
+    tls:
+      termination: edge
+ui:
+  enabled: true

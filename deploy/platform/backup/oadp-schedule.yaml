@@ -1,0 +1,12 @@
+# Daily OADP (Velero) backup of the gateway platform namespaces to the existing BSL dpa-1.
+# Databases are additionally backed up consistently by pgBackRest (Crunchy) to ODF S3.
+apiVersion: velero.io/v1
+kind: Schedule
+metadata: {name: comptech-ai-gateway-daily, namespace: openshift-adp}
+spec:
+  schedule: "0 20 * * *"   # 20:00 UTC = 02:00 Asia/Dhaka
+  template:
+    includedNamespaces: [llm-gateway, openbao, langfuse, valkey, comptech-otel]
+    storageLocation: dpa-1
+    ttl: 168h0m0s
+    snapshotMoveData: false

@@ -7,7 +7,7 @@ Palette: navy `#0C0C1E`, mint `#01DA8C`. Fonts: Poppins (headings), Inter (body)
 
 | File | Change |
 |---|---|
-| `ui/litellm-dashboard/src/app/layout.tsx` | Page title/description; load Poppins + Inter via `next/font` |
+| `ui/litellm-dashboard/src/app/layout.tsx` | Page title/description; load Poppins + Inter self-hosted via `next/font/local` (`src/app/fonts/*.woff2`, OFL; offline-safe builds) |
 | `ui/litellm-dashboard/src/app/globals.css` | One appended block overriding theme tokens (primary, ring, sidebar, dark bg) + heading font |
 | `ui/litellm-dashboard/src/app/login/LoginPage.tsx` | Login heading and copy say "Comptech AI Gateway" |
 | `ui/litellm-dashboard/src/components/navbar.tsx` | Logo alt text and tooltip |

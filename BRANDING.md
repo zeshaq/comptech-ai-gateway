@@ -78,3 +78,6 @@ The MIT notice (LICENSE/NOTICE) stays in the repo; it is not linked from the UI.
   another origin, blocks `window.open` to other origins, and rewrites visible "LiteLLM" (text, title, placeholder,
   aria-label, alt, document title) to "Comptech AI Gateway". `<code>`/`<pre>`/inputs are left alone so code samples
   stay correct.
+- **Branded 404** (`app/not-found.tsx`): unknown URLs (e.g. `/ui/settings`, which is only a sidebar group, not a
+  page) show the Comptech navbar logo (32px), "Page not found", and links to Home / Router Settings instead of the
+  bare Next.js 404. Logo only when `COMPTECH_OFFLINE`.

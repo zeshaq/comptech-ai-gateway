@@ -1,0 +1,36 @@
+# Crunchy PostgresCluster for Langfuse (needs a Crunchy Data subscription for production use).
+apiVersion: postgres-operator.crunchydata.com/v1beta1
+kind: PostgresCluster
+metadata: {name: langfuse-pg, namespace: langfuse}
+spec:
+  postgresVersion: 16
+  instances:
+    - name: pg
+      replicas: 2
+      dataVolumeClaimSpec:
+        storageClassName: ocs-storagecluster-ceph-rbd
+        accessModes: [ReadWriteOnce]
+        resources: {requests: {storage: 20Gi}}
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms: [{matchExpressions: [{key: node-role.kubernetes.io/gpu, operator: DoesNotExist}]}]
+  users:
+    - name: langfuse
+      databases: [langfuse]
+  backups:
+    pgbackrest:
+      configuration: [{secret: {name: langfuse-pgbackrest-s3}}]
+      global:
+        repo1-retention-full: "7"
+        repo1-retention-full-type: count
+        repo1-path: /pgbackrest/langfuse-pg/repo1
+        repo1-storage-verify-tls: "n"
+        repo1-s3-uri-style: path
+      repos:
+        - name: repo1
+          schedules: {full: "30 1 * * 0", differential: "30 1 * * 1-6"}
+          s3:
+            bucket: BUCKET_PLACEHOLDER
+            endpoint: rook-ceph-rgw-ocs-storagecluster-cephobjectstore.openshift-storage.svc:443
+            region: us-east-1

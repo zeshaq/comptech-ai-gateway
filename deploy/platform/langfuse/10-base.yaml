@@ -1,0 +1,99 @@
+# Langfuse dependencies in namespace langfuse: secrets from OpenBao, S3 buckets on ODF RGW,
+# Crunchy Postgres (2 instances + pgBackRest to S3), single-node ClickHouse.
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: openbao-reader, namespace: langfuse}
+---
+apiVersion: external-secrets.io/v1
+kind: SecretStore
+metadata: {name: openbao, namespace: langfuse}
+spec:
+  provider:
+    vault:
+      server: http://openbao-active.openbao.svc:8200
+      path: secret
+      version: v2
+      auth: {kubernetes: {mountPath: kubernetes, role: eso-langfuse, serviceAccountRef: {name: openbao-reader}}}
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata: {name: langfuse-secrets, namespace: langfuse}
+spec:
+  refreshInterval: 1h
+  secretStoreRef: {name: openbao, kind: SecretStore}
+  target: {name: langfuse-secrets, creationPolicy: Owner, deletionPolicy: Retain}
+  dataFrom: [{extract: {key: langfuse/app}}]
+---
+apiVersion: objectbucket.io/v1alpha1
+kind: ObjectBucketClaim
+metadata: {name: langfuse-blob, namespace: langfuse}
+spec: {bucketName: langfuse-blob, storageClassName: ocs-storagecluster-ceph-rgw}
+---
+apiVersion: objectbucket.io/v1alpha1
+kind: ObjectBucketClaim
+metadata: {name: langfuse-pgbackrest, namespace: langfuse}
+spec: {generateBucketName: langfuse-pgbackrest, storageClassName: ocs-storagecluster-ceph-rgw}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: clickhouse-config, namespace: langfuse}
+data:
+  listen.xml: |
+    <clickhouse>
+      <listen_host>0.0.0.0</listen_host>
+      <logger><level>warning</level><console>1</console></logger>
+    </clickhouse>
+---
+apiVersion: v1
+kind: Service
+metadata: {name: clickhouse, namespace: langfuse}
+spec:
+  selector: {app: clickhouse}
+  ports: [{name: http, port: 8123}, {name: native, port: 9000}]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: clickhouse, namespace: langfuse}
+spec:
+  serviceName: clickhouse
+  replicas: 1
+  selector: {matchLabels: {app: clickhouse}}
+  template:
+    metadata: {labels: {app: clickhouse}}
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms: [{matchExpressions: [{key: node-role.kubernetes.io/gpu, operator: DoesNotExist}]}]
+      containers:
+        - name: clickhouse
+          image: docker.io/clickhouse/clickhouse-server:26.4
+          env:
+            - {name: CLICKHOUSE_USER, value: default}
+            - {name: CLICKHOUSE_PASSWORD, valueFrom: {secretKeyRef: {name: langfuse-secrets, key: CLICKHOUSE_PASSWORD}}}
+            - {name: CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT, value: "1"}
+          ports: [{containerPort: 8123}, {containerPort: 9000}]
+          readinessProbe: {httpGet: {path: /ping, port: 8123}, periodSeconds: 10}
+          resources: {requests: {cpu: 500m, memory: 2Gi}, limits: {memory: 6Gi}}
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/clickhouse}
+            - {name: usersd, mountPath: /etc/clickhouse-server/users.d}
+            - {name: configd, mountPath: /etc/clickhouse-server/config.d}
+            - {name: logs, mountPath: /var/log/clickhouse-server}
+      volumes:
+        - {name: usersd, emptyDir: {}}
+        - {name: configd, configMap: {name: clickhouse-config}}
+        - {name: logs, emptyDir: {}}
+  volumeClaimTemplates:
+    - metadata: {name: data}
+      spec: {accessModes: [ReadWriteOnce], storageClassName: ocs-storagecluster-ceph-rbd, resources: {requests: {storage: 50Gi}}}
+---
+# Valkey ACL users secret for the bundled langfuse valkey (one key per ACL username)
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata: {name: langfuse-redis-users, namespace: langfuse}
+spec:
+  refreshInterval: 1h
+  secretStoreRef: {name: openbao, kind: SecretStore}
+  target: {name: langfuse-redis-users, creationPolicy: Owner}
+  data: [{secretKey: default, remoteRef: {key: langfuse/app, property: REDIS_PASSWORD}}]

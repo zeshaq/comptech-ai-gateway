@@ -1,0 +1,125 @@
+# Valkey 8 primary + 2 replicas with Sentinel sidecars (quorum 2). Namespace: valkey.
+# Password comes from OpenBao (secret/valkey/auth -> key "password") via ExternalSecret.
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: openbao-reader, namespace: valkey}
+---
+apiVersion: external-secrets.io/v1
+kind: SecretStore
+metadata: {name: openbao, namespace: valkey}
+spec:
+  provider:
+    vault:
+      server: http://openbao-active.openbao.svc:8200
+      path: secret
+      version: v2
+      auth: {kubernetes: {mountPath: kubernetes, role: eso-valkey, serviceAccountRef: {name: openbao-reader}}}
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata: {name: valkey-auth, namespace: valkey}
+spec:
+  refreshInterval: 1h
+  secretStoreRef: {name: openbao, kind: SecretStore}
+  target: {name: valkey-auth, creationPolicy: Owner, deletionPolicy: Retain}
+  dataFrom: [{extract: {key: valkey/auth}}]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: valkey-scripts, namespace: valkey}
+data:
+  valkey.sh: |
+    set -e
+    MASTER=""
+    for i in 0 1 2; do
+      M=$(valkey-cli -h valkey-$i.valkey-headless -p 26379 --no-auth-warning sentinel get-master-addr-by-name mymaster 2>/dev/null | head -1 || true)
+      [ -n "$M" ] && MASTER=$M && break
+    done
+    [ -z "$MASTER" ] && MASTER=valkey-0.valkey-headless.valkey.svc.cluster.local
+    ME=$(hostname).valkey-headless.valkey.svc.cluster.local
+    ARGS="--port 6379 --dir /data --appendonly yes --requirepass $VALKEY_PASSWORD --masterauth $VALKEY_PASSWORD --replica-announce-ip $ME --protected-mode no"
+    case "$MASTER" in $ME|$(hostname -i)) ;; *) ARGS="$ARGS --replicaof $MASTER 6379";; esac
+    exec valkey-server $ARGS
+  sentinel.sh: |
+    set -e
+    until valkey-cli -h 127.0.0.1 -a "$VALKEY_PASSWORD" --no-auth-warning ping | grep -q PONG; do sleep 2; done
+    MASTER=""
+    for i in 0 1 2; do
+      M=$(valkey-cli -h valkey-$i.valkey-headless -p 26379 sentinel get-master-addr-by-name mymaster 2>/dev/null | head -1 || true)
+      [ -n "$M" ] && MASTER=$M && break
+    done
+    [ -z "$MASTER" ] && MASTER=valkey-0.valkey-headless.valkey.svc.cluster.local
+    ME=$(hostname).valkey-headless.valkey.svc.cluster.local
+    cat > /tmp/sentinel.conf <<CONF
+    port 26379
+    sentinel resolve-hostnames yes
+    sentinel announce-hostnames yes
+    sentinel announce-ip $ME
+    sentinel monitor mymaster $MASTER 6379 2
+    sentinel auth-pass mymaster $VALKEY_PASSWORD
+    sentinel down-after-milliseconds mymaster 5000
+    sentinel failover-timeout mymaster 30000
+    sentinel parallel-syncs mymaster 1
+    CONF
+    exec valkey-sentinel /tmp/sentinel.conf
+---
+apiVersion: v1
+kind: Service
+metadata: {name: valkey-headless, namespace: valkey}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: {app: valkey}
+  ports: [{name: valkey, port: 6379}, {name: sentinel, port: 26379}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: valkey-sentinel, namespace: valkey}
+spec:
+  selector: {app: valkey}
+  ports: [{name: sentinel, port: 26379}]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: valkey, namespace: valkey}
+spec:
+  serviceName: valkey-headless
+  replicas: 3
+  podManagementPolicy: OrderedReady
+  selector: {matchLabels: {app: valkey}}
+  template:
+    metadata: {labels: {app: valkey}}
+    spec:
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm: {topologyKey: kubernetes.io/hostname, labelSelector: {matchLabels: {app: valkey}}}
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms: [{matchExpressions: [{key: node-role.kubernetes.io/gpu, operator: DoesNotExist}]}]
+      containers:
+        - name: valkey
+          image: docker.io/valkey/valkey:8.1
+          command: [sh, /scripts/valkey.sh]
+          env: [{name: VALKEY_PASSWORD, valueFrom: {secretKeyRef: {name: valkey-auth, key: password}}}]
+          ports: [{containerPort: 6379}]
+          readinessProbe: {exec: {command: [sh, -c, 'valkey-cli -a "$VALKEY_PASSWORD" --no-auth-warning ping | grep PONG']}, periodSeconds: 5}
+          resources: {requests: {cpu: 100m, memory: 256Mi}, limits: {memory: 1Gi}}
+          volumeMounts: [{name: data, mountPath: /data}, {name: scripts, mountPath: /scripts}]
+        - name: sentinel
+          image: docker.io/valkey/valkey:8.1
+          command: [sh, /scripts/sentinel.sh]
+          env: [{name: VALKEY_PASSWORD, valueFrom: {secretKeyRef: {name: valkey-auth, key: password}}}]
+          ports: [{containerPort: 26379}]
+          resources: {requests: {cpu: 50m, memory: 64Mi}, limits: {memory: 128Mi}}
+          volumeMounts: [{name: scripts, mountPath: /scripts}]
+      volumes: [{name: scripts, configMap: {name: valkey-scripts}}]
+  volumeClaimTemplates:
+    - metadata: {name: data}
+      spec: {accessModes: [ReadWriteOnce], storageClassName: ocs-storagecluster-ceph-rbd, resources: {requests: {storage: 5Gi}}}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: {name: valkey, namespace: valkey}
+spec: {minAvailable: 2, selector: {matchLabels: {app: valkey}}}

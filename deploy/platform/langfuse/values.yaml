@@ -1,0 +1,64 @@
+# helm upgrade --install langfuse langfuse/langfuse -n langfuse -f values.yaml   (chart 2.1.6 / Langfuse 4.63.0)
+langfuse:
+  salt: {secretKeyRef: {name: langfuse-secrets, key: SALT}}
+  encryptionKey: {secretKeyRef: {name: langfuse-secrets, key: ENCRYPTION_KEY}}
+  nextauth:
+    url: https://langfuse.apps.ocp.comptech-lab.com
+    secret: {secretKeyRef: {name: langfuse-secrets, key: NEXTAUTH_SECRET}}
+  features: {telemetryEnabled: false, signUpDisabled: true}
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms: [{matchExpressions: [{key: node-role.kubernetes.io/gpu, operator: DoesNotExist}]}]
+  additionalEnv:
+    - {name: AUTH_KEYCLOAK_CLIENT_ID, value: langfuse}
+    - {name: AUTH_KEYCLOAK_ISSUER, value: https://sso.apps.ocp.comptech-lab.com/realms/comptech}
+    - {name: AUTH_KEYCLOAK_CLIENT_SECRET, valueFrom: {secretKeyRef: {name: langfuse-secrets, key: AUTH_KEYCLOAK_CLIENT_SECRET}}}
+    - {name: AUTH_KEYCLOAK_ALLOW_ACCOUNT_LINKING, value: "true"}
+    - {name: LANGFUSE_INIT_ORG_ID, value: comptech}
+    - {name: LANGFUSE_INIT_ORG_NAME, value: CompTech}
+    - {name: LANGFUSE_INIT_PROJECT_ID, value: comptech-ai-gateway}
+    - {name: LANGFUSE_INIT_PROJECT_NAME, value: Comptech AI Gateway}
+    - {name: LANGFUSE_INIT_PROJECT_PUBLIC_KEY, valueFrom: {secretKeyRef: {name: langfuse-secrets, key: LANGFUSE_INIT_PROJECT_PUBLIC_KEY}}}
+    - {name: LANGFUSE_INIT_PROJECT_SECRET_KEY, valueFrom: {secretKeyRef: {name: langfuse-secrets, key: LANGFUSE_INIT_PROJECT_SECRET_KEY}}}
+    - {name: LANGFUSE_INIT_USER_EMAIL, value: zahideshaque@gmail.com}
+    - {name: LANGFUSE_INIT_USER_NAME, value: Zahid Eshaque}
+    - {name: LANGFUSE_INIT_USER_PASSWORD, valueFrom: {secretKeyRef: {name: langfuse-secrets, key: LANGFUSE_INIT_USER_PASSWORD}}}
+postgresql:
+  deploy: false
+  host: langfuse-pg-primary.langfuse.svc
+  port: 5432
+  args: sslmode=require
+  auth:
+    username: langfuse
+    database: langfuse
+    existingSecret: langfuse-pg-pguser-langfuse
+    secretKeys: {userPasswordKey: password}
+redis:
+  deploy: true
+  auth:
+    existingSecret: langfuse-secrets
+    existingSecretPasswordKey: REDIS_PASSWORD
+    usersExistingSecret: langfuse-redis-users
+clickhouse:
+  deploy: false
+  host: clickhouse.langfuse.svc
+  auth: {username: default, existingSecret: langfuse-secrets, existingSecretKey: CLICKHOUSE_PASSWORD}
+  cluster: {enabled: false}
+s3:
+  deploy: false
+  bucket: langfuse-blob
+  region: us-east-1
+  endpoint: http://rook-ceph-rgw-ocs-storagecluster-cephobjectstore.openshift-storage.svc:80
+  forcePathStyle: true
+  accessKeyId: {secretKeyRef: {name: langfuse-blob, key: AWS_ACCESS_KEY_ID}}
+  secretAccessKey: {secretKeyRef: {name: langfuse-blob, key: AWS_SECRET_ACCESS_KEY}}
+extraManifests:
+  - apiVersion: route.openshift.io/v1
+    kind: Route
+    metadata: {name: langfuse}
+    spec:
+      host: langfuse.apps.ocp.comptech-lab.com
+      to: {kind: Service, name: langfuse-web}
+      port: {targetPort: http}
+      tls: {termination: edge, insecureEdgeTerminationPolicy: Redirect}

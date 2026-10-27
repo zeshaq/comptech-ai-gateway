@@ -1,0 +1,4 @@
+# The gateway ServiceMonitor and its scrape-token ExternalSecret live in the GitOps repo
+# zeshaq/comptech-ai-gateway-deploy (openshift/litellm.yaml + openshift/platform.yaml), owned by Argo CD.
+# /metrics requires auth (litellm.require_auth_for_metrics_endpoint defaults to true); it is scraped
+# with a dedicated zero-budget virtual key (alias "prometheus-scraper"), stored at OpenBao secret/llm-gateway/metrics.

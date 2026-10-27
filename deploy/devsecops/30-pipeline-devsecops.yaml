@@ -204,7 +204,7 @@ spec:
               #!/bin/sh
               set -e
               python3 -m venv --system-site-packages /tmp/v && . /tmp/v/bin/activate
-              pip install -q --timeout 120 pytest pytest-asyncio pytest-mock respx
+              pip install -q --timeout 120 pytest pytest-asyncio pytest-mock pytest-socket respx boto3 hypothesis
               python -m pytest -q -x -p no:cacheprovider --rootdir=. $(grep -v '^#' deploy/devsecops/unit-tests.txt)
 
     - name: smoke-upstream

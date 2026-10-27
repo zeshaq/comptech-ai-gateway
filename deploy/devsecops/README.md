@@ -9,7 +9,8 @@ GitHub zeshaq/comptech-ai-gateway (PRs/reviews here)
   └─(CronJob */5, read-only deploy key, shallow depth 20: lab→GitHub ≈40 KB/s)─> GitLab CE comptech/comptech-ai-gateway (main protected)
         └─ webhook (Push Hook main, Merge Request Hook) ─> EventListener route devsecops-hook.apps.ocp…
               └─ PipelineRun comptech-ai-gateway-devsecops (ns comptech-devsecops)
-                   clone → [gitleaks | semgrep | trivy-fs | unit-tests] → buildah ×2 (Dockerfile, Dockerfile.ubi)
+                   clone (from GitLab, in-lab) → [gitleaks | semgrep | trivy-fs] → buildah ×2 (Dockerfile, Dockerfile.ubi)
+                   → unit tests inside the built image
                    → per image: Syft SBOM (+cosign attach) → RHACS scan+check (blocking) → Trivy image (info)
                    → smoke test (/health/liveliness, UI + Swagger title) → tag :<sha10>-secure / :<sha10>-ubi
                    finally: commit status "devsecops" on GitLab
@@ -35,8 +36,8 @@ Builds pull through Nexus CE (npm, PyPI, Docker proxies).
 | Mirror | git CronJob (pipelines git-init image) | Red Hat image | – |
 | Secret scan | Gitleaks 8.30 (new commits only, `gitleaks.toml`) | external | yes |
 | SAST | Semgrep 1.181 (p/python, p/typescript, p/secrets; ERROR; new findings vs. baseline) | external | yes (on push with baseline) |
-| Dependency vuln + license | Trivy fs 0.76 (uv.lock, package-lock) | external | fixable CRITICAL |
-| Unit tests | pytest fast subset (`unit-tests.txt`) on ubi9/python-312 | Red Hat image | yes |
+| Dependency vuln + license | Trivy fs 0.76 (uv.lock, package-lock), DB via Nexus ghcr proxy | external | no (report only; RHACS is primary) |
+| Unit tests | pytest fast subset (`unit-tests.txt`) run inside the built image | – | yes |
 | Build | buildah ClusterTask | Red Hat | yes |
 | SBOM | Syft 1.55 (SPDX JSON, attached with cosign) | external (RHTPA not installed – see below) | no |
 | Signing + provenance | Tekton Chains + cosign key (ECDSA P-256) | Red Hat (Chains); RHTAS not installed | – |
@@ -83,6 +84,16 @@ Pipelines reference secrets only by name, so switching to the External Secrets O
 then delete the hand-made Secret. Public verification key: `cosign.pub` in this directory.
 
 Verify a signature: `cosign verify --key deploy/devsecops/cosign.pub --insecure-ignore-tlog quay.apps.ocp.comptech-lab.com/zahid/comptech-ai-gateway@<digest>`
+
+## RHACS gate inside deploy/cd
+`comptech-ai-gateway-cd` now has a `rhacs-gate` task (parallel to `smoke-test`, before `tag`/`bump-manifest`):
+`roxctl image scan` + `image check` on the built digest; fails on enforced build-time policies or fixable CRITICAL
+CVEs not in `cve-allowlist.txt`. Secret `rhacs-ci-token` in `comptech-ai-gateway-ci`. roxctl needs
+`GRPC_ENFORCE_ALPN_ENABLED=false` because the Central route is reencrypt (HAProxy drops ALPN).
+
+## Lab network notes
+Lab → GitHub is ~30–40 KB/s, so: the mirror is shallow (depth 20, no tags; gitaly has `receive.shallowUpdate=true`
+in /etc/gitlab/gitlab.rb), pipelines clone from GitLab, Nexus routes have a 10 min timeout for cold blob fetches.
 
 ## Relation to CD (deploy/cd) – gate, not a second deploy path
 `deploy/cd` (poller → `comptech-ai-gateway-cd` → bump in `zeshaq/comptech-ai-gateway-deploy` → Argo CD) is the only

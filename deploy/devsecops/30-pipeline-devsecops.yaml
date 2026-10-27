@@ -94,7 +94,7 @@ spec:
           - name: semgrep
             image: nexus-docker.apps.ocp.comptech-lab.com/semgrep/semgrep:1.181.1
             workingDir: $(workspaces.source.path)/src
-            env: [{name: HOME, value: /tmp}, {name: SEMGREP_SEND_METRICS, value: "off"}, {name: SEMGREP_IN_DOCKER, value: "0"}]
+            env: [{name: HOME, value: /tmp}, {name: SEMGREP_SEND_METRICS, value: "off"}, {name: SEMGREP_IN_DOCKER, value: "0"}, {name: SEMGREP_SRC_DIRECTORY, value: $(workspaces.source.path)/src}]
             computeResources: {requests: {cpu: 500m, memory: 2Gi}, limits: {memory: 6Gi}}
             script: |
               #!/bin/sh

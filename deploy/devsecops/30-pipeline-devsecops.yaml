@@ -120,7 +120,7 @@ spec:
           - name: trivy-fs
             image: nexus-docker.apps.ocp.comptech-lab.com/aquasec/trivy:0.76.1
             workingDir: $(workspaces.source.path)/src
-            env: [{name: TRIVY_CACHE_DIR, value: $(workspaces.source.path)/.trivy}, {name: HOME, value: /tmp}]
+            env: [{name: TRIVY_CACHE_DIR, value: $(workspaces.source.path)/.trivy}, {name: TRIVY_DB_REPOSITORY, value: "nexus-docker.apps.ocp.comptech-lab.com/aquasecurity/trivy-db:2"}, {name: HOME, value: /tmp}]
             computeResources: {requests: {cpu: 300m, memory: 1Gi}, limits: {memory: 4Gi}}
             script: |
               #!/bin/sh

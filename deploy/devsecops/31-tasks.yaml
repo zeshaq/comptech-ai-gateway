@@ -55,7 +55,7 @@ spec:
     - name: trivy-image
       image: nexus-docker.apps.ocp.comptech-lab.com/aquasec/trivy:0.76.1
       onError: continue
-      env: [{name: TRIVY_CACHE_DIR, value: $(workspaces.source.path)/.trivy}]
+      env: [{name: TRIVY_CACHE_DIR, value: $(workspaces.source.path)/.trivy}, {name: TRIVY_DB_REPOSITORY, value: "nexus-docker.apps.ocp.comptech-lab.com/aquasecurity/trivy-db:2"}]
       computeResources: {requests: {memory: 1Gi}, limits: {memory: 4Gi}}
       script: |
         #!/bin/sh

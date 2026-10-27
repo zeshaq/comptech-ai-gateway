@@ -22,6 +22,7 @@ import { ChevronsUpDown, Crown, IdCard, KeyRound, LogOut, Mail, ShieldCheck } fr
 import { useRouter } from "next/navigation";
 import React from "react";
 
+import { COMPTECH_OFFLINE } from "@/lib/comptechOffline";
 const RELEASE_NOTES_URL = "https://docs.litellm.ai/release_notes";
 
 function hueFromString(seed: string): number {
@@ -187,8 +188,8 @@ const SidebarAccountMenu: React.FC<SidebarAccountMenuProps> = ({ onLogout, colla
         data-testid="sidebar-account-menu-panel"
       >
         <div className="flex items-center gap-2 border-b border-border px-3 py-3">
-          <span className="text-[15px] font-bold tracking-tight text-foreground">LiteLLM</span>
-          {!disableBouncingIcon && (
+          <span className="text-[15px] font-bold tracking-tight text-foreground">{COMPTECH_OFFLINE ? "Comptech AI Gateway" : "LiteLLM"}</span>
+          {!disableBouncingIcon && !COMPTECH_OFFLINE && (
             <span
               className="animate-bounce text-lg leading-none"
               style={{ animationDuration: "2s" }}
@@ -202,7 +203,7 @@ const SidebarAccountMenu: React.FC<SidebarAccountMenuProps> = ({ onLogout, colla
           {version && (
             <Badge
               variant="outline"
-              render={<a href={RELEASE_NOTES_URL} target="_blank" rel="noopener noreferrer" />}
+              render={COMPTECH_OFFLINE ? <span /> : <a href={RELEASE_NOTES_URL} target="_blank" rel="noopener noreferrer" />}
               className="px-1.5 py-0 font-mono text-[10px] font-medium text-muted-foreground"
             >
               v{version}

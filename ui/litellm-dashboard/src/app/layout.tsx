@@ -9,6 +9,7 @@ import { AuthProvider } from "@/contexts/AuthContext";
 import ReactQueryProvider from "@/contexts/ReactQueryProvider";
 import HotkeysProvider from "@/contexts/HotkeysProvider";
 import { Toaster } from "@/components/ui/sonner";
+import ComptechOfflineSanitizer from "@/components/ComptechOfflineSanitizer";
 
 // Self-hosted (OFL) so builds work offline / behind the lab proxy (no fonts.googleapis.com fetch)
 const inter = localFont({ src: "./fonts/inter-latin-wght-normal.woff2", weight: "100 900", variable: "--font-inter", display: "swap" });
@@ -43,6 +44,7 @@ export default function RootLayout({
             <ReactQueryProvider>
               <HotkeysProvider>
                 <AuthProvider>{children}</AuthProvider>
+                <ComptechOfflineSanitizer />
               </HotkeysProvider>
               <Toaster />
             </ReactQueryProvider>

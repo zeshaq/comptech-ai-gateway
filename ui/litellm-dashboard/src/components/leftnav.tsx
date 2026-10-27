@@ -83,6 +83,14 @@ import BetaBadge from "./BetaBadge";
 import SidebarAccountMenu from "./SidebarAccountMenu/SidebarAccountMenu";
 import SidebarUsageCard from "./SidebarUsageCard";
 import { routeSegmentForPathname, uiHref } from "@/utils/uiHref";
+import { COMPTECH_OFFLINE } from "@/lib/comptechOffline";
+// Comptech navbar logo, bundled locally. Dark artwork for the light theme, white for the dark theme.
+import comptechLogoDark from "../../public/assets/logos/comptech-navbar-logo-dark.svg";
+import comptechLogoWhite from "../../public/assets/logos/comptech-navbar-logo-white.svg";
+
+const COMPTECH_LOGO_CLASS_NAME =
+  "h-8 w-auto max-w-[160px] object-contain group-data-[collapsed=true]/sidebar:h-7 group-data-[collapsed=true]/sidebar:w-7";
+const OFFLINE_HIDDEN_MENU_KEYS = new Set(["learning-resources", "lens"]);
 
 const ICON = { strokeWidth: 1.75 } as const;
 
@@ -194,6 +202,7 @@ export const visibleMenuGroups = (groups: readonly MenuGroup[], context: MenuVis
   const filterItems = (items: MenuItem[]): MenuItem[] =>
     items
       .map((item) => ({ ...item, children: item.children ? filterItems(item.children) : undefined }))
+      .filter((item) => !(COMPTECH_OFFLINE && (OFFLINE_HIDDEN_MENU_KEYS.has(item.key) || item.external_url)))
       .filter((item) => menuItemIsVisible(item, context, isAdmin));
 
   return groups
@@ -303,7 +312,7 @@ const menuGroups: MenuGroup[] = [
         roles: all_admin_roles,
         label: (
           <span className="flex items-center gap-2">
-            Model Leaderboard <BetaBadge />
+            Model Leaderboard {!COMPTECH_OFFLINE && <BetaBadge />}
           </span>
         ),
       },
@@ -701,6 +710,12 @@ const Sidebar_: React.FC<SidebarProps> = ({
       <SidebarHeader className="h-14 border-b border-border group-data-[collapsed=true]/sidebar:h-auto">
         <div className="flex items-center justify-between gap-2 group-data-[collapsed=true]/sidebar:flex-col">
           <div className="flex min-w-0 items-center gap-2">
+            {COMPTECH_OFFLINE ? (
+            <Link href={uiHref("")} className="flex min-w-0 items-center" aria-label="Comptech AI Gateway home">
+              <img src={comptechLogoDark.src} alt="Comptech AI Gateway" className={cn(COMPTECH_LOGO_CLASS_NAME, "dark:hidden")} />
+              <img src={comptechLogoWhite.src} alt="" aria-hidden className={cn(COMPTECH_LOGO_CLASS_NAME, "hidden dark:block")} />
+            </Link>
+            ) : (
             <Link href={uiHref("")} className="flex min-w-0 items-center" aria-label="LiteLLM home">
               <img src={logoSrc} alt="LiteLLM" className={cn(LOGO_CLASS_NAME, "dark:hidden")} />
               <img
@@ -711,10 +726,11 @@ const Sidebar_: React.FC<SidebarProps> = ({
                 className={cn(LOGO_CLASS_NAME, "hidden dark:block")}
               />
             </Link>
+            )}
             {version && (
               <Badge
                 variant="outline"
-                render={<a href="https://docs.litellm.ai/release_notes" target="_blank" rel="noopener noreferrer" />}
+                render={COMPTECH_OFFLINE ? <span /> : <a href="https://docs.litellm.ai/release_notes" target="_blank" rel="noopener noreferrer" />}
                 className="px-1.5 py-0 font-mono text-[10px] font-medium text-muted-foreground group-data-[collapsed=true]/sidebar:hidden"
               >
                 v{version}

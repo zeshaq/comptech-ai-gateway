@@ -1,5 +1,6 @@
 "use client";
 
+import { COMPTECH_OFFLINE } from "@/lib/comptechOffline";
 import {
   createContext,
   useCallback,
@@ -80,6 +81,12 @@ function useLiteAdminSession() {
 
 /** Keeps one Aria conversation available from the dashboard and its floating launcher. */
 export function LiteAdminFrame({ children }: { children: ReactNode }) {
+  // Comptech offline: the Aria agent is removed (no launcher, panel or hotkey)
+  if (COMPTECH_OFFLINE) return <>{children}</>;
+  return <LiteAdminFrameInner>{children}</LiteAdminFrameInner>;
+}
+
+function LiteAdminFrameInner({ children }: { children: ReactNode }) {
   const configured = useLiteAdminSession();
   const sessionKey = configured?.key ?? null;
   const [open, setOpen] = useState(false);
@@ -165,7 +172,7 @@ function AriaLauncher({ show, buttonRef }: { show: () => void; buttonRef: RefObj
 
 export function LiteAdminHome() {
   const state = useContext(LiteAdminContext);
-  if (!state || state.access.mode !== "admin") return null;
+  if (COMPTECH_OFFLINE || !state || state.access.mode !== "admin") return null;
   const { open, show, setHomeContainer } = state;
   return (
     <section aria-label={`Ask ${ARIA_AGENT_LABEL}`} hidden={open} className="space-y-3">
@@ -189,7 +196,7 @@ export function LiteAdminHome() {
 
 export default function LiteAdminTrigger() {
   const state = useContext(LiteAdminContext);
-  if (!state || state.access.mode !== "admin") return null;
+  if (COMPTECH_OFFLINE || !state || state.access.mode !== "admin") return null;
   return (
     <Button
       variant="ghost"

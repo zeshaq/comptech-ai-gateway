@@ -56,3 +56,25 @@ Poppins/Inter come from `next/font/google`, which downloads them at build time a
 ## Loading screen logo
 | `ui/litellm-dashboard/public/assets/logos/comptech-loader-logo.svg` | CompTech logo (white on transparent, outlined text) shown on the initial loading screen; copied from `comptech-ai-gateway-white-transparent.svg`. **Stable filename: replace this file to change the logo**, then rebuild. Bundled into the UI (no external fetch). |
 | `ui/litellm-dashboard/src/components/common_components/LoadingScreen.tsx` | Loader: navy `#0C0C1E` background, logo, mint spinner (replaces "🚅 LiteLLM"). |
+
+## Stripped upstream UI (COMPTECH_OFFLINE)
+
+All gated by `COMPTECH_OFFLINE` (`src/lib/comptechOffline.ts`; set `NEXT_PUBLIC_COMPTECH_OFFLINE=false` to restore upstream).
+API paths, env vars, Python modules and internal identifiers are unchanged; `enterprise/` is untouched.
+The MIT notice (LICENSE/NOTICE) stays in the repo; it is not linked from the UI.
+
+- **Aria agent** removed: `LiteAdminFrame` renders children only (no panel, launcher or Cmd/Ctrl+J hotkey); the navbar
+  trigger and the Home "Aria Agent" composer return null (`components/liteadmin/LiteAdmin.tsx`).
+- **Docs** navbar link hidden (`components/Navbar/DocsLink/DocsLink.tsx`).
+- **Sidebar** (`components/leftnav.tsx`): Learning Resources, Lens and any item with an `external_url` are dropped;
+  the Beta badge next to Model Leaderboard is hidden (Leaderboard itself stays); the version badge no longer links to
+  docs.litellm.ai release notes.
+- **Navbar logo**: `public/assets/logos/comptech-navbar-logo-dark.svg` (light theme) and
+  `comptech-navbar-logo-white.svg` (dark theme), bundled by static import, `h-8` (32px). Copied from
+  `/workspace/shared/comptech-logos/comptech-ai-gateway-{dark,white-transparent}.svg`; replace the files (keep the
+  names) to change it.
+- **Account menu**: shows "Comptech AI Gateway", no 🌴 emoji, release-notes link removed.
+- **Catch-all** `components/ComptechOfflineSanitizer.tsx` (mounted in `app/layout.tsx`): hides every `<a>` pointing at
+  another origin, blocks `window.open` to other origins, and rewrites visible "LiteLLM" (text, title, placeholder,
+  aria-label, alt, document title) to "Comptech AI Gateway". `<code>`/`<pre>`/inputs are left alone so code samples
+  stay correct.

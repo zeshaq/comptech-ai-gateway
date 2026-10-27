@@ -63,7 +63,7 @@ spec:
               resources: {requests: {cpu: 10m, memory: 32Mi}}
           containers:
             - name: trigger
-              image: image-registry.openshift-image-registry.svc:5000/openshift/cli:latest
+              image: quay.io/openshift-release-dev/ocp-v4.0-art-dev@sha256:9756f66b13c827c89de7b79a9719e60c880cdb1983dece873d478b01679dd0ee   # = openshift/cli:latest on ocp; update after cluster upgrades
               command: [bash, -c]
               args:
                 - |

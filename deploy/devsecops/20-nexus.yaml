@@ -51,7 +51,7 @@ spec:
 ---
 apiVersion: route.openshift.io/v1
 kind: Route
-metadata: {name: nexus, namespace: nexus}
+metadata: {name: nexus, namespace: nexus, annotations: {haproxy.router.openshift.io/timeout: 10m}}
 spec:
   host: nexus.apps.ocp.comptech-lab.com
   to: {kind: Service, name: nexus}
@@ -61,7 +61,7 @@ spec:
 # Docker group connector (pull-through for docker.io/ghcr.io/cgr.dev)
 apiVersion: route.openshift.io/v1
 kind: Route
-metadata: {name: nexus-docker, namespace: nexus}
+metadata: {name: nexus-docker, namespace: nexus, annotations: {haproxy.router.openshift.io/timeout: 10m}}
 spec:
   host: nexus-docker.apps.ocp.comptech-lab.com
   to: {kind: Service, name: nexus}

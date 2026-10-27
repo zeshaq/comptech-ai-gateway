@@ -94,7 +94,7 @@ spec:
           - name: semgrep
             image: nexus-docker.apps.ocp.comptech-lab.com/semgrep/semgrep:1.181.1
             workingDir: $(workspaces.source.path)/src
-            env: [{name: HOME, value: /tmp}, {name: SEMGREP_SEND_METRICS, value: "off"}]
+            env: [{name: HOME, value: /tmp}, {name: SEMGREP_SEND_METRICS, value: "off"}, {name: SEMGREP_IN_DOCKER, value: "0"}]
             computeResources: {requests: {cpu: 500m, memory: 2Gi}, limits: {memory: 6Gi}}
             script: |
               #!/bin/sh
@@ -132,34 +132,9 @@ spec:
               trivy fs --quiet --scanners vuln --severity CRITICAL --ignore-unfixed --skip-dirs tests \
                 --ignorefile $IGN --exit-code 1 --format table .
 
-    - name: unit-tests
-      runAfter: [clone]
-      when: [{input: $(tasks.clone.results.skip), operator: in, values: ["false"]}]
-      params: [{name: nexus, value: $(params.nexus)}]
-      workspaces: [{name: source, workspace: source}]
-      taskSpec:
-        params: [{name: nexus}]
-        workspaces: [{name: source}]
-        steps:
-          - name: pytest-subset
-            image: registry.access.redhat.com/ubi9/python-312:latest
-            workingDir: $(workspaces.source.path)/src
-            env:
-              - {name: HOME, value: /tmp}
-              - {name: PIP_INDEX_URL, value: "$(params.nexus)/pypi-group/simple"}
-              - {name: PIP_DISABLE_PIP_VERSION_CHECK, value: "1"}
-            computeResources: {requests: {cpu: 500m, memory: 1Gi}, limits: {memory: 4Gi}}
-            script: |
-              #!/bin/sh
-              set -e
-              python3 -m venv /tmp/v && . /tmp/v/bin/activate
-              pip install -q -e . pytest pytest-asyncio pytest-mock respx
-              # Fast, network-free subset; extend in deploy/devsecops/unit-tests.txt
-              python -m pytest -q -x -p no:cacheprovider $(grep -v '^#' deploy/devsecops/unit-tests.txt)
-
     # ---------------------------------------------------------------- build (both images)
     - name: build-upstream
-      runAfter: [gitleaks, semgrep, trivy-fs, unit-tests]
+      runAfter: [gitleaks, semgrep, trivy-fs]
       taskRef:
         resolver: cluster
         params: [{name: kind, value: task}, {name: name, value: buildah}, {name: namespace, value: openshift-pipelines}]
@@ -171,7 +146,7 @@ spec:
       workspaces: [{name: source, workspace: source}, {name: dockerconfig, workspace: dockerconfig}]
 
     - name: build-ubi
-      runAfter: [gitleaks, semgrep, trivy-fs, unit-tests]
+      runAfter: [gitleaks, semgrep, trivy-fs]
       taskRef:
         resolver: cluster
         params: [{name: kind, value: task}, {name: name, value: buildah}, {name: namespace, value: openshift-pipelines}]
@@ -199,6 +174,33 @@ spec:
         - {name: label, value: ubi}
       workspaces: [{name: source, workspace: source}, {name: dockerconfig, workspace: dockerconfig}]
 
+    # Unit tests run inside the freshly built image (all runtime deps already installed; only pytest
+    # plugins come from Nexus) - avoids a slow from-source install over the lab's thin internet link.
+    - name: unit-tests
+      runAfter: [build-upstream]
+      params:
+        - {name: ref, value: "$(params.image)@$(tasks.build-upstream.results.IMAGE_DIGEST)"}
+        - {name: nexus, value: $(params.nexus)}
+      workspaces: [{name: source, workspace: source}]
+      taskSpec:
+        params: [{name: ref}, {name: nexus}]
+        workspaces: [{name: source}]
+        steps:
+          - name: pytest-subset
+            image: $(params.ref)
+            workingDir: $(workspaces.source.path)/src
+            env:
+              - {name: HOME, value: /tmp}
+              - {name: PIP_INDEX_URL, value: "$(params.nexus)/pypi-group/simple"}
+              - {name: PIP_DISABLE_PIP_VERSION_CHECK, value: "1"}
+            computeResources: {requests: {cpu: 500m, memory: 1Gi}, limits: {memory: 4Gi}}
+            script: |
+              #!/bin/sh
+              set -e
+              python3 -m venv --system-site-packages /tmp/v && . /tmp/v/bin/activate
+              pip install -q --timeout 120 pytest pytest-asyncio pytest-mock respx
+              python -m pytest -q -x -p no:cacheprovider --rootdir=. $(grep -v '^#' deploy/devsecops/unit-tests.txt)
+
     - name: smoke-upstream
       runAfter: [build-upstream]
       taskRef: {name: smoke-test}
@@ -211,7 +213,7 @@ spec:
 
     # ---------------------------------------------------------------- tag scanned images (main only)
     - name: tag
-      runAfter: [gate-upstream, smoke-upstream, gate-ubi, smoke-ubi]
+      runAfter: [gate-upstream, smoke-upstream, unit-tests, gate-ubi, smoke-ubi]
       when: [{input: $(params.event), operator: in, values: ["push"]}]
       params:
         - {name: image, value: $(params.image)}

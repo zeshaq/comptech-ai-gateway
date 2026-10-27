@@ -1,0 +1,44 @@
+# NGC / Hugging Face secrets sourced from OpenBao (secret/models/*). Same names, keys, types and bytes as before.
+# Owner + deletionPolicy Retain: deleting an ExternalSecret never deletes the k8s secret.
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: openbao-reader, namespace: nim-demo}
+---
+apiVersion: external-secrets.io/v1
+kind: SecretStore
+metadata: {name: openbao, namespace: nim-demo}
+spec:
+  provider:
+    vault:
+      server: http://openbao-active.openbao.svc:8200
+      path: secret
+      version: v2
+      auth: {kubernetes: {mountPath: kubernetes, role: eso-models, serviceAccountRef: {name: openbao-reader}}}
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata: {name: nvidia-nim-secrets, namespace: nim-demo}
+spec:
+  refreshInterval: 1h
+  secretStoreRef: {name: openbao, kind: SecretStore}
+  target: {name: nvidia-nim-secrets, creationPolicy: Owner, deletionPolicy: Retain}
+  data: [{secretKey: NGC_API_KEY, remoteRef: {key: models/ngc, property: NGC_API_KEY}}]
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata: {name: ngc-secret, namespace: nim-demo}
+spec:
+  refreshInterval: 1h
+  secretStoreRef: {name: openbao, kind: SecretStore}
+  target:
+    name: ngc-secret
+    creationPolicy: Owner
+    deletionPolicy: Retain
+    template:
+      type: kubernetes.io/dockerconfigjson
+      engineVersion: v2
+      data:
+        .dockerconfigjson: "{{ .dockerconfigjson }}"
+  data:
+    - secretKey: dockerconfigjson
+      remoteRef: {key: models/ngc-pull/nim-demo, property: dockerconfigjson_b64, decodingStrategy: Base64}

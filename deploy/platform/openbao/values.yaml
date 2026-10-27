@@ -6,6 +6,8 @@ server:
   image:
     registry: quay.io
     repository: openbao/openbao
+  extraSecretEnvironmentVars:
+    - {envName: BAO_TOKEN, secretName: openbao-transit-seal, secretKey: token}
   resources:
     requests: {cpu: 100m, memory: 256Mi}
     limits: {memory: 512Mi}
@@ -51,6 +53,12 @@ server:
           retry_join { leader_api_addr = "http://openbao-2.openbao-internal:8200" }
         }
         service_registration "kubernetes" {}
+        # Transit auto-unseal via the small openbao-unseal instance (token from secret openbao-transit-seal -> BAO_TOKEN env)
+        seal "transit" {
+          address = "http://openbao-unseal.openbao-unseal.svc:8200"
+          key_name = "autounseal"
+          mount_path = "transit/"
+        }
   route:
     enabled: true
     host: openbao.apps.ocp.comptech-lab.com

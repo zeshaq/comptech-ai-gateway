@@ -1,0 +1,53 @@
+# NGC / Hugging Face secrets sourced from OpenBao (secret/models/*). Same names, keys, types and bytes as before.
+# Owner + deletionPolicy Retain: deleting an ExternalSecret never deletes the k8s secret.
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: openbao-reader, namespace: llm-models}
+---
+apiVersion: external-secrets.io/v1
+kind: SecretStore
+metadata: {name: openbao, namespace: llm-models}
+spec:
+  provider:
+    vault:
+      server: http://openbao-active.openbao.svc:8200
+      path: secret
+      version: v2
+      auth: {kubernetes: {mountPath: kubernetes, role: eso-models, serviceAccountRef: {name: openbao-reader}}}
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata: {name: hf-token, namespace: llm-models}
+spec:
+  refreshInterval: 1h
+  secretStoreRef: {name: openbao, kind: SecretStore}
+  target: {name: hf-token, creationPolicy: Owner, deletionPolicy: Retain}
+  data: [{secretKey: HF_TOKEN, remoteRef: {key: models/huggingface, property: HF_TOKEN}}]
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata: {name: ngc-api-key, namespace: llm-models}
+spec:
+  refreshInterval: 1h
+  secretStoreRef: {name: openbao, kind: SecretStore}
+  target: {name: ngc-api-key, creationPolicy: Owner, deletionPolicy: Retain}
+  data: [{secretKey: NGC_API_KEY, remoteRef: {key: models/ngc, property: NGC_API_KEY}}]
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata: {name: ngc-pull, namespace: llm-models}
+spec:
+  refreshInterval: 1h
+  secretStoreRef: {name: openbao, kind: SecretStore}
+  target:
+    name: ngc-pull
+    creationPolicy: Owner
+    deletionPolicy: Retain
+    template:
+      type: kubernetes.io/dockerconfigjson
+      engineVersion: v2
+      data:
+        .dockerconfigjson: "{{ .dockerconfigjson }}"
+  data:
+    - secretKey: dockerconfigjson
+      remoteRef: {key: models/ngc-pull/llm-models, property: dockerconfigjson_b64, decodingStrategy: Base64}

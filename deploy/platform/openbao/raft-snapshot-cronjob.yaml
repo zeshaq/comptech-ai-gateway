@@ -1,0 +1,40 @@
+# Hourly-ish Raft snapshots of the main OpenBao to a PVC (keeps 48). The PVC is also captured by the daily OADP backup.
+# Auth: Kubernetes auth role raft-snapshot (policy: read sys/storage/raft/snapshot) bound to SA openbao-snapshot.
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: openbao-snapshot, namespace: openbao}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: openbao-snapshots, namespace: openbao}
+spec: {accessModes: [ReadWriteOnce], storageClassName: ocs-storagecluster-ceph-rbd, resources: {requests: {storage: 5Gi}}}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: openbao-raft-snapshot, namespace: openbao}
+spec:
+  schedule: "15 */4 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      template:
+        spec:
+          serviceAccountName: openbao-snapshot
+          restartPolicy: OnFailure
+          containers:
+            - name: snapshot
+              image: quay.io/openbao/openbao:2.7.2
+              env: [{name: BAO_ADDR, value: http://openbao-active.openbao.svc:8200}]
+              command: [sh, -ec]
+              args:
+                - |
+                  export BAO_TOKEN=$(bao write -field=token auth/kubernetes/login role=raft-snapshot jwt=@/var/run/secrets/kubernetes.io/serviceaccount/token)
+                  f=/snapshots/openbao-$(date -u +%Y%m%dT%H%M%SZ).snap
+                  bao operator raft snapshot save "$f"
+                  ls -1t /snapshots/*.snap | tail -n +49 | xargs -r rm -f
+                  ls -l "$f"
+              volumeMounts: [{name: snap, mountPath: /snapshots}]
+          volumes: [{name: snap, persistentVolumeClaim: {claimName: openbao-snapshots}}]

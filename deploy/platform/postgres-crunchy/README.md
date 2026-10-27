@@ -12,8 +12,8 @@ secret from the OBC (in-cluster, nothing printed). 4. `10-postgrescluster.yaml` 
 ## Migration done 2026-10-27 12:47–12:52 Asia/Dhaka (~5 min write outage)
 Argo auto-sync paused → litellm scaled 0 → `pg_dump -Fc` from old `postgres` → `pg_restore --no-owner --role=litellm` →
 counts verified (110 tables, 9 keys, 39 spend logs, identical) → DATABASE_URL switched in the -deploy repo → auto-sync re-enabled.
-Old `deploy/postgres` (+ PVC `postgres-data`) is **scaled to 0, not deleted**. Dump: util:~/backups/litellm-202610270647.dump.
+Old `deploy/postgres`, `svc/postgres` and PVC `postgres-data` were **deleted** 2026-10-27 ~13:52 Asia/Dhaka (Zahid's decision).
+Dumps kept: util:~/backups/litellm-202610270647.dump and box /workspace/backups/ (same sha256).
 
 ## Rollback
-In the -deploy repo revert commit "DATABASE_URL -> Crunchy" and `oc scale deploy/postgres -n llm-gateway --replicas=1`
-(note: writes made after the cutover exist only in litellm-pg). Restore from backup: `PostgresCluster.spec.backups.pgbackrest.restore`.
+Old DB is gone: restore into litellm-pg from pgBackRest, or `pg_restore` the dump into a fresh DB. Restore from backup: `PostgresCluster.spec.backups.pgbackrest.restore`.

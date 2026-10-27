@@ -6,7 +6,7 @@ metadata: {name: comptech-ai-gateway-daily, namespace: openshift-adp}
 spec:
   schedule: "0 20 * * *"   # 20:00 UTC = 02:00 Asia/Dhaka
   template:
-    includedNamespaces: [llm-gateway, openbao, langfuse, valkey, comptech-otel]
+    includedNamespaces: [llm-gateway, openbao, openbao-unseal, langfuse, valkey, comptech-otel]
     storageLocation: dpa-1
     ttl: 168h0m0s
     snapshotMoveData: false

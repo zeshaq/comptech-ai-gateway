@@ -205,9 +205,16 @@ spec:
             script: |
               #!/bin/sh
               set -e
-              python3 -m venv --system-site-packages /tmp/v && . /tmp/v/bin/activate
-              pip install -q --no-input --timeout 120 pytest pytest-asyncio pytest-mock pytest-socket respx boto3 hypothesis python-dotenv
-              python -m pytest -q -x -p no:cacheprovider --rootdir=. $(grep -v '^#' deploy/devsecops/unit-tests.txt)
+              # Runtime deps live in /app/.venv (Wolfi image). A fresh venv hides them, so keep
+              # that site-packages on PYTHONPATH and install only test-only packages into /tmp/testdeps.
+              APP_SITE=$(ls -d /app/.venv/lib/python*/site-packages | head -1)
+              export PYTHONPATH="$APP_SITE${PYTHONPATH:+:$PYTHONPATH}"
+              python3 -c "import pydantic,litellm; print('runtime-ok', pydantic.__version__)"
+              python3 -m ensurepip --upgrade >/dev/null 2>&1 || true
+              python3 -m pip install -q --no-input --timeout 120 --target /tmp/testdeps \
+                pytest pytest-asyncio pytest-mock pytest-socket respx boto3 hypothesis
+              export PYTHONPATH="/tmp/testdeps:$PYTHONPATH"
+              python3 -m pytest -q -x -p no:cacheprovider --rootdir=. $(grep -v '^#' deploy/devsecops/unit-tests.txt)
 
     - name: smoke-upstream
       runAfter: [build-upstream]

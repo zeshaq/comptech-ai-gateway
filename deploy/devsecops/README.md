@@ -15,7 +15,7 @@ GitHub zeshaq/comptech-ai-gateway (PRs/reviews here)
                    → smoke test (/health/liveliness, UI + Swagger title) → tag :<sha10>-secure / :<sha10>-ubi
                    finally: commit status "devsecops" on GitLab
 Tekton Chains (cluster-wide) signs every buildah image (cosign, ECDSA P-256) + in-toto provenance → Quay.
-Builds pull through Nexus CE (npm, PyPI, Docker proxies).
+Builds pull through Nexus CE (npm, PyPI, cargo, Docker proxies).
 ```
 
 ## Components and where they run
@@ -56,7 +56,7 @@ Builds pull through Nexus CE (npm, PyPI, Docker proxies).
 
 ## Nexus repositories
 `pypi-proxy`→`pypi-group` (`/repository/pypi-group/simple`), `npm-proxy`→`npm-group`, `apt-debian-proxy`,
-`yum-ubi9-proxy`, Docker proxies `docker-dockerhub-proxy`, `docker-ghcr-proxy`, `docker-cgr-proxy`,
+`yum-ubi9-proxy`, `cargo-proxy` (crates.io, used by Dockerfile.ubi via CARGO_REGISTRY), Docker proxies `docker-dockerhub-proxy`, `docker-ghcr-proxy`, `docker-cgr-proxy`,
 `docker-redhat-access-proxy` → `docker-group` (connector :8082 behind route `nexus-docker`). Anonymous read is on;
 admin creds only in `/home/box/.secrets/nexus.env`. Re-run `nexus-setup.sh` to recreate repos.
 Limits: Wolfi `apk` has no Nexus CE format (upstream Dockerfile apk stays direct); `uv.lock` pins

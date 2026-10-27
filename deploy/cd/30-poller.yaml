@@ -34,6 +34,7 @@ spec:
   jobTemplate:
     spec:
       backoffLimit: 0
+      activeDeadlineSeconds: 300
       ttlSecondsAfterFinished: 3600
       template:
         spec:
@@ -70,6 +71,8 @@ spec:
                   set -e
                   SHA=$(cat /work/sha); [ -n "$SHA" ] || exit 1
                   if [ -n "$(oc get pipelinerun -l cd.comptech-lab.com/sha=$SHA -o name)" ]; then echo "$SHA already handled"; exit 0; fi
+                  # one CD run at a time; the next poll picks up whatever main is then
+                  if oc get pipelinerun -l app.kubernetes.io/part-of=comptech-ai-gateway-cd -o jsonpath='{range .items[*]}{.status.conditions[0].status}{"\n"}{end}' | grep -qx Unknown; then echo "CD run in progress, skipping"; exit 0; fi
                   oc get cm cd-pipelinerun-template -o jsonpath='{.data.pipelinerun\.yaml}' \
                     | oc label -f - --local -o yaml cd.comptech-lab.com/sha=$SHA | oc create -f -
               volumeMounts: [{name: work, mountPath: /work}]

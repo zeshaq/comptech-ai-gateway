@@ -1,0 +1,6 @@
+# Trivy allowlist (supplementary scanner). Each entry needs a statement and expiry.
+vulnerabilities: []
+# - id: CVE-2099-0001
+#   statement: not reachable
+#   expired_at: 2027-01-31
+licenses: []

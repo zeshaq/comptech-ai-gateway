@@ -1,0 +1,69 @@
+# Sonatype Nexus Repository Community Edition: caching proxy for PyPI/npm/apt/Docker.
+# Admin password lives only in /home/box/.secrets/nexus.env on the operator box.
+apiVersion: v1
+kind: Namespace
+metadata: {name: nexus}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: nexus-data, namespace: nexus}
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: ontap-nas
+  resources: {requests: {storage: 200Gi}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: nexus, namespace: nexus, labels: {app: nexus}}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: nexus}}
+  template:
+    metadata: {labels: {app: nexus}}
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions: [{key: node-role.kubernetes.io/gpu, operator: DoesNotExist}]
+      containers:
+      - name: nexus
+        image: docker.io/sonatype/nexus3:3.97.2-ubi
+        env:
+        - {name: INSTALL4J_ADD_VM_PARAMS, value: "-Xms2g -Xmx2g -XX:MaxDirectMemorySize=2g -Djava.util.prefs.userRoot=/nexus-data/javaprefs"}
+        ports:
+        - {name: http, containerPort: 8081}
+        - {name: docker, containerPort: 8082}
+        readinessProbe: {httpGet: {path: /service/rest/v1/status, port: 8081}, initialDelaySeconds: 60, periodSeconds: 15}
+        resources: {requests: {cpu: "1", memory: 4Gi}, limits: {memory: 6Gi}}
+        volumeMounts: [{name: data, mountPath: /nexus-data}]
+      volumes: [{name: data, persistentVolumeClaim: {claimName: nexus-data}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: nexus, namespace: nexus}
+spec:
+  selector: {app: nexus}
+  ports:
+  - {name: http, port: 8081}
+  - {name: docker, port: 8082}
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata: {name: nexus, namespace: nexus}
+spec:
+  host: nexus.apps.ocp.comptech-lab.com
+  to: {kind: Service, name: nexus}
+  port: {targetPort: http}
+  tls: {termination: edge, insecureEdgeTerminationPolicy: Redirect}
+---
+# Docker group connector (pull-through for docker.io/ghcr.io/cgr.dev)
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata: {name: nexus-docker, namespace: nexus}
+spec:
+  host: nexus-docker.apps.ocp.comptech-lab.com
+  to: {kind: Service, name: nexus}
+  port: {targetPort: docker}
+  tls: {termination: edge, insecureEdgeTerminationPolicy: Redirect}

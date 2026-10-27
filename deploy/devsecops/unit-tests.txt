@@ -1,0 +1,4 @@
+# Fast, network-free pytest subset run by the DevSecOps pipeline (one path per line)
+tests/unit/caching/test_dual_cache.py
+tests/unit/caching/test_disk_cache.py
+tests/unit/litellm_core_utils

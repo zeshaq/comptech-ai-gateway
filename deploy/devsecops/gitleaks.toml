@@ -1,0 +1,6 @@
+# Gitleaks config: default rules + allowlist for upstream test fixtures.
+[extend]
+useDefault = true
+[allowlist]
+description = "upstream test fixtures and docs"
+paths = ['''^tests/''', '''^docs/''', '''^cookbook/''', '''\.ipynb$''']

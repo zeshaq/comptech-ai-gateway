@@ -1,0 +1,102 @@
+# GitLab CE webhook -> Tekton Triggers EventListener (route reachable inside the lab only).
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: devsecops-el, namespace: comptech-devsecops}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: devsecops-el, namespace: comptech-devsecops}
+subjects: [{kind: ServiceAccount, name: devsecops-el, namespace: comptech-devsecops}]
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: tekton-triggers-eventlistener-roles}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: comptech-devsecops-el}
+subjects: [{kind: ServiceAccount, name: devsecops-el, namespace: comptech-devsecops}]
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: tekton-triggers-eventlistener-clusterroles}
+---
+apiVersion: triggers.tekton.dev/v1beta1
+kind: TriggerTemplate
+metadata: {name: devsecops, namespace: comptech-devsecops}
+spec:
+  params: [{name: rev}, {name: before}, {name: event}]
+  resourcetemplates:
+    - apiVersion: tekton.dev/v1
+      kind: PipelineRun
+      metadata:
+        generateName: devsecops-
+        labels: {devsecops.comptech-lab.com/event: $(tt.params.event)}
+      spec:
+        pipelineRef: {name: comptech-ai-gateway-devsecops}
+        params:
+          - {name: git-revision, value: $(tt.params.rev)}
+          - {name: git-before, value: $(tt.params.before)}
+          - {name: event, value: $(tt.params.event)}
+          - {name: deploy, value: "false"}   # flip to "true" once this replaces deploy/cd's poller
+        timeouts: {pipeline: 3h}
+        taskRunTemplate:
+          serviceAccountName: pipeline
+          podTemplate:
+            affinity:
+              nodeAffinity:
+                requiredDuringSchedulingIgnoredDuringExecution:
+                  nodeSelectorTerms:
+                    - matchExpressions:
+                        - {key: node-role.kubernetes.io/gpu, operator: DoesNotExist}
+                        - {key: node-role.kubernetes.io/master, operator: DoesNotExist}
+        workspaces:
+          - name: source
+            volumeClaimTemplate:
+              spec:
+                accessModes: [ReadWriteOnce]
+                resources: {requests: {storage: 30Gi}}
+          - name: dockerconfig
+            secret:
+              secretName: quay-push
+              items:
+                - {key: .dockerconfigjson, path: .dockerconfigjson}
+                - {key: .dockerconfigjson, path: config.json}
+---
+apiVersion: triggers.tekton.dev/v1beta1
+kind: EventListener
+metadata: {name: gitlab, namespace: comptech-devsecops}
+spec:
+  serviceAccountName: devsecops-el
+  triggers:
+    - name: push-main
+      interceptors:
+        - ref: {name: gitlab}
+          params:
+            - {name: secretRef, value: {secretName: gitlab-webhook, secretKey: secretToken}}
+            - {name: eventTypes, value: ["Push Hook"]}
+        - ref: {name: cel}
+          params:
+            - {name: filter, value: "body.ref == 'refs/heads/main' && body.checkout_sha != null"}
+      bindings:
+        - {name: rev, value: $(body.checkout_sha)}
+        - {name: before, value: $(body.before)}
+        - {name: event, value: push}
+      template: {ref: devsecops}
+    - name: merge-request
+      interceptors:
+        - ref: {name: gitlab}
+          params:
+            - {name: secretRef, value: {secretName: gitlab-webhook, secretKey: secretToken}}
+            - {name: eventTypes, value: ["Merge Request Hook"]}
+        - ref: {name: cel}
+          params:
+            - {name: filter, value: "body.object_attributes.action in ['open','reopen','update']"}
+      bindings:
+        - {name: rev, value: $(body.object_attributes.last_commit.id)}
+        - {name: before, value: $(body.object_attributes.target_branch)}
+        - {name: event, value: merge_request}
+      template: {ref: devsecops}
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata: {name: el-gitlab, namespace: comptech-devsecops}
+spec:
+  host: devsecops-hook.apps.ocp.comptech-lab.com
+  to: {kind: Service, name: el-gitlab}
+  port: {targetPort: http-listener}
+  tls: {termination: edge, insecureEdgeTerminationPolicy: Redirect}

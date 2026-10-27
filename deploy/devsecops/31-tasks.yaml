@@ -1,0 +1,93 @@
+# Reusable tasks for the DevSecOps pipeline.
+# image-gate: Syft SBOM (attached to the image in Quay) -> RHACS (primary, blocking) -> Trivy image (supplementary, report).
+apiVersion: tekton.dev/v1
+kind: Task
+metadata: {name: image-gate, namespace: comptech-devsecops}
+spec:
+  params: [{name: ref}, {name: label}]
+  workspaces: [{name: source}, {name: dockerconfig}]
+  results: [{name: rhacs-summary}, {name: trivy-summary}]
+  volumes: [{name: rox, secret: {secretName: rhacs-ci-token}}]
+  stepTemplate:
+    env:
+      - {name: DOCKER_CONFIG, value: /tmp/docker}
+      - {name: HOME, value: /tmp}
+  steps:
+    - name: sbom-syft
+      image: nexus-docker.apps.ocp.comptech-lab.com/anchore/syft:v1.55.0-debug
+      computeResources: {requests: {memory: 1Gi}, limits: {memory: 4Gi}}
+      script: |
+        #!/busybox/sh
+        mkdir -p $(workspaces.source.path)/reports/$(params.label) /tmp/docker && cp $(workspaces.dockerconfig.path)/.dockerconfigjson /tmp/docker/config.json
+        /syft scan registry:$(params.ref) -q -o spdx-json=$(workspaces.source.path)/reports/$(params.label)/sbom.spdx.json \
+          -o syft-table=$(workspaces.source.path)/reports/$(params.label)/sbom.txt
+        echo "SBOM packages: $(wc -l < $(workspaces.source.path)/reports/$(params.label)/sbom.txt)"
+    - name: cosign-attach-sbom
+      image: nexus-docker.apps.ocp.comptech-lab.com/sigstore/cosign/cosign:v2.5.3
+      onError: continue
+      env: [{name: DOCKER_CONFIG, value: $(workspaces.dockerconfig.path)}]
+      args: [attach, sbom, --type, spdx, --sbom, $(workspaces.source.path)/reports/$(params.label)/sbom.spdx.json, $(params.ref)]
+    - name: rhacs
+      image: registry.access.redhat.com/ubi9/ubi-minimal:latest
+      volumeMounts: [{name: rox, mountPath: /rox}]
+      script: |
+        #!/bin/sh
+        set -e
+        export ROX_API_TOKEN=$(cat /rox/ROX_API_TOKEN) E=$(cat /rox/ROX_CENTRAL_ENDPOINT)
+        curl -sfk -H "Authorization: Bearer $ROX_API_TOKEN" -o /tmp/roxctl "https://$E/api/cli/download/roxctl-linux" && chmod +x /tmp/roxctl
+        R=$(workspaces.source.path)/reports/$(params.label)
+        /tmp/roxctl -e "$E" image scan --image "$(params.ref)" --force -o json > $R/rhacs-scan.json || true
+        /tmp/roxctl -e "$E" image scan --image "$(params.ref)" -o table --severity CRITICAL,IMPORTANT 2>/dev/null | tail -40 || true
+        # Gate 1: RHACS build-time policies (enforced policies fail the build)
+        set +e
+        /tmp/roxctl -e "$E" image check --image "$(params.ref)" -o table; CHECK=$?
+        # Gate 2: fixable CRITICAL CVEs not in the allowlist
+        ALLOW=$(workspaces.source.path)/src/deploy/devsecops/cve-allowlist.txt
+        microdnf -q -y install jq >/dev/null 2>&1
+        jq -r '.result.vulnerabilities[]? | select(.componentVulnerabilitySeverity=="CRITICAL_VULNERABILITY_SEVERITY" or .cveSeverity=="CRITICAL") | select((.componentVulnerabilityFixedBy // .fixedBy // "")!="") | .cveId // .cve' $R/rhacs-scan.json 2>/dev/null | sort -u > /tmp/crit
+        grep -v '^#' $ALLOW 2>/dev/null | awk '{print $1}' | sort -u > /tmp/allow
+        comm -23 /tmp/crit /tmp/allow > /tmp/block
+        C=$(jq '[.result.vulnerabilities[]? | select(.cveSeverity=="CRITICAL" or .componentVulnerabilitySeverity=="CRITICAL_VULNERABILITY_SEVERITY")] | length' $R/rhacs-scan.json 2>/dev/null)
+        H=$(jq '[.result.vulnerabilities[]? | select(.cveSeverity=="IMPORTANT" or .componentVulnerabilitySeverity=="IMPORTANT_VULNERABILITY_SEVERITY")] | length' $R/rhacs-scan.json 2>/dev/null)
+        printf 'critical=%s important=%s fixable-critical-not-allowlisted=%s policy-check-rc=%s' "$C" "$H" "$(wc -l < /tmp/block)" "$CHECK" | tee $(results.rhacs-summary.path); echo
+        [ -s /tmp/block ] && { echo "BLOCKING CVEs:"; cat /tmp/block; }
+        [ "$CHECK" = 0 ] && [ ! -s /tmp/block ]
+    - name: trivy-image
+      image: nexus-docker.apps.ocp.comptech-lab.com/aquasec/trivy:0.76.1
+      onError: continue
+      env: [{name: TRIVY_CACHE_DIR, value: $(workspaces.source.path)/.trivy}]
+      computeResources: {requests: {memory: 1Gi}, limits: {memory: 4Gi}}
+      script: |
+        #!/bin/sh
+        mkdir -p /tmp/docker && cp $(workspaces.dockerconfig.path)/.dockerconfigjson /tmp/docker/config.json
+        R=$(workspaces.source.path)/reports/$(params.label)
+        trivy image --quiet --scanners vuln --severity HIGH,CRITICAL --ignorefile $(workspaces.source.path)/src/deploy/devsecops/trivyignore.yaml \
+          --format json -o $R/trivy-image.json $(params.ref)
+        C=$(grep -o '"Severity": *"CRITICAL"' $R/trivy-image.json | wc -l); H=$(grep -o '"Severity": *"HIGH"' $R/trivy-image.json | wc -l)
+        printf 'critical=%s high=%s (supplementary, non-blocking)' $C $H | tee $(results.trivy-summary.path); echo
+---
+apiVersion: tekton.dev/v1
+kind: Task
+metadata: {name: smoke-test, namespace: comptech-devsecops}
+spec:
+  params: [{name: ref}]
+  steps:
+    - name: run-and-probe
+      image: $(params.ref)
+      workingDir: /app
+      env:
+        - {name: HOME, value: /tmp}
+        - {name: XDG_CACHE_HOME, value: /tmp/.cache}
+        - {name: LITELLM_MASTER_KEY, value: sk-smoke-test-only}
+      computeResources: {requests: {cpu: 200m, memory: 1Gi}, limits: {memory: 3Gi}}
+      script: |
+        #!/bin/sh
+        set -e
+        printf 'model_list: []\ngeneral_settings: {master_key: os.environ/LITELLM_MASTER_KEY}\n' > /tmp/c.yaml
+        docker/prod_entrypoint.sh --config /tmp/c.yaml --port 4000 > /tmp/proxy.log 2>&1 &
+        get() { python3 -c "import sys,urllib.request;print(urllib.request.urlopen(sys.argv[1],timeout=5).read().decode())" "$1"; }
+        for i in $(seq 1 60); do get http://127.0.0.1:4000/health/liveliness >/dev/null 2>&1 && break; sleep 5; done
+        get http://127.0.0.1:4000/health/liveliness || { tail -60 /tmp/proxy.log; exit 1; }
+        get http://127.0.0.1:4000/ui/ | grep -q "<title>Comptech AI Gateway</title>" || { echo "UI title check failed"; exit 1; }
+        get http://127.0.0.1:4000/ | grep -q "Comptech AI Gateway" || { echo "Swagger title check failed"; exit 1; }
+        echo "smoke test passed ($(params.ref))"

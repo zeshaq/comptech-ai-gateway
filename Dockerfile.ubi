@@ -1,0 +1,89 @@
+# syntax=docker/dockerfile:1.7
+# Comptech AI Gateway on Red Hat UBI 9 (FIPS-friendly: RHEL OpenSSL 3, no Wolfi/Alpine at runtime).
+# The upstream ./Dockerfile is unchanged; this variant is built by the DevSecOps pipeline as :<sha>-ubi.
+# Python 3.12 (UBI 9 AppStream), Node.js 22 module for prisma.
+ARG UBI_BUILD_IMAGE=registry.access.redhat.com/ubi9/ubi:latest
+ARG UBI_RUNTIME_IMAGE=registry.access.redhat.com/ubi9/ubi-minimal:latest
+ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.11.7@sha256:240fb85ab0f263ef12f492d8476aa3a2e4e1e333f7d67fbdd923d00a506a516a
+ARG UI_BUILD_IMAGE=registry.access.redhat.com/ubi9/nodejs-22:latest
+ARG PGBOUNCER_VERSION=1.26.0
+ARG PGBOUNCER_SHA256=afd25dd61ee6775d37b40629b87ce08736b3e6955f3057bb212e410fbf21c71d
+ARG NPM_REGISTRY=""
+ARG PIP_INDEX_URL=""
+
+FROM $UV_IMAGE AS uvbin
+
+FROM $UBI_BUILD_IMAGE AS pgbouncer-builder
+ARG PGBOUNCER_VERSION
+ARG PGBOUNCER_SHA256
+RUN dnf -y install gcc make pkgconf-pkg-config libevent-devel openssl-devel && dnf clean all
+WORKDIR /build
+RUN curl -fsSL -o pgbouncer.tar.gz "https://www.pgbouncer.org/downloads/files/${PGBOUNCER_VERSION}/pgbouncer-${PGBOUNCER_VERSION}.tar.gz" && \
+    echo "${PGBOUNCER_SHA256}  pgbouncer.tar.gz" | sha256sum -c - && \
+    tar xzf pgbouncer.tar.gz --strip-components=1 && \
+    ./configure --prefix=/usr/local --with-openssl=/usr && \
+    make -j2 pgbouncer && install -m 0755 pgbouncer /usr/local/bin/pgbouncer
+
+FROM $UI_BUILD_IMAGE AS ui-builder
+ARG NPM_REGISTRY
+USER 0
+ENV NEXT_TELEMETRY_DISABLED=1 npm_config_fund=false npm_config_audit=false
+WORKDIR /ui
+COPY ui/litellm-dashboard/package.json ui/litellm-dashboard/package-lock.json ./
+COPY ui/litellm-dashboard/vendor/ ./vendor/
+RUN if [ -n "$NPM_REGISTRY" ]; then npm config set registry "$NPM_REGISTRY"; fi && npm ci --prefer-offline
+COPY ui/litellm-dashboard/ ./
+RUN npm run build
+
+FROM $UBI_BUILD_IMAGE AS builder
+ARG PIP_INDEX_URL
+WORKDIR /app
+RUN dnf -y module enable nodejs:22 && \
+    dnf -y install python3.12 python3.12-devel gcc gcc-c++ rust cargo openssl-devel nodejs npm libsndfile && dnf clean all
+COPY --from=uvbin /uv /usr/local/bin/uv
+ENV UV_PROJECT_ENVIRONMENT=/app/.venv UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=0 PATH="/app/.venv/bin:${PATH}"
+COPY pyproject.toml uv.lock ./
+COPY enterprise/pyproject.toml enterprise/
+COPY litellm-proxy-extras/pyproject.toml litellm-proxy-extras/
+# uv.lock pins files.pythonhosted.org URLs; UV_DEFAULT_INDEX only affects resolution, so the lock stays authoritative.
+RUN if [ -n "$PIP_INDEX_URL" ]; then export UV_DEFAULT_INDEX="$PIP_INDEX_URL"; fi; \
+    uv sync --frozen --no-install-project --no-install-workspace --no-default-groups --no-editable \
+    --extra proxy --extra proxy-runtime --group admin-mcp --extra extra_proxy --extra semantic-router \
+    --extra saml --extra bedrock-realtime --python python3.12
+COPY . .
+RUN rm -rf litellm/proxy/_experimental/out
+COPY --from=ui-builder /ui/out/. litellm/proxy/_experimental/out/
+RUN sed -i 's/\r$//' docker/build_admin_ui.sh && chmod +x docker/build_admin_ui.sh && ./docker/build_admin_ui.sh
+RUN uv sync --frozen --no-default-groups --no-editable \
+    --extra proxy --extra proxy-runtime --group admin-mcp --extra extra_proxy --extra semantic-router \
+    --extra saml --extra bedrock-realtime --python python3.12
+RUN HOME=/opt/prisma XDG_CACHE_HOME=/opt/prisma/.cache PRISMA_BINARY_CACHE_DIR=/opt/prisma/binaries \
+    npm_config_cache=/root/.npm prisma generate --schema=./schema.prisma
+RUN sed -i 's/\r$//' docker/entrypoint.sh docker/prod_entrypoint.sh && chmod +x docker/entrypoint.sh docker/prod_entrypoint.sh
+
+FROM $UBI_RUNTIME_IMAGE AS runtime
+LABEL name="comptech-ai-gateway-ubi" vendor="CompTech" summary="Comptech AI Gateway (LiteLLM fork) on UBI 9"
+RUN microdnf -y module enable nodejs:22 && \
+    microdnf -y install bash openssl tzdata nodejs python3.12 libsndfile libevent shadow-utils && \
+    microdnf clean all
+COPY --from=pgbouncer-builder /usr/local/bin/pgbouncer /usr/local/bin/pgbouncer
+WORKDIR /app
+ENV PATH="/app/.venv/bin:${PATH}" \
+    PRISMA_BINARY_CACHE_DIR=/opt/prisma/binaries \
+    PRISMA_CLI_PATH=/opt/prisma/binaries/node_modules/.bin/prisma \
+    PRISMA_CLI_QUERY_ENGINE_TYPE=binary \
+    PRISMA_OFFLINE_MODE=true
+COPY --from=builder /app/.venv /app/.venv
+COPY --from=builder /app/docker /app/docker
+COPY --from=builder /app/schema.prisma /app/schema.prisma
+COPY --from=builder /app/litellm/proxy/prisma_migration.py /app/litellm/proxy/prisma_migration.py
+COPY --from=builder /app/enterprise /app/enterprise
+COPY --from=builder /app/litellm-proxy-extras /app/litellm-proxy-extras
+COPY --from=builder /opt/prisma /opt/prisma
+RUN find /app/.venv -type d -path "*/tornado/test" -prune -exec rm -rf {} + ; \
+    chmod -R a+rX /opt/prisma && chgrp -R 0 /app && chmod -R g=u /app && \
+    python3.12 -c "from prisma.client import BINARY_PATHS; p=list(BINARY_PATHS.query_engine.values()); assert p and all(x.startswith('/opt/prisma/') for x in p), p"
+USER 1001
+EXPOSE 4000/tcp
+ENTRYPOINT ["docker/prod_entrypoint.sh"]
+CMD ["--port", "4000"]

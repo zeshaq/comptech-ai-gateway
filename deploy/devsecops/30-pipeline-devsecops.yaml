@@ -1,0 +1,287 @@
+# Comptech AI Gateway DevSecOps pipeline (OpenShift Pipelines / Tekton), namespace comptech-devsecops.
+# Trigger: GitLab CE webhook (push to main, merge requests) -> EventListener (40-triggers.yaml).
+# Secrets (never in git; ExternalSecret-ready names, see README): gitlab-ci-token, quay-push,
+# rhacs-ci-token, github-cd-write-key (optional, only when deploy=true).
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: comptech-ai-gateway-devsecops
+  namespace: comptech-devsecops
+spec:
+  params:
+    - {name: git-url, default: "https://gitlab.ocp.comptech-lab.com/comptech/comptech-ai-gateway.git"}
+    - {name: git-revision, description: commit sha to build}
+    - {name: git-before, default: "", description: "base sha (push: before, MR: target branch sha)"}
+    - {name: event, default: push, description: "push | merge_request"}
+    - {name: gitlab-project-id, default: "1"}
+    - {name: image, default: quay.apps.ocp.comptech-lab.com/zahid/comptech-ai-gateway}
+    - {name: nexus, default: "https://nexus.apps.ocp.comptech-lab.com/repository"}
+    - {name: deploy, default: "false", description: "true = bump deploy/openshift digest on GitHub (GitOps hand-off)"}
+    - {name: github-url, default: "git@github.com:zeshaq/comptech-ai-gateway.git"}
+  workspaces:
+    - name: source
+    - name: dockerconfig
+    - {name: ssh-write, optional: true}
+  results:
+    - {name: image-digest, value: $(tasks.build-upstream.results.IMAGE_DIGEST)}
+    - {name: image-ubi-digest, value: $(tasks.build-ubi.results.IMAGE_DIGEST)}
+  tasks:
+    # ---------------------------------------------------------------- source
+    - name: clone
+      params:
+        - {name: url, value: $(params.git-url)}
+        - {name: rev, value: $(params.git-revision)}
+        - {name: pid, value: $(params.gitlab-project-id)}
+      workspaces: [{name: source, workspace: source}]
+      taskSpec:
+        params: [{name: url}, {name: rev}, {name: pid}]
+        workspaces: [{name: source}]
+        results: [{name: skip}, {name: short}]
+        volumes: [{name: tok, secret: {secretName: gitlab-ci-token}}]
+        steps:
+          - name: clone
+            image: registry.redhat.io/openshift-pipelines/pipelines-git-init-rhel9@sha256:c68bcae03c8df30c59b2940518dbdf97d21349b0a7824ffd608a884c6cbc7c4d
+            volumeMounts: [{name: tok, mountPath: /tok}]
+            env: [{name: HOME, value: /tmp}]
+            script: |
+              #!/bin/sh
+              set -e
+              T=$(cat /tok/token)
+              S=$(workspaces.source.path)/src
+              rm -rf "$S"; mkdir -p "$S"; cd "$S"
+              git init -q . && git config --global --add safe.directory '*'
+              git remote add origin "$(echo $(params.url) | sed "s#https://#https://ci:${T}@#")"
+              git fetch -q --filter=blob:none --depth=50 origin "$(params.rev)" "+refs/heads/main:refs/remotes/origin/main"
+              git checkout -q FETCH_HEAD 2>/dev/null || git checkout -q "$(params.rev)"
+              git remote set-url origin "$(params.url)"
+              MSG=$(git log -1 --format=%s); echo "HEAD $(git rev-parse HEAD): $MSG"
+              case "$MSG" in "cd: deploy "*|*"[skip devsecops]"*) printf true ;; *) printf false ;; esac > $(results.skip.path)
+              git rev-parse HEAD | cut -c1-10 | tr -d '\n' > $(results.short.path)
+              # pending commit status on GitLab
+              curl -s -o /dev/null -w "gitlab status %{http_code}\n" -X POST -H "PRIVATE-TOKEN: $T" \
+                "https://gitlab.ocp.comptech-lab.com/api/v4/projects/$(params.pid)/statuses/$(params.rev)" \
+                --data "state=running&name=devsecops&target_url=https://console-openshift-console.apps.ocp.comptech-lab.com/k8s/ns/comptech-devsecops/tekton.dev~v1~PipelineRun/$(context.pipelineRun.name)" || true
+
+    # ---------------------------------------------------------------- scans (parallel)
+    - name: gitleaks
+      runAfter: [clone]
+      when: [{input: $(tasks.clone.results.skip), operator: in, values: ["false"]}]
+      params: [{name: before, value: $(params.git-before)}, {name: rev, value: $(params.git-revision)}]
+      workspaces: [{name: source, workspace: source}]
+      taskSpec:
+        params: [{name: before}, {name: rev}]
+        workspaces: [{name: source}]
+        steps:
+          - name: gitleaks
+            image: nexus-docker.apps.ocp.comptech-lab.com/zricethezav/gitleaks:v8.30.1
+            workingDir: $(workspaces.source.path)/src
+            script: |
+              #!/bin/sh
+              # Scan only the new commits (upstream history contains many fake test keys).
+              git config --global --add safe.directory '*'
+              B="$(params.before)"
+              if [ -z "$B" ] || ! git cat-file -e "$B^{commit}" 2>/dev/null || echo "$B" | grep -q '^0*$'; then RANGE="-1"; else RANGE="$B..$(params.rev)"; fi
+              echo "gitleaks range: $RANGE"
+              CFG=""; [ -f deploy/devsecops/gitleaks.toml ] && CFG="--config deploy/devsecops/gitleaks.toml"
+              gitleaks git $CFG --log-opts="$RANGE" --redact --no-banner -v --exit-code 1 .
+
+    - name: semgrep
+      runAfter: [clone]
+      when: [{input: $(tasks.clone.results.skip), operator: in, values: ["false"]}]
+      params: [{name: before, value: $(params.git-before)}]
+      workspaces: [{name: source, workspace: source}]
+      taskSpec:
+        params: [{name: before}]
+        workspaces: [{name: source}]
+        steps:
+          - name: semgrep
+            image: nexus-docker.apps.ocp.comptech-lab.com/semgrep/semgrep:1.181.1
+            workingDir: $(workspaces.source.path)/src
+            env: [{name: HOME, value: /tmp}, {name: SEMGREP_SEND_METRICS, value: "off"}]
+            computeResources: {requests: {cpu: 500m, memory: 2Gi}, limits: {memory: 6Gi}}
+            script: |
+              #!/bin/sh
+              git config --global --add safe.directory '*'
+              B="$(params.before)"; BASE=""
+              if [ -n "$B" ] && git cat-file -e "$B^{commit}" 2>/dev/null; then BASE="--baseline-commit $B"; fi
+              echo "semgrep baseline: ${BASE:-none (full scan, report only)}"
+              semgrep scan --config p/python --config p/typescript --config p/secrets $BASE \
+                --exclude tests --exclude 'ui/litellm-dashboard/vendor' --exclude enterprise \
+                --severity ERROR --metrics off --timeout 60 -j 2 --sarif -o /tmp/semgrep.sarif --text \
+                $( [ -n "$BASE" ] && echo --error )
+              rc=$?
+              echo "semgrep rc=$rc (blocking only on new ERROR findings vs. baseline)"
+              exit $rc
+
+    - name: trivy-fs
+      runAfter: [clone]
+      when: [{input: $(tasks.clone.results.skip), operator: in, values: ["false"]}]
+      workspaces: [{name: source, workspace: source}]
+      taskSpec:
+        workspaces: [{name: source}]
+        steps:
+          - name: trivy-fs
+            image: nexus-docker.apps.ocp.comptech-lab.com/aquasec/trivy:0.76.1
+            workingDir: $(workspaces.source.path)/src
+            env: [{name: TRIVY_CACHE_DIR, value: $(workspaces.source.path)/.trivy}, {name: HOME, value: /tmp}]
+            computeResources: {requests: {cpu: 300m, memory: 1Gi}, limits: {memory: 4Gi}}
+            script: |
+              #!/bin/sh
+              set -e
+              IGN=deploy/devsecops/trivyignore.yaml
+              trivy fs --quiet --scanners vuln,license --severity HIGH,CRITICAL --skip-dirs tests --skip-dirs enterprise \
+                --format table --ignorefile $IGN . | tail -80 || true
+              # Gate: fixable CRITICAL vulns in lockfiles (uv.lock, package-lock.json) after allowlist
+              trivy fs --quiet --scanners vuln --severity CRITICAL --ignore-unfixed --skip-dirs tests \
+                --ignorefile $IGN --exit-code 1 --format table .
+
+    - name: unit-tests
+      runAfter: [clone]
+      when: [{input: $(tasks.clone.results.skip), operator: in, values: ["false"]}]
+      params: [{name: nexus, value: $(params.nexus)}]
+      workspaces: [{name: source, workspace: source}]
+      taskSpec:
+        params: [{name: nexus}]
+        workspaces: [{name: source}]
+        steps:
+          - name: pytest-subset
+            image: registry.access.redhat.com/ubi9/python-312:latest
+            workingDir: $(workspaces.source.path)/src
+            env:
+              - {name: HOME, value: /tmp}
+              - {name: PIP_INDEX_URL, value: "$(params.nexus)/pypi-group/simple"}
+              - {name: PIP_DISABLE_PIP_VERSION_CHECK, value: "1"}
+            computeResources: {requests: {cpu: 500m, memory: 1Gi}, limits: {memory: 4Gi}}
+            script: |
+              #!/bin/sh
+              set -e
+              python3 -m venv /tmp/v && . /tmp/v/bin/activate
+              pip install -q -e . pytest pytest-asyncio pytest-mock respx
+              # Fast, network-free subset; extend in deploy/devsecops/unit-tests.txt
+              python -m pytest -q -x -p no:cacheprovider $(grep -v '^#' deploy/devsecops/unit-tests.txt)
+
+    # ---------------------------------------------------------------- build (both images)
+    - name: build-upstream
+      runAfter: [gitleaks, semgrep, trivy-fs, unit-tests]
+      taskRef:
+        resolver: cluster
+        params: [{name: kind, value: task}, {name: name, value: buildah}, {name: namespace, value: openshift-pipelines}]
+      params:
+        - {name: IMAGE, value: "$(params.image):$(params.git-revision)"}
+        - {name: DOCKERFILE, value: ./src/Dockerfile}
+        - {name: CONTEXT, value: src}
+        - {name: BUILD_EXTRA_ARGS, value: "--jobs=1 --build-arg UI_BUILD_IMAGE=nexus-docker.apps.ocp.comptech-lab.com/library/node:24.19-alpine3.24@sha256:d32cdf619f63fe0471182d08996dd516c6275bb5fd31ae06e55a570bd9e1ad43"}
+      workspaces: [{name: source, workspace: source}, {name: dockerconfig, workspace: dockerconfig}]
+
+    - name: build-ubi
+      runAfter: [gitleaks, semgrep, trivy-fs, unit-tests]
+      taskRef:
+        resolver: cluster
+        params: [{name: kind, value: task}, {name: name, value: buildah}, {name: namespace, value: openshift-pipelines}]
+      params:
+        - {name: IMAGE, value: "$(params.image):$(params.git-revision)-ubi"}
+        - {name: DOCKERFILE, value: ./src/Dockerfile.ubi}
+        - {name: CONTEXT, value: src}
+        - {name: BUILD_EXTRA_ARGS, value: "--jobs=1 --build-arg NPM_REGISTRY=$(params.nexus)/npm-group/ --build-arg PIP_INDEX_URL=$(params.nexus)/pypi-group/simple"}
+      workspaces: [{name: source, workspace: source}, {name: dockerconfig, workspace: dockerconfig}]
+
+    # ---------------------------------------------------------------- per-image gates
+    - name: gate-upstream
+      runAfter: [build-upstream]
+      taskRef: {name: image-gate}
+      params:
+        - {name: ref, value: "$(params.image)@$(tasks.build-upstream.results.IMAGE_DIGEST)"}
+        - {name: label, value: upstream}
+      workspaces: [{name: source, workspace: source}, {name: dockerconfig, workspace: dockerconfig}]
+
+    - name: gate-ubi
+      runAfter: [build-ubi]
+      taskRef: {name: image-gate}
+      params:
+        - {name: ref, value: "$(params.image)@$(tasks.build-ubi.results.IMAGE_DIGEST)"}
+        - {name: label, value: ubi}
+      workspaces: [{name: source, workspace: source}, {name: dockerconfig, workspace: dockerconfig}]
+
+    - name: smoke-upstream
+      runAfter: [build-upstream]
+      taskRef: {name: smoke-test}
+      params: [{name: ref, value: "$(params.image)@$(tasks.build-upstream.results.IMAGE_DIGEST)"}]
+
+    - name: smoke-ubi
+      runAfter: [build-ubi]
+      taskRef: {name: smoke-test}
+      params: [{name: ref, value: "$(params.image)@$(tasks.build-ubi.results.IMAGE_DIGEST)"}]
+
+    # ---------------------------------------------------------------- tag + GitOps hand-off (main only)
+    - name: tag
+      runAfter: [gate-upstream, smoke-upstream, gate-ubi, smoke-ubi]
+      when: [{input: $(params.event), operator: in, values: ["push"]}]
+      params:
+        - {name: image, value: $(params.image)}
+        - {name: short, value: $(tasks.clone.results.short)}
+        - {name: d1, value: $(tasks.build-upstream.results.IMAGE_DIGEST)}
+        - {name: d2, value: $(tasks.build-ubi.results.IMAGE_DIGEST)}
+      workspaces: [{name: dockerconfig, workspace: dockerconfig}]
+      taskSpec:
+        params: [{name: image}, {name: short}, {name: d1}, {name: d2}]
+        workspaces: [{name: dockerconfig}]
+        steps:
+          - name: skopeo
+            image: registry.redhat.io/rhel9/skopeo:latest
+            script: |
+              set -e
+              A="--authfile $(workspaces.dockerconfig.path)/.dockerconfigjson"
+              skopeo copy $A --all docker://$(params.image)@$(params.d1) docker://$(params.image):$(params.short)-secure
+              skopeo copy $A --all docker://$(params.image)@$(params.d2) docker://$(params.image):$(params.short)-ubi
+
+    - name: gitops-bump
+      runAfter: [tag]
+      when:
+        - {input: $(params.deploy), operator: in, values: ["true"]}
+        - {input: $(params.event), operator: in, values: ["push"]}
+      params:
+        - {name: git-url, value: $(params.github-url)}
+        - {name: short, value: $(tasks.clone.results.short)}
+        - {name: digest, value: $(tasks.build-upstream.results.IMAGE_DIGEST)}
+      workspaces: [{name: ssh, workspace: ssh-write}]
+      taskSpec:
+        params: [{name: git-url}, {name: short}, {name: digest}]
+        workspaces: [{name: ssh}]
+        steps:
+          - name: commit-push
+            image: registry.redhat.io/openshift-pipelines/pipelines-git-init-rhel9@sha256:c68bcae03c8df30c59b2940518dbdf97d21349b0a7824ffd608a884c6cbc7c4d
+            env: [{name: HOME, value: /tmp}]
+            script: |
+              #!/bin/sh
+              # Same convention as deploy/cd (bump-manifest): Argo CD syncs deploy/openshift.
+              set -e
+              mkdir -p /tmp/.ssh && cp $(workspaces.ssh.path)/* /tmp/.ssh/ && chmod 600 /tmp/.ssh/*
+              export GIT_SSH_COMMAND="ssh -i /tmp/.ssh/id_ecdsa -o UserKnownHostsFile=/tmp/.ssh/known_hosts -o IdentitiesOnly=yes"
+              git config --global user.name "Comptech DevSecOps"; git config --global user.email "devsecops@comptech-lab.com"
+              for a in 1 2 3; do
+                rm -rf /tmp/r && git clone -q --depth 5 --branch main "$(params.git-url)" /tmp/r && cd /tmp/r
+                sed -i "s|^\(    digest: \)sha256:[0-9a-f]*|\1$(params.digest)|" deploy/openshift/kustomization.yaml
+                git diff --quiet && { echo "already deployed"; exit 0; }
+                git commit -qam "cd: deploy $(params.short) ($(params.digest)) [skip ci] (devsecops-gated)"
+                git push -q origin HEAD:main && exit 0; cd /; sleep 5
+              done; exit 1
+
+  finally:
+    - name: report-gitlab
+      params:
+        - {name: status, value: $(tasks.status)}
+        - {name: rev, value: $(params.git-revision)}
+        - {name: pid, value: $(params.gitlab-project-id)}
+      taskSpec:
+        params: [{name: status}, {name: rev}, {name: pid}]
+        volumes: [{name: tok, secret: {secretName: gitlab-ci-token}}]
+        steps:
+          - name: status
+            image: registry.access.redhat.com/ubi9/ubi-minimal:latest
+            volumeMounts: [{name: tok, mountPath: /tok}]
+            script: |
+              #!/bin/sh
+              case "$(params.status)" in Succeeded|Completed) S=success ;; *) S=failed ;; esac
+              curl -s -o /dev/null -w "gitlab status $S %{http_code}\n" -X POST -H "PRIVATE-TOKEN: $(cat /tok/token)" \
+                "https://gitlab.ocp.comptech-lab.com/api/v4/projects/$(params.pid)/statuses/$(params.rev)" \
+                --data "state=$S&name=devsecops&description=Tekton $(params.status)&target_url=https://console-openshift-console.apps.ocp.comptech-lab.com/k8s/ns/comptech-devsecops/tekton.dev~v1~PipelineRun/$(context.pipelineRun.name)"

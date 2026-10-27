@@ -1,0 +1,58 @@
+# GitHub (source of truth) -> GitLab CE read-only mirror. GitLab CE has no pull mirroring.
+# Secrets (created out-of-band, never committed): github-mirror-key (id_ecdsa, known_hosts),
+# gitlab-mirror-token (token: GitLab project access token, write_repository, Maintainer).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: mirror-cache, namespace: comptech-devsecops}
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 5Gi}}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: github-to-gitlab-mirror, namespace: comptech-devsecops}
+spec:
+  schedule: "*/5 * * * *"
+  suspend: true   # set false after first successful run (see README)
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 1500
+      template:
+        spec:
+          restartPolicy: Never
+          affinity:
+            nodeAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                nodeSelectorTerms:
+                - matchExpressions: [{key: node-role.kubernetes.io/gpu, operator: DoesNotExist}]
+          containers:
+          - name: mirror
+            image: registry.redhat.io/openshift-pipelines/pipelines-git-init-rhel9@sha256:c68bcae03c8df30c59b2940518dbdf97d21349b0a7824ffd608a884c6cbc7c4d
+            command: ["/bin/sh","-ec"]
+            args:
+            - |
+              export HOME=/tmp
+              cp /keys/id_ecdsa /tmp/id && chmod 600 /tmp/id
+              export GIT_SSH_COMMAND="ssh -i /tmp/id -o UserKnownHostsFile=/keys/known_hosts -o StrictHostKeyChecking=yes"
+              R=/cache/mirror.git
+              if [ ! -f $R/.complete ]; then rm -rf $R; git clone --bare --progress git@github.com:zeshaq/comptech-ai-gateway.git $R; touch $R/.complete; fi
+              cd $R
+              git fetch --prune origin '+refs/heads/*:refs/heads/*' '+refs/tags/*:refs/tags/*'
+              T=$(cat /tok/token)
+              git -c http.postBuffer=524288000 push --force --prune \
+                "https://mirror:${T}@gitlab.ocp.comptech-lab.com/comptech/comptech-ai-gateway.git" \
+                '+refs/heads/*:refs/heads/*' '+refs/tags/*:refs/tags/*'
+              echo "mirrored $(git rev-parse main)"
+            volumeMounts:
+            - {name: cache, mountPath: /cache}
+            - {name: keys, mountPath: /keys, readOnly: true}
+            - {name: tok, mountPath: /tok, readOnly: true}
+            resources: {requests: {cpu: 100m, memory: 256Mi}, limits: {memory: 1Gi}}
+          volumes:
+          - {name: cache, persistentVolumeClaim: {claimName: mirror-cache}}
+          - {name: keys, secret: {secretName: github-mirror-key}}
+          - {name: tok, secret: {secretName: gitlab-mirror-token}}

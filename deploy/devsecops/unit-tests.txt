@@ -1,4 +1,5 @@
-# Fast, network-free pytest subset run by the DevSecOps pipeline (one path per line)
+# Fast, network-free pytest subset run by the DevSecOps pipeline (one path per line).
+# Keep this list small and free of optional/dev-only imports (vcr, fastapi, openai SDK, …).
+# Broader coverage lives in upstream CI; this gate proves the built image can import and run tests.
 tests/unit/caching/test_dual_cache.py
 tests/unit/caching/test_disk_cache.py
-tests/unit/litellm_core_utils

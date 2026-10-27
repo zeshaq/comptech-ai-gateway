@@ -21,7 +21,6 @@ spec:
     - name: dockerconfig
   results:
     - {name: image-digest, value: $(tasks.build-upstream.results.IMAGE_DIGEST)}
-    - {name: image-ubi-digest, value: $(tasks.build-ubi.results.IMAGE_DIGEST)}
   tasks:
     # ---------------------------------------------------------------- source
     - name: clone
@@ -138,6 +137,7 @@ spec:
     # ---------------------------------------------------------------- build (both images)
     - name: build-upstream
       runAfter: [gitleaks, semgrep, trivy-fs]
+      when: [{input: $(tasks.clone.results.skip), operator: in, values: ["false"]}]
       taskRef:
         resolver: cluster
         params: [{name: kind, value: task}, {name: name, value: buildah}, {name: namespace, value: openshift-pipelines}]
@@ -150,6 +150,8 @@ spec:
 
     - name: build-ubi
       runAfter: [gitleaks, semgrep, trivy-fs]
+      onError: continue   # UBI variant is informational; must not block the upstream image
+      when: [{input: $(tasks.clone.results.skip), operator: in, values: ["false"]}]
       taskRef:
         resolver: cluster
         params: [{name: kind, value: task}, {name: name, value: buildah}, {name: namespace, value: openshift-pipelines}]
@@ -170,6 +172,7 @@ spec:
       workspaces: [{name: source, workspace: source}, {name: dockerconfig, workspace: dockerconfig}]
 
     - name: gate-ubi
+      onError: continue
       runAfter: [build-ubi]
       taskRef: {name: image-gate}
       params:
@@ -210,22 +213,22 @@ spec:
       params: [{name: ref, value: "$(params.image)@$(tasks.build-upstream.results.IMAGE_DIGEST)"}]
 
     - name: smoke-ubi
+      onError: continue
       runAfter: [build-ubi]
       taskRef: {name: smoke-test}
       params: [{name: ref, value: "$(params.image)@$(tasks.build-ubi.results.IMAGE_DIGEST)"}]
 
     # ---------------------------------------------------------------- tag scanned images (main only)
     - name: tag
-      runAfter: [gate-upstream, smoke-upstream, unit-tests, gate-ubi, smoke-ubi]
+      runAfter: [gate-upstream, smoke-upstream, unit-tests]
       when: [{input: $(params.event), operator: in, values: ["push"]}]
       params:
         - {name: image, value: $(params.image)}
         - {name: short, value: $(tasks.clone.results.short)}
         - {name: d1, value: $(tasks.build-upstream.results.IMAGE_DIGEST)}
-        - {name: d2, value: $(tasks.build-ubi.results.IMAGE_DIGEST)}
       workspaces: [{name: dockerconfig, workspace: dockerconfig}]
       taskSpec:
-        params: [{name: image}, {name: short}, {name: d1}, {name: d2}]
+        params: [{name: image}, {name: short}, {name: d1}]
         workspaces: [{name: dockerconfig}]
         steps:
           - name: skopeo
@@ -234,7 +237,6 @@ spec:
               set -e
               A="--authfile $(workspaces.dockerconfig.path)/.dockerconfigjson"
               skopeo copy $A --all docker://$(params.image)@$(params.d1) docker://$(params.image):$(params.short)-secure
-              skopeo copy $A --all docker://$(params.image)@$(params.d2) docker://$(params.image):$(params.short)-ubi
 
 
   finally:

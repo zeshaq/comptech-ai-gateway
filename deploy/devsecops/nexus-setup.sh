@@ -6,7 +6,7 @@ c(){ curl -s -o /tmp/nx.out -w "%{http_code} $1 $2\n" -u "admin:$NEXUS_ADMIN_PAS
 ST='"storage":{"blobStoreName":"default","strictContentTypeValidation":true}'
 PX(){ echo "\"proxy\":{\"remoteUrl\":\"$1\",\"contentMaxAge\":1440,\"metadataMaxAge\":60},\"negativeCache\":{\"enabled\":true,\"timeToLive\":10},\"httpClient\":{\"blocked\":false,\"autoBlock\":true}"; }
 c PUT /v1/security/anonymous '{"enabled":true,"userId":"anonymous","realmName":"NexusAuthorizingRealm"}'
-c PUT /v1/security/realms/active '["NexusAuthenticatingRealm","DockerToken"]'
+c PUT /v1/security/realms/active '["NexusAuthenticatingRealm","DockerToken","rutauth-realm"]'
 c POST /v1/repositories/pypi/proxy "{\"name\":\"pypi-proxy\",\"online\":true,$ST,$(PX https://pypi.org)}"
 c POST /v1/repositories/pypi/group "{\"name\":\"pypi-group\",\"online\":true,$ST,\"group\":{\"memberNames\":[\"pypi-proxy\"]}}"
 c POST /v1/repositories/npm/proxy "{\"name\":\"npm-proxy\",\"online\":true,$ST,$(PX https://registry.npmjs.org)}"

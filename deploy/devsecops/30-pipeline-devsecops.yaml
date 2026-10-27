@@ -199,12 +199,14 @@ spec:
               - {name: HOME, value: /tmp}
               - {name: PIP_INDEX_URL, value: "$(params.nexus)/pypi-group/simple"}
               - {name: PIP_DISABLE_PIP_VERSION_CHECK, value: "1"}
+              - {name: PIP_NO_INPUT, value: "1"}
+              - {name: PIP_DEFAULT_TIMEOUT, value: "120"}
             computeResources: {requests: {cpu: 500m, memory: 1Gi}, limits: {memory: 4Gi}}
             script: |
               #!/bin/sh
               set -e
               python3 -m venv --system-site-packages /tmp/v && . /tmp/v/bin/activate
-              pip install -q --timeout 120 pytest pytest-asyncio pytest-mock pytest-socket respx boto3 hypothesis
+              pip install -q --no-input --timeout 120 pytest pytest-asyncio pytest-mock pytest-socket respx boto3 hypothesis
               python -m pytest -q -x -p no:cacheprovider --rootdir=. $(grep -v '^#' deploy/devsecops/unit-tests.txt)
 
     - name: smoke-upstream

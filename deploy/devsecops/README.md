@@ -57,8 +57,12 @@ Builds pull through Nexus CE (npm, PyPI, cargo, Docker proxies).
 ## Nexus repositories
 `pypi-proxy`→`pypi-group` (`/repository/pypi-group/simple`), `npm-proxy`→`npm-group`, `apt-debian-proxy`,
 `yum-ubi9-proxy`, `cargo-proxy` (crates.io, used by Dockerfile.ubi via CARGO_REGISTRY), Docker proxies `docker-dockerhub-proxy`, `docker-ghcr-proxy`, `docker-cgr-proxy`,
-`docker-redhat-access-proxy` → `docker-group` (connector :8082 behind route `nexus-docker`). Anonymous read is on;
-admin creds only in `/home/box/.secrets/nexus.env`. Re-run `nexus-setup.sh` to recreate repos.
+`docker-redhat-access-proxy` → `docker-group` (connector :8082 behind route `nexus-docker`). Anonymous read is on (security/anonymous enabled; role `nx-anonymous` has
+`nx-repository-view-*-*-read|browse`). If pip gets HTTP 401 from
+`/repository/pypi-group/simple`, re-enable with `nexus-setup.sh` (or PUT
+`/service/rest/v1/security/anonymous`). Pipelines set `PIP_NO_INPUT=1` so a
+401 fails closed instead of prompting. Admin creds only in
+`/home/box/.secrets/nexus.env`. Re-run `nexus-setup.sh` to recreate repos.
 Limits: Wolfi `apk` has no Nexus CE format (upstream Dockerfile apk stays direct); `uv.lock` pins
 `files.pythonhosted.org` URLs, so uv-based builds only partially use the PyPI proxy. npm (`NPM_REGISTRY`) and the
 pip-based unit tests go fully through Nexus. The upstream `Dockerfile` is unchanged; only base images are redirected via `--build-arg`.

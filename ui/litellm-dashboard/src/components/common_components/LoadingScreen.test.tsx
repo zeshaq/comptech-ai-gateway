@@ -8,3 +8,10 @@ describe("LoadingScreen", () => {
     expect(screen.getByText("Loading...")).toBeInTheDocument();
   });
 });
+
+describe("LoadingScreen branding", () => {
+  it("shows the CompTech logo", () => {
+    render(<LoadingScreen />);
+    expect(screen.getByAltText("Comptech AI Gateway")).toBeInTheDocument();
+  });
+});

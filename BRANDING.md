@@ -52,3 +52,7 @@ UI patch, all behind `src/lib/comptechOffline.ts` (`COMPTECH_OFFLINE`, on unless
 
 Poppins/Inter come from `next/font/google`, which downloads them at build time and serves them from
 `/_next/static/media`, so nothing is loaded from Google at runtime. Plain doc/pricing links remain as links.
+
+## Loading screen logo
+| `ui/litellm-dashboard/public/assets/logos/comptech-loader-logo.svg` | CompTech logo (white on transparent, outlined text) shown on the initial loading screen; copied from `comptech-ai-gateway-white-transparent.svg`. **Stable filename: replace this file to change the logo**, then rebuild. Bundled into the UI (no external fetch). |
+| `ui/litellm-dashboard/src/components/common_components/LoadingScreen.tsx` | Loader: navy `#0C0C1E` background, logo, mint spinner (replaces "🚅 LiteLLM"). |

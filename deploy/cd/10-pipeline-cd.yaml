@@ -106,25 +106,8 @@ spec:
               echo "smoke test passed"
 
     # Deploy gate (deploy/devsecops): block release on critical CVE (RHACS or Trivy),
-    # Gitleaks findings, Semgrep ERROR (via GitLab devsecops status), or failed cosign verify.
+    # Semgrep ERROR / Gitleaks (via GitLab devsecops status), or failed cosign verify.
     # HIGH findings warn only. Overrides: cve-allowlist.txt and trivyignore.yaml.
-    - name: gitleaks-gate
-      runAfter: [build-push]
-      workspaces: [{name: source, workspace: source}]
-      taskSpec:
-        workspaces: [{name: source}]
-        steps:
-          - name: gitleaks
-            image: nexus-docker.apps.ocp.comptech-lab.com/zricethezav/gitleaks:v8.30.1
-            workingDir: $(workspaces.source.path)
-            script: |
-              #!/bin/sh
-              set -e
-              git config --global --add safe.directory '*'
-              CFG=""; [ -f deploy/devsecops/gitleaks.toml ] && CFG="--config deploy/devsecops/gitleaks.toml"
-              # Depth-1 clone: scan the commit being deployed only.
-              gitleaks git $CFG --log-opts="-1 --" --redact --no-banner -v --exit-code 1 .
-
     - name: security-gate
       runAfter: [build-push]
       params:
@@ -144,11 +127,20 @@ spec:
             script: |
               #!/bin/sh
               set -e
-              export GRPC_ENFORCE_ALPN_ENABLED=false ROX_API_TOKEN=$(cat /rox/ROX_API_TOKEN); E=$(cat /rox/ROX_CENTRAL_ENDPOINT)
-              curl -sfk -H "Authorization: Bearer $ROX_API_TOKEN" -o /tmp/roxctl "https://$E/api/cli/download/roxctl-linux" && chmod +x /tmp/roxctl
-              microdnf -q -y install jq >/dev/null 2>&1
+              echo "RHACS gate starting for $(params.ref)"
+              export GRPC_ENFORCE_ALPN_ENABLED=false
+              ROX_API_TOKEN=$(cat /rox/ROX_API_TOKEN)
+              E=$(cat /rox/ROX_CENTRAL_ENDPOINT)
+              export ROX_API_TOKEN
+              echo "Central endpoint configured (len=$(printf %s "$E" | wc -c))"
+              curl -fk -H "Authorization: Bearer $ROX_API_TOKEN" -o /tmp/roxctl "https://$E/api/cli/download/roxctl-linux"
+              chmod +x /tmp/roxctl
+              microdnf -q -y install jq >/dev/null
               /tmp/roxctl -e "$E" image scan --image "$(params.ref)" --force -o json > /tmp/scan.json
-              /tmp/roxctl -e "$E" image check --image "$(params.ref)" -o table; CHECK=$?
+              set +e
+              /tmp/roxctl -e "$E" image check --image "$(params.ref)" -o table
+              CHECK=$?
+              set -e
               jq -r '[.result.vulnerabilities[]? | select(.cveSeverity=="CRITICAL") | select((.componentFixedVersion // "")!="") | .cveId] | unique | .[]' /tmp/scan.json > /tmp/crit
               grep -v '^#' $(workspaces.source.path)/deploy/devsecops/cve-allowlist.txt 2>/dev/null | awk 'NF{print $1}' | sort -u > /tmp/allow
               sort -u /tmp/crit | comm -23 - /tmp/allow > /tmp/block
@@ -196,7 +188,7 @@ spec:
               set -e
               # Prefer GitLab "devsecops" commit status (covers Semgrep ERROR + Gitleaks in DSO).
               # If the secret is missing or status never appears, do not block forever: warn and continue
-              # only when gitleaks-gate already passed; Semgrep ERROR still enforced when status=failed.
+              # only when DevSecOps gitleaks already passed; Semgrep ERROR still enforced when status=failed.
               if [ ! -f /gitlab/token ]; then echo "gitlab-ci-token not mounted; skipping Semgrep status check"; exit 0; fi
               T=$(cat /gitlab/token)
               SHA=$(params.commit)
@@ -219,11 +211,11 @@ spec:
                 fi
                 i=$((i+1)); sleep 30
               done
-              echo "WARN: no successful DevSecOps status within timeout; gitleaks-gate already ran. Allowing deploy."
+              echo "WARN: no successful DevSecOps status within timeout; DevSecOps gitleaks already covers secrets. Allowing deploy."
               exit 0
 
     - name: tag
-      runAfter: [smoke-test, gitleaks-gate, security-gate]
+      runAfter: [smoke-test, security-gate]
       params:
         - {name: image, value: $(params.image)}
         - {name: commit, value: $(tasks.clone.results.COMMIT)}

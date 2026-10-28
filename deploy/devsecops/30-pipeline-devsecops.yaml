@@ -1,7 +1,7 @@
 # Comptech AI Gateway DevSecOps pipeline (OpenShift Pipelines / Tekton), namespace comptech-devsecops.
 # Trigger: GitLab CE webhook (push to main, merge requests) -> EventListener (40-triggers.yaml).
-# Secrets (never in git; ExternalSecret-ready names, see README): gitlab-ci-token, quay-push,
-# rhacs-ci-token. This pipeline gates and publishes; it never deploys (deploy/cd owns CD).
+# Secrets (never in git; ExternalSecret-ready names, see README): gitlab-ci-token, build-registries
+# (Quay+Nexus), nexus-ci (username/password), rhacs-ci-token. This pipeline gates and publishes; it never deploys (deploy/cd owns CD).
 apiVersion: tekton.dev/v1
 kind: Pipeline
 metadata:
@@ -134,9 +134,44 @@ spec:
               timeout 900 trivy fs --quiet --scanners vuln --severity CRITICAL --ignore-unfixed --skip-dirs tests \
                 --ignorefile $IGN --exit-code 1 --format table .
 
+    # Write Nexus basic-auth files into the build context for Dockerfile.ubi (anonymous read is off).
+    - name: prepare-nexus-auth
+      runAfter: [gitleaks, semgrep, trivy-fs]
+      when: [{input: $(tasks.clone.results.skip), operator: in, values: ["false"]}]
+      params: [{name: nexus, value: $(params.nexus)}]
+      workspaces: [{name: source, workspace: source}]
+      taskSpec:
+        params: [{name: nexus}]
+        workspaces: [{name: source}]
+        volumes: [{name: nexus-ci, secret: {secretName: nexus-ci}}]
+        steps:
+          - name: write-auth
+            image: registry.access.redhat.com/ubi9/ubi-minimal:latest
+            volumeMounts: [{name: nexus-ci, mountPath: /nexus-ci, readOnly: true}]
+            env: [{name: NEXUS_BASE, value: "$(params.nexus)"}]
+            script: |
+              #!/bin/sh
+              set -e
+              microdnf -q -y install python3 >/dev/null 2>&1
+              export SRC=$(workspaces.source.path)/src
+              python3 -c '
+              import pathlib, urllib.parse, os
+              u = pathlib.Path("/nexus-ci/NEXUS_CI_USER").read_text().strip()
+              p = urllib.parse.quote(pathlib.Path("/nexus-ci/NEXUS_CI_PASS").read_text().strip(), safe="")
+              host_base = os.environ["NEXUS_BASE"]
+              auth_base = "https://%s:%s@" % (u, p) + host_base[len("https://"):]
+              auth = pathlib.Path(os.environ["SRC"]) / "nexus-auth"
+              auth.mkdir(exist_ok=True)
+              (auth / ".npmrc").write_text("registry=%s/npm-group/\nalways-auth=true\n" % auth_base)
+              (auth / "pip.conf").write_text("[global]\nindex-url = %s/pypi-group/simple\ntrusted-host = nexus.apps.ocp.comptech-lab.com\n" % auth_base)
+              (auth / "cargo-config.toml").write_text("[source.crates-io]\nreplace-with = \"mirror\"\n[source.mirror]\nregistry = \"sparse+%s/cargo-proxy/\"\n[net]\nretry = 10\n" % auth_base)
+              (auth / "yum-mirror").write_text(auth_base + "/yum-ubi9-proxy")
+              print("nexus auth files written under nexus-auth/")
+              '
+
     # ---------------------------------------------------------------- build (both images)
     - name: build-upstream
-      runAfter: [gitleaks, semgrep, trivy-fs]
+      runAfter: [prepare-nexus-auth]
       when: [{input: $(tasks.clone.results.skip), operator: in, values: ["false"]}]
       taskRef:
         resolver: cluster
@@ -149,7 +184,7 @@ spec:
       workspaces: [{name: source, workspace: source}, {name: dockerconfig, workspace: dockerconfig}]
 
     - name: build-ubi
-      runAfter: [gitleaks, semgrep, trivy-fs]
+      runAfter: [prepare-nexus-auth]
       onError: continue   # UBI variant is informational; must not block the upstream image
       when: [{input: $(tasks.clone.results.skip), operator: in, values: ["false"]}]
       taskRef:
@@ -191,20 +226,24 @@ spec:
       taskSpec:
         params: [{name: ref}, {name: nexus}]
         workspaces: [{name: source}]
+        volumes: [{name: nexus-ci, secret: {secretName: nexus-ci}}]
         steps:
           - name: pytest-subset
             image: $(params.ref)
             workingDir: $(workspaces.source.path)/src
+            volumeMounts: [{name: nexus-ci, mountPath: /nexus-ci, readOnly: true}]
             env:
               - {name: HOME, value: /tmp}
-              - {name: PIP_INDEX_URL, value: "$(params.nexus)/pypi-group/simple"}
               - {name: PIP_DISABLE_PIP_VERSION_CHECK, value: "1"}
               - {name: PIP_NO_INPUT, value: "1"}
               - {name: PIP_DEFAULT_TIMEOUT, value: "120"}
+              - {name: NEXUS_BASE, value: "$(params.nexus)"}
             computeResources: {requests: {cpu: 500m, memory: 1Gi}, limits: {memory: 4Gi}}
             script: |
               #!/bin/sh
               set -e
+              # Authenticated Nexus PyPI (anonymous read is off). Credentials never printed.
+              export PIP_INDEX_URL=$(python3 -c "import pathlib,urllib.parse; u=pathlib.Path('/nexus-ci/NEXUS_CI_USER').read_text().strip(); p=urllib.parse.quote(pathlib.Path('/nexus-ci/NEXUS_CI_PASS').read_text().strip(),safe=''); import os; b=os.environ['NEXUS_BASE']+'/pypi-group/simple'; print(b.replace('https://','https://%s:%s@'%(u,p),1))")
               # Runtime deps live in /app/.venv (Wolfi image). A fresh venv hides them, so keep
               # that site-packages on PYTHONPATH and install only test-only packages into /tmp/testdeps.
               cd "$(workspaces.source.path)/src"

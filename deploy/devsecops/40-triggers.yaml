@@ -51,7 +51,7 @@ spec:
                 resources: {requests: {storage: 30Gi}}
           - name: dockerconfig
             secret:
-              secretName: quay-push
+              secretName: build-registries
               items:
                 - {key: .dockerconfigjson, path: .dockerconfigjson}
                 - {key: .dockerconfigjson, path: config.json}

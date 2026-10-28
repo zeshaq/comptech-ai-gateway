@@ -239,7 +239,6 @@ export default function TelemetrySettingsPage() {
         <p className="text-xs text-muted-foreground">{destinationText(settings)}. Changes apply from the next window</p>
         <p className="text-xs text-muted-foreground">
           Off by default. Each switch adds aggregated counts, never prompts, responses, keys, ids or header values.
-          LITELLM_TELEMETRY_DISABLED=true turns everything off
         </p>
       </section>
       <ReportPreview settings={settings} />

@@ -27,4 +27,4 @@ spec:
           resources: {requests: {storage: 20Gi}}
     - {name: ssh-creds, secret: {secretName: github-deploy-key}}
     - {name: ssh-write, secret: {secretName: github-cd-write-key}}
-    - {name: dockerconfig, secret: {secretName: quay-push}}
+    - {name: dockerconfig, secret: {secretName: build-registries}}

@@ -1,5 +1,7 @@
-# Git poller: GitHub can't call into the lab, so every 5 min a CronJob checks main's HEAD
-# and starts the CD PipelineRun once per new commit (label cd.comptech-lab.com/sha).
+# Git poller: GitHub can't call into the lab, so every 5 min a CronJob finds the latest
+# code commit on main (skipping [skip ci] and "cd: deploy ..." subjects) and starts the CD
+# PipelineRun once per that commit (label cd.comptech-lab.com/sha). A later docs-only
+# [skip ci] commit no longer blocks deploying an earlier code change.
 # Needs the ConfigMap cd-pipelinerun-template (from 20-pipelinerun-cd.yaml), see deploy/README.md.
 # Suspend:  oc -n comptech-ai-gateway-ci patch cronjob cd-git-poller -p '{"spec":{"suspend":true}}'
 apiVersion: v1
@@ -47,7 +49,7 @@ spec:
                   - matchExpressions:
                       - {key: node-role.kubernetes.io/gpu, operator: DoesNotExist}
           initContainers:
-            - name: ls-remote
+            - name: pick-sha
               image: registry.redhat.io/openshift-pipelines/pipelines-git-init-rhel9@sha256:c68bcae03c8df30c59b2940518dbdf97d21349b0a7824ffd608a884c6cbc7c4d
               env: [{name: HOME, value: /tmp}]
               command: [sh, -c]
@@ -55,13 +57,27 @@ spec:
                 - |
                   set -e
                   mkdir -p /tmp/.ssh && cp /ssh/* /tmp/.ssh/ && chmod 600 /tmp/.ssh/*
-                  GIT_SSH_COMMAND="ssh -i /tmp/.ssh/id_ecdsa -o UserKnownHostsFile=/tmp/.ssh/known_hosts" \
-                    git ls-remote git@github.com:zeshaq/comptech-ai-gateway.git refs/heads/main | cut -c1-10 > /work/sha
-                  echo "main=$(cat /work/sha)"
+                  export GIT_SSH_COMMAND="ssh -i /tmp/.ssh/id_ecdsa -o UserKnownHostsFile=/tmp/.ssh/known_hosts"
+                  # Shallow tip + recent history so we can walk past [skip ci] docs commits.
+                  rm -rf /work/repo
+                  git clone --depth 30 --filter=blob:none --no-tags --single-branch \
+                    git@github.com:zeshaq/comptech-ai-gateway.git /work/repo
+                  cd /work/repo
+                  SHA=""
+                  git log --format='%H %s' -n 30 > /work/log.txt
+                  while read -r full msg; do
+                    case "$msg" in
+                      "cd: deploy "*|*"[skip ci]"*) continue ;;
+                      *) SHA=$(echo "$full" | cut -c1-10); echo "$full" > /work/full; break ;;
+                    esac
+                  done < /work/log.txt
+                  [ -n "$SHA" ] || { echo "no deployable code commit in last 30"; exit 0; }
+                  echo "$SHA" > /work/sha
+                  echo "code_sha=$SHA subject=$(git log -1 --format=%s "$SHA")"
               volumeMounts:
                 - {name: ssh, mountPath: /ssh, readOnly: true}
                 - {name: work, mountPath: /work}
-              resources: {requests: {cpu: 10m, memory: 32Mi}}
+              resources: {requests: {cpu: 10m, memory: 64Mi}}
           containers:
             - name: trigger
               image: quay.io/openshift-release-dev/ocp-v4.0-art-dev@sha256:9756f66b13c827c89de7b79a9719e60c880cdb1983dece873d478b01679dd0ee   # = openshift/cli:latest on ocp; update after cluster upgrades
@@ -69,12 +85,16 @@ spec:
               args:
                 - |
                   set -e
-                  SHA=$(cat /work/sha); [ -n "$SHA" ] || exit 1
+                  SHA=$(cat /work/sha 2>/dev/null || true)
+                  [ -n "$SHA" ] || { echo "nothing to deploy"; exit 0; }
+                  FULL=$(cat /work/full)
                   if [ -n "$(oc get pipelinerun -l cd.comptech-lab.com/sha=$SHA -o name)" ]; then echo "$SHA already handled"; exit 0; fi
-                  # one CD run at a time; the next poll picks up whatever main is then
+                  # one CD run at a time; the next poll picks up whatever the latest code commit is then
                   if oc get pipelinerun -l app.kubernetes.io/part-of=comptech-ai-gateway-cd -o jsonpath='{range .items[*]}{.status.conditions[0].status}{"\n"}{end}' | grep -qx Unknown; then echo "CD run in progress, skipping"; exit 0; fi
                   oc get cm cd-pipelinerun-template -o jsonpath='{.data.pipelinerun\.yaml}' \
+                    | sed "s/value: main/value: $FULL/" \
                     | oc label -f - --local -o yaml cd.comptech-lab.com/sha=$SHA | oc create -f -
+                  echo "started CD for $SHA ($FULL)"
               volumeMounts: [{name: work, mountPath: /work}]
               resources: {requests: {cpu: 10m, memory: 64Mi}}
           volumes:

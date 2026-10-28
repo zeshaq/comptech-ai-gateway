@@ -20,7 +20,9 @@ FROM $UBI_BUILD_IMAGE AS pgbouncer-builder
 ARG PGBOUNCER_VERSION
 ARG PGBOUNCER_SHA256
 ARG UBI_MIRROR
-RUN if [ -n "$UBI_MIRROR" ]; then sed -i.orig "s#https://cdn-ubi.redhat.com/content/public/ubi/dist/ubi9/9#${UBI_MIRROR%/}#" /etc/yum.repos.d/ubi.repo; fi && dnf -y install gcc make pkgconf-pkg-config libevent-devel openssl-devel && dnf clean all && if [ -f /etc/yum.repos.d/ubi.repo.orig ]; then mv /etc/yum.repos.d/ubi.repo.orig /etc/yum.repos.d/ubi.repo; fi
+COPY nexus-auth/yum-mirror /tmp/nexus-yum-mirror
+RUN MIRROR="$UBI_MIRROR"; [ -s /tmp/nexus-yum-mirror ] && MIRROR=$(cat /tmp/nexus-yum-mirror); \
+    if [ -n "$MIRROR" ]; then sed -i.orig "s#https://cdn-ubi.redhat.com/content/public/ubi/dist/ubi9/9#${MIRROR%/}#" /etc/yum.repos.d/ubi.repo; fi && dnf -y install gcc make pkgconf-pkg-config libevent-devel openssl-devel && dnf clean all && if [ -f /etc/yum.repos.d/ubi.repo.orig ]; then mv /etc/yum.repos.d/ubi.repo.orig /etc/yum.repos.d/ubi.repo; fi
 WORKDIR /build
 RUN curl -fsSL -o pgbouncer.tar.gz "https://www.pgbouncer.org/downloads/files/${PGBOUNCER_VERSION}/pgbouncer-${PGBOUNCER_VERSION}.tar.gz" && \
     echo "${PGBOUNCER_SHA256}  pgbouncer.tar.gz" | sha256sum -c - && \
@@ -35,7 +37,9 @@ ENV NEXT_TELEMETRY_DISABLED=1 npm_config_fund=false npm_config_audit=false
 WORKDIR /ui
 COPY ui/litellm-dashboard/package.json ui/litellm-dashboard/package-lock.json ./
 COPY ui/litellm-dashboard/vendor/ ./vendor/
-RUN if [ -n "$NPM_REGISTRY" ]; then npm config set registry "$NPM_REGISTRY"; fi && npm ci --prefer-offline
+COPY nexus-auth/ /tmp/nexus-auth/
+RUN if [ -s /tmp/nexus-auth/.npmrc ]; then cp /tmp/nexus-auth/.npmrc /root/.npmrc; \
+    elif [ -n "$NPM_REGISTRY" ]; then npm config set registry "$NPM_REGISTRY"; fi && npm ci --prefer-offline
 COPY ui/litellm-dashboard/ ./
 RUN npm run build
 
@@ -44,7 +48,9 @@ ARG PIP_INDEX_URL
 ARG CARGO_REGISTRY
 ARG UBI_MIRROR
 WORKDIR /app
-RUN if [ -n "$UBI_MIRROR" ]; then sed -i.orig "s#https://cdn-ubi.redhat.com/content/public/ubi/dist/ubi9/9#${UBI_MIRROR%/}#" /etc/yum.repos.d/ubi.repo; fi && dnf -y module enable nodejs:22 && \
+COPY nexus-auth/ /tmp/nexus-auth/
+RUN MIRROR="$UBI_MIRROR"; [ -s /tmp/nexus-auth/yum-mirror ] && MIRROR=$(cat /tmp/nexus-auth/yum-mirror); \
+    if [ -n "$MIRROR" ]; then sed -i.orig "s#https://cdn-ubi.redhat.com/content/public/ubi/dist/ubi9/9#${MIRROR%/}#" /etc/yum.repos.d/ubi.repo; fi && dnf -y module enable nodejs:22 && \
     dnf -y install python3.12 python3.12-devel gcc gcc-c++ openssl-devel nodejs npm libsndfile && dnf clean all && if [ -f /etc/yum.repos.d/ubi.repo.orig ]; then mv /etc/yum.repos.d/ubi.repo.orig /etc/yum.repos.d/ubi.repo; fi
 # Rust toolchain (build-only): UBI's rust 1.92 is older than the aws-sdk crates need (1.94.1)
 ARG RUST_VERSION=1.94.1
@@ -52,14 +58,17 @@ ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/root/.cargo PATH=/root/.cargo/bin:${PATH
 RUN curl -fsSL --retry 5 -o /tmp/rustup-init https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init && \
     chmod +x /tmp/rustup-init && /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain ${RUST_VERSION} && rm /tmp/rustup-init
 COPY --from=uvbin /uv /usr/local/bin/uv
-# Optional crates.io mirror (e.g. Nexus cargo proxy) for the maturin/Rust build of litellm's extension
-RUN if [ -n "$CARGO_REGISTRY" ]; then mkdir -p /root/.cargo && printf '[source.crates-io]\nreplace-with = "mirror"\n[source.mirror]\nregistry = "sparse+%s"\n[net]\nretry = 10\n' "$CARGO_REGISTRY" > /root/.cargo/config.toml; fi
+# Optional crates.io mirror (Nexus via nexus-auth/ or CARGO_REGISTRY build-arg)
+RUN mkdir -p /root/.cargo; \
+    if [ -s /tmp/nexus-auth/cargo-config.toml ]; then cp /tmp/nexus-auth/cargo-config.toml /root/.cargo/config.toml; \
+    elif [ -n "$CARGO_REGISTRY" ]; then printf '[source.crates-io]\nreplace-with = "mirror"\n[source.mirror]\nregistry = "sparse+%s"\n[net]\nretry = 10\n' "$CARGO_REGISTRY" > /root/.cargo/config.toml; fi
 ENV UV_PROJECT_ENVIRONMENT=/app/.venv UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=0 PATH="/app/.venv/bin:${PATH}"
 COPY pyproject.toml uv.lock ./
 COPY enterprise/pyproject.toml enterprise/
 COPY litellm-proxy-extras/pyproject.toml litellm-proxy-extras/
 # uv.lock pins files.pythonhosted.org URLs; UV_DEFAULT_INDEX only affects resolution, so the lock stays authoritative.
-RUN if [ -n "$PIP_INDEX_URL" ]; then export UV_DEFAULT_INDEX="$PIP_INDEX_URL"; fi; \
+RUN if [ -s /tmp/nexus-auth/pip.conf ]; then export UV_DEFAULT_INDEX=$(sed -n 's/^index-url = //p' /tmp/nexus-auth/pip.conf); \
+    elif [ -n "$PIP_INDEX_URL" ]; then export UV_DEFAULT_INDEX="$PIP_INDEX_URL"; fi; \
     uv sync --frozen --no-install-project --no-install-workspace --no-default-groups --no-editable \
     --extra proxy --extra proxy-runtime --group admin-mcp --extra extra_proxy --extra semantic-router \
     --extra saml --extra bedrock-realtime --python python3.12
@@ -77,7 +86,9 @@ RUN sed -i 's/\r$//' docker/entrypoint.sh docker/prod_entrypoint.sh && chmod +x 
 FROM $UBI_RUNTIME_IMAGE AS runtime
 LABEL name="comptech-ai-gateway-ubi" vendor="CompTech" summary="Comptech AI Gateway (LiteLLM fork) on UBI 9"
 ARG UBI_MIRROR
-RUN if [ -n "$UBI_MIRROR" ]; then sed -i.orig "s#https://cdn-ubi.redhat.com/content/public/ubi/dist/ubi9/9#${UBI_MIRROR%/}#" /etc/yum.repos.d/ubi.repo; fi && microdnf -y module enable nodejs:22 && \
+COPY nexus-auth/yum-mirror /tmp/nexus-yum-mirror
+RUN MIRROR="$UBI_MIRROR"; [ -s /tmp/nexus-yum-mirror ] && MIRROR=$(cat /tmp/nexus-yum-mirror); \
+    if [ -n "$MIRROR" ]; then sed -i.orig "s#https://cdn-ubi.redhat.com/content/public/ubi/dist/ubi9/9#${MIRROR%/}#" /etc/yum.repos.d/ubi.repo; fi && microdnf -y module enable nodejs:22 && \
     microdnf -y install bash openssl tzdata nodejs python3.12 libsndfile libevent shadow-utils && \
     microdnf clean all && if [ -f /etc/yum.repos.d/ubi.repo.orig ]; then mv /etc/yum.repos.d/ubi.repo.orig /etc/yum.repos.d/ubi.repo; fi
 COPY --from=pgbouncer-builder /usr/local/bin/pgbouncer /usr/local/bin/pgbouncer

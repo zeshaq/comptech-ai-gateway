@@ -90,7 +90,7 @@ import comptechLogoWhite from "../../public/assets/logos/comptech-navbar-logo-wh
 
 const COMPTECH_LOGO_CLASS_NAME =
   "h-8 w-auto max-w-[160px] object-contain group-data-[collapsed=true]/sidebar:h-7 group-data-[collapsed=true]/sidebar:w-7";
-const OFFLINE_HIDDEN_MENU_KEYS = new Set(["learning-resources", "lens"]);
+const OFFLINE_HIDDEN_MENU_KEYS = new Set(["learning-resources", "lens", "telemetry"]);
 
 const ICON = { strokeWidth: 1.75 } as const;
 

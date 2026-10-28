@@ -25,7 +25,7 @@ const poppins = localFont({
 
 export const metadata: Metadata = {
   title: "Comptech AI Gateway",
-  description: "Comptech AI Gateway Admin UI (based on LiteLLM)",
+  description: "Comptech AI Gateway Admin UI",
   icons: { icon: "/get_favicon" },
 };
 

@@ -42,7 +42,7 @@ Builds pull through Nexus CE (npm, PyPI, cargo, Docker proxies).
 | SBOM | Syft 1.55 (SPDX JSON, attached with cosign) | external (RHTPA not installed – see below) | no |
 | Signing + provenance | Tekton Chains + cosign key (ECDSA P-256) | Red Hat (Chains); RHTAS not installed | – |
 | Image vuln + policy gate | RHACS 4.11 `roxctl image scan` / `image check` | Red Hat | yes |
-| Image vuln (2nd opinion) | Trivy image | external | no |
+| Image vuln (2nd opinion) | Trivy image | external | yes (CRITICAL; HIGH warn-only) |
 | Registry + Clair scan | Quay 3.18 | Red Hat | – |
 | Artifact proxy | Nexus Repository CE | external (no Red Hat equivalent) | – |
 | Deploy | OpenShift GitOps (Argo CD) via digest bump | Red Hat | – |
@@ -57,12 +57,13 @@ Builds pull through Nexus CE (npm, PyPI, cargo, Docker proxies).
 ## Nexus repositories
 `pypi-proxy`→`pypi-group` (`/repository/pypi-group/simple`), `npm-proxy`→`npm-group`, `apt-debian-proxy`,
 `yum-ubi9-proxy`, `cargo-proxy` (crates.io, used by Dockerfile.ubi via CARGO_REGISTRY), Docker proxies `docker-dockerhub-proxy`, `docker-ghcr-proxy`, `docker-cgr-proxy`,
-`docker-redhat-access-proxy` → `docker-group` (connector :8082 behind route `nexus-docker`). Anonymous read is on (security/anonymous enabled; role `nx-anonymous` has
-`nx-repository-view-*-*-read|browse`). If pip gets HTTP 401 from
-`/repository/pypi-group/simple`, re-enable with `nexus-setup.sh` (or PUT
-`/service/rest/v1/security/anonymous`). Pipelines set `PIP_NO_INPUT=1` so a
-401 fails closed instead of prompting. Admin creds only in
-`/home/box/.secrets/nexus.env`. Re-run `nexus-setup.sh` to recreate repos.
+`docker-redhat-access-proxy` → `docker-group` (connector :8082 behind route `nexus-docker`).
+**Anonymous read is OFF.** CI uses the read-only `ci-pull` account (`nx-readonly`):
+secret `nexus-ci` (username/password) and `nexus-pull` / `build-registries` (dockerconfig)
+in `comptech-devsecops` and `comptech-ai-gateway-ci`. Pipelines set `PIP_NO_INPUT=1` so a
+401 fails closed. Admin creds only in `/home/box/.secrets/nexus.env`; CI creds in
+`nexus-ci.env`. Re-run `nexus-setup.sh` (with `NEXUS_CI_USER`/`NEXUS_CI_PASS`) to recreate
+repos and keep anonymous disabled.
 Limits: Wolfi `apk` has no Nexus CE format (upstream Dockerfile apk stays direct); `uv.lock` pins
 `files.pythonhosted.org` URLs, so uv-based builds only partially use the PyPI proxy. npm (`NPM_REGISTRY`) and the
 pip-based unit tests go fully through Nexus. The upstream `Dockerfile` is unchanged; only base images are redirected via `--build-arg`.
@@ -80,7 +81,10 @@ like the upstream image. Production stays on the upstream image unless Zahid dec
 | `gitlab-ci-token` | comptech-devsecops | token (project token, api+read_repository, Developer) | `kv/ci/gitlab-ci` |
 | `gitlab-webhook` | comptech-devsecops | secretToken | `kv/ci/gitlab-webhook` |
 | `quay-push` | comptech-devsecops | .dockerconfigjson (robot zahid+citest) | `kv/ci/quay-robot` |
-| `rhacs-ci-token` | comptech-devsecops | ROX_API_TOKEN, ROX_CENTRAL_ENDPOINT (role Continuous Integration) | `kv/ci/rhacs` |
+| `build-registries` | comptech-devsecops + ci | Quay push + Nexus ci-pull dockerconfig (buildah workspace) | `kv/ci/build-registries` |
+| `nexus-ci` | comptech-devsecops + ci | NEXUS_CI_USER, NEXUS_CI_PASS | `kv/ci/nexus-ci` |
+| `nexus-pull` | comptech-devsecops + ci | dockerconfig for nexus-docker (imagePullSecrets) | `kv/ci/nexus-pull` |
+| `rhacs-ci-token` | comptech-devsecops + ci | ROX_API_TOKEN, ROX_CENTRAL_ENDPOINT (role Continuous Integration) | `kv/ci/rhacs` |
 | `signing-secrets` | openshift-pipelines | cosign.key/.password/.pub (Chains) | `kv/ci/cosign` |
 
 Pipelines reference secrets only by name, so switching to the External Secrets Operator is a drop-in: create an
@@ -89,11 +93,20 @@ then delete the hand-made Secret. Public verification key: `cosign.pub` in this 
 
 Verify a signature: `cosign verify --key deploy/devsecops/cosign.pub --insecure-ignore-tlog quay.apps.ocp.comptech-lab.com/zahid/comptech-ai-gateway@<digest>`
 
-## RHACS gate inside deploy/cd
-`comptech-ai-gateway-cd` now has a `rhacs-gate` task (parallel to `smoke-test`, before `tag`/`bump-manifest`):
-`roxctl image scan` + `image check` on the built digest; fails on enforced build-time policies or fixable CRITICAL
-CVEs not in `cve-allowlist.txt`. Secret `rhacs-ci-token` in `comptech-ai-gateway-ci`. roxctl needs
-`GRPC_ENFORCE_ALPN_ENABLED=false` because the Central route is reencrypt (HAProxy drops ALPN).
+## Deploy gate (CD + DevSecOps)
+
+A release is **blocked** when any of the following fail. HIGH findings warn only.
+
+| Check | Where | Override |
+|---|---|---|
+| Fixable CRITICAL CVE (RHACS) or enforced build policy | CD `security-gate` + DevSecOps `image-gate` | `cve-allowlist.txt` |
+| CRITICAL CVE (Trivy image) | CD `security-gate` + DevSecOps `image-gate` | `trivyignore.yaml` |
+| Gitleaks secret finding | CD `gitleaks-gate` + DevSecOps `gitleaks` | `gitleaks.toml` / `.gitleaksignore` |
+| Semgrep ERROR | DevSecOps `semgrep` (new vs baseline); CD waits for GitLab `devsecops` status | rule baseline |
+| Cosign signature verify | CD `security-gate` (retries while Tekton Chains signs) | – |
+
+`cve-allowlist.txt` and `trivyignore.yaml` stay the documented, reviewed overrides (reason + expiry).
+roxctl needs `GRPC_ENFORCE_ALPN_ENABLED=false` (Central route is reencrypt).
 
 ## Lab network notes
 Lab → GitHub is ~30–40 KB/s, so: the mirror is shallow (depth 20, no tags; gitaly has `receive.shallowUpdate=true`
@@ -102,10 +115,10 @@ in /etc/gitlab/gitlab.rb), pipelines clone from GitLab, Nexus routes have a 10 m
 ## Relation to CD (deploy/cd) – gate, not a second deploy path
 `deploy/cd` (poller → `comptech-ai-gateway-cd` → bump in `zeshaq/comptech-ai-gateway-deploy` → Argo CD) is the only
 deploy path. This pipeline never deploys; it publishes scanned/signed `:<sha10>-secure` and `:<sha10>-ubi` tags and a
-GitLab commit status `devsecops` (success/failed) on the same commit sha.
-**Turning it into a hard gate** (Zahid's call, small change in deploy/cd): add a first task to
-`comptech-ai-gateway-cd` that polls `GET /api/v4/projects/1/repository/commits/<sha>/statuses?name=devsecops`
-on GitLab and fails unless `success`, or have the CD bump step deploy the `-secure` digest instead of rebuilding.
+GitLab commit status `devsecops` (success/failed) on the same commit sha. CD's `security-gate` enforces RHACS/Trivy/
+cosign on the CD-built digest, runs Gitleaks, and polls the GitLab `devsecops` status for Semgrep ERROR.
+The poller walks the last 30 commits on main and builds the latest code commit (skips `[skip ci]` and
+`cd: deploy ...`), so a later docs-only commit no longer blocks deploying an earlier UI/code change.
 Docs-only commits: use `[skip ci]` (skips CD); `[skip devsecops]` skips this pipeline.
 
 ## Operate

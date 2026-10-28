@@ -57,17 +57,22 @@ spec:
     - name: trivy-image
       volumeMounts: [{name: trivy-cache, mountPath: /trivy-cache}]
       image: nexus-docker.apps.ocp.comptech-lab.com/aquasec/trivy:0.76.1
-      onError: continue
       env: [{name: TRIVY_CACHE_DIR, value: /trivy-cache}, {name: TRIVY_DB_REPOSITORY, value: "nexus-docker.apps.ocp.comptech-lab.com/aquasecurity/trivy-db:2"}]
       computeResources: {requests: {memory: 1Gi}, limits: {memory: 4Gi}}
       script: |
         #!/bin/sh
+        set -e
         mkdir -p /tmp/docker && cp $(workspaces.dockerconfig.path)/.dockerconfigjson /tmp/docker/config.json
+        export DOCKER_CONFIG=/tmp/docker
         R=$(workspaces.source.path)/reports/$(params.label)
-        timeout 900 trivy image --quiet --scanners vuln --severity HIGH,CRITICAL --ignorefile $(workspaces.source.path)/src/deploy/devsecops/trivyignore.yaml \
+        IGN=$(workspaces.source.path)/src/deploy/devsecops/trivyignore.yaml
+        timeout 900 trivy image --quiet --scanners vuln --severity HIGH,CRITICAL --ignorefile $IGN \
           --format json -o $R/trivy-image.json $(params.ref)
         C=$(grep -o '"Severity": *"CRITICAL"' $R/trivy-image.json | wc -l); H=$(grep -o '"Severity": *"HIGH"' $R/trivy-image.json | wc -l)
-        printf 'critical=%s high=%s (supplementary, non-blocking)' $C $H | tee $(results.trivy-summary.path); echo
+        printf 'critical=%s high=%s (HIGH warn-only; CRITICAL blocks)' $C $H | tee $(results.trivy-summary.path); echo
+        # Block on CRITICAL; trivyignore.yaml is the documented override
+        timeout 900 trivy image --quiet --scanners vuln --severity CRITICAL --ignorefile $IGN \
+          --exit-code 1 --format table $(params.ref)
 ---
 apiVersion: tekton.dev/v1
 kind: Task

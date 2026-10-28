@@ -135,3 +135,6 @@ Skip the pipeline for a commit: put `[skip devsecops]` in the subject.
 * **Red Hat Trusted Profile Analyzer** (`rhtpa-operator`, in catalog): SBOM/VEX store and analysis. Today: Syft SBOMs attached to images.
 Both are part of Red Hat Trusted Software Supply Chain (separate subscription).
 - UBI variant: optional mirrors via UBI_MIRROR / CARGO_REGISTRY / NPM_REGISTRY / PIP_INDEX_URL build args.
+
+## Deploy gate (Oct 2026)
+See the Deploy gate section above for what blocks a release.

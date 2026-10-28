@@ -1,0 +1,40 @@
+# Sealed OpenBao pods fail the chart readiness probe (bao status), so NotReady ~= sealed.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: openbao-unseal-sealed
+  namespace: openbao-unseal
+  labels:
+    app.kubernetes.io/name: openbao
+    app.kubernetes.io/instance: openbao-unseal
+spec:
+  groups:
+    - name: openbao-unseal
+      rules:
+        - alert: OpenBaoUnsealSealed
+          expr: kube_pod_status_ready{namespace="openbao-unseal",condition="true",pod="openbao-unseal-0"} == 0
+          for: 2m
+          labels: {severity: critical}
+          annotations:
+            summary: "openbao-unseal-0 is NotReady (likely sealed or crashlooping)"
+            description: "Main OpenBao cannot auto-unseal while this Transit provider is down/sealed."
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: openbao-sealed
+  namespace: openbao
+  labels:
+    app.kubernetes.io/name: openbao
+    app.kubernetes.io/instance: openbao
+spec:
+  groups:
+    - name: openbao
+      rules:
+        - alert: OpenBaoSealed
+          expr: kube_pod_status_ready{namespace="openbao",condition="true",pod=~"openbao-[0-9]+"} == 0
+          for: 3m
+          labels: {severity: critical}
+          annotations:
+            summary: "OpenBao pod {{ $labels.pod }} is NotReady (likely sealed)"
+            description: "A sealed main OpenBao node cannot serve secrets until openbao-unseal is healthy and the pod restarts/unseals."

@@ -1,5 +1,8 @@
-# Small OpenBao that only provides the Transit key "autounseal" for the main openbao cluster.
-# Itself Shamir-sealed: after a restart it must be unsealed manually (../openbao/unseal.sh unseal-instance).
+# Transit auto-unseal provider for the main openbao cluster.
+# Seal: static (AES-256 key in Secret openbao-unseal-static-seal, mounted at /openbao/secrets/unseal.key).
+# After a restart it auto-unseals; no manual Shamir unseal. Key material lives in
+# /home/box/.secrets/openbao-unseal-static-seal.key (mode 600) and the cluster Secret.
+# Shamir shares in openbao-unseal.env are recovery keys (for generate-root etc.), not unseal keys.
 global: {openshift: true}
 injector: {enabled: false}
 server:
@@ -12,6 +15,15 @@ server:
           - matchExpressions:
               - {key: node-role.kubernetes.io/gpu, operator: DoesNotExist}
   dataStorage: {enabled: true, size: 1Gi, storageClass: ocs-storagecluster-ceph-rbd}
+  volumes:
+    - name: static-seal
+      secret:
+        secretName: openbao-unseal-static-seal
+        defaultMode: 0400
+  volumeMounts:
+    - name: static-seal
+      mountPath: /openbao/secrets
+      readOnly: true
   standalone:
     enabled: true
     config: |
@@ -23,5 +35,9 @@ server:
       storage "raft" { path = "/openbao/data" }
       cluster_addr = "http://openbao-unseal-0.openbao-unseal-internal:8201"
       api_addr = "http://openbao-unseal:8200"
+      seal "static" {
+        current_key_id = "lab-20261028"
+        current_key = "file:///openbao/secrets/unseal.key"
+      }
   ha: {enabled: false}
 ui: {enabled: false}

@@ -135,6 +135,7 @@ spec:
                 --ignorefile $IGN --exit-code 1 --format table .
 
     # Write Nexus basic-auth files into the build context for Dockerfile.ubi (anonymous read is off).
+    # Write Nexus basic-auth files into the build context for Dockerfile.ubi (anonymous read is off).
     - name: prepare-nexus-auth
       runAfter: [gitleaks, semgrep, trivy-fs]
       when: [{input: $(tasks.clone.results.skip), operator: in, values: ["false"]}]
@@ -146,28 +147,39 @@ spec:
         volumes: [{name: nexus-ci, secret: {secretName: nexus-ci}}]
         steps:
           - name: write-auth
-            image: registry.access.redhat.com/ubi9/ubi-minimal:latest
+            image: registry.access.redhat.com/ubi9/python-312:latest
             volumeMounts: [{name: nexus-ci, mountPath: /nexus-ci, readOnly: true}]
-            env: [{name: NEXUS_BASE, value: "$(params.nexus)"}]
+            env:
+              - {name: NEXUS_BASE, value: "$(params.nexus)"}
+              - {name: SRC, value: "$(workspaces.source.path)/src"}
+              - {name: HOME, value: /tmp}
             script: |
-              #!/bin/sh
-              set -e
-              microdnf -q -y install python3 >/dev/null 2>&1
-              export SRC=$(workspaces.source.path)/src
-              python3 -c '
-              import pathlib, urllib.parse, os
+              #!/usr/bin/env python3
+              import os, pathlib, urllib.parse, sys
+              src = pathlib.Path(os.environ["SRC"])
+              if not src.is_dir():
+                  print("ERROR: source dir missing:", src, file=sys.stderr)
+                  sys.exit(1)
               u = pathlib.Path("/nexus-ci/NEXUS_CI_USER").read_text().strip()
               p = urllib.parse.quote(pathlib.Path("/nexus-ci/NEXUS_CI_PASS").read_text().strip(), safe="")
               host_base = os.environ["NEXUS_BASE"]
+              if not host_base.startswith("https://"):
+                  print("ERROR: NEXUS_BASE must be https://...", file=sys.stderr)
+                  sys.exit(1)
               auth_base = "https://%s:%s@" % (u, p) + host_base[len("https://"):]
-              auth = pathlib.Path(os.environ["SRC"]) / "nexus-auth"
-              auth.mkdir(exist_ok=True)
+              auth = src / "nexus-auth"
+              auth.mkdir(parents=True, exist_ok=True)
               (auth / ".npmrc").write_text("registry=%s/npm-group/\nalways-auth=true\n" % auth_base)
-              (auth / "pip.conf").write_text("[global]\nindex-url = %s/pypi-group/simple\ntrusted-host = nexus.apps.ocp.comptech-lab.com\n" % auth_base)
-              (auth / "cargo-config.toml").write_text("[source.crates-io]\nreplace-with = \"mirror\"\n[source.mirror]\nregistry = \"sparse+%s/cargo-proxy/\"\n[net]\nretry = 10\n" % auth_base)
+              (auth / "pip.conf").write_text(
+                  "[global]\nindex-url = %s/pypi-group/simple\ntrusted-host = nexus.apps.ocp.comptech-lab.com\n" % auth_base
+              )
+              (auth / "cargo-config.toml").write_text(
+                  "[source.crates-io]\nreplace-with = \"mirror\"\n"
+                  "[source.mirror]\nregistry = \"sparse+%s/cargo-proxy/\"\n"
+                  "[net]\nretry = 10\n" % auth_base
+              )
               (auth / "yum-mirror").write_text(auth_base + "/yum-ubi9-proxy")
-              print("nexus auth files written under nexus-auth/")
-              '
+              print("nexus auth files written under", auth)
 
     # ---------------------------------------------------------------- build (both images)
     - name: build-upstream

@@ -16,7 +16,7 @@ spec:
   workspaces:
     - {name: source, description: the CD clone of the app repo}
     - {name: ssh-creds, description: read-only deploy key for the app repo}
-    - {name: deploy-ssh, description: deploy key for the -deploy repo, only used to clone it here}
+    - {name: deploy-ssh, description: "deploy key for the -deploy repo, only used to clone it here"}
   results:
     - {name: base, description: last released commit}
     - {name: commits, description: number of commits in the release}

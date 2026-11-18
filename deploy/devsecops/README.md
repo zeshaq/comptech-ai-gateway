@@ -11,7 +11,7 @@ GitHub zeshaq/comptech-ai-gateway (PRs/reviews here)
               └─ PipelineRun comptech-ai-gateway-devsecops (ns comptech-devsecops)
                    clone (from GitLab, in-lab) → [gitleaks | semgrep | trivy-fs] → buildah ×2 (Dockerfile, Dockerfile.ubi)
                    → unit tests inside the built image
-                   → per image: Syft SBOM (+cosign attach) → RHACS scan+check (blocking) → Trivy image (info)
+                   → per image: Syft SBOM (+cosign attach) and cd-image-gate (RHACS, Trivy CRITICAL, cosign, all blocking)
                    → smoke test (/health/liveliness, UI + Swagger title) → tag :<sha10>-secure / :<sha10>-ubi
                    finally: commit status "devsecops" on GitLab
 Tekton Chains (cluster-wide) signs every buildah image (cosign, ECDSA P-256) + in-toto provenance → Quay.
@@ -26,7 +26,7 @@ Builds pull through Nexus CE (npm, PyPI, cargo, Docker proxies).
 | Nexus Repository CE 3.97.2 (UBI image) | https://nexus.apps.ocp.comptech-lab.com, Docker: `nexus-docker.apps.ocp.comptech-lab.com` (ns `nexus`, 200Gi ontap-nas) |
 | Pipeline / tasks / triggers | ns `comptech-devsecops` (`30-`, `31-`, `40-*.yaml`) |
 | Webhook endpoint | https://devsecops-hook.apps.ocp.comptech-lab.com (lab-internal) |
-| Images | `quay.apps.ocp.comptech-lab.com/zahid/comptech-ai-gateway:<sha>` (upstream Dockerfile) and `:<sha>-ubi` |
+| Images | `quay.apps.ocp.comptech-lab.com/zahid/comptech-ai-gateway:<sha>-dso` (upstream Dockerfile) and `:<sha>-ubi`. CD builds `:<sha>`, so the two pipelines never overwrite each other's tag |
 | RHACS Central | https://central.apps.ocp.comptech-lab.com |
 
 ## Stages and tools
@@ -36,12 +36,12 @@ Builds pull through Nexus CE (npm, PyPI, cargo, Docker proxies).
 | Mirror | git CronJob (pipelines git-init image) | Red Hat image | – |
 | Secret scan | Gitleaks 8.30 (new commits only, `gitleaks.toml`) | external | yes |
 | SAST | Semgrep 1.181 (p/python, p/typescript, p/secrets; ERROR; new findings vs. baseline) | external | yes (on push with baseline) |
-| Dependency vuln + license | Trivy fs 0.76 (uv.lock, package-lock), DB via Nexus ghcr proxy | external | no (report only; RHACS is primary) |
+| Dependency vuln + license | Trivy fs 0.76 (uv.lock, package-lock), DB via Nexus ghcr proxy | external | no, report only. Lockfiles list packages the image never installs (other Python versions, dev groups, cookbook, litellm-rust), so the blocking checks run on the built image |
 | Unit tests | pytest fast subset (`unit-tests.txt`) run inside the built image | – | yes |
 | Build | buildah ClusterTask | Red Hat | yes |
 | SBOM | Syft 1.55 (SPDX JSON, attached with cosign) | external (RHTPA not installed – see below) | no |
 | Signing + provenance | Tekton Chains + cosign key (ECDSA P-256) | Red Hat (Chains); RHTAS not installed | – |
-| Image vuln + policy gate | RHACS 4.11 `roxctl image scan` / `image check` | Red Hat | yes |
+| Image vuln + policy gate | RHACS 5.0 `roxctl image scan` / `image check` in `cd-image-gate`, shared with CD | Red Hat | yes, any scan error also blocks |
 | Image vuln (2nd opinion) | Trivy image | external | yes (CRITICAL; HIGH warn-only) |
 | Registry + Clair scan | Quay 3.18 | Red Hat | – |
 | Artifact proxy | Nexus Repository CE | external (no Red Hat equivalent) | – |
@@ -99,11 +99,11 @@ A release is **blocked** when any of the following fail. HIGH findings warn only
 
 | Check | Where | Override |
 |---|---|---|
-| Fixable CRITICAL CVE (RHACS) or enforced build policy | CD `image-gate` + DevSecOps `image-gate` | `cve-allowlist.txt` |
-| CRITICAL CVE (Trivy image) | CD `image-gate` + DevSecOps `image-gate` | `trivyignore.yaml` |
+| Fixable CRITICAL CVE (RHACS) or enforced build policy | `cd-image-gate` in CD and DevSecOps | `cve-allowlist.txt` |
+| CRITICAL CVE (Trivy image) | `cd-image-gate` in CD and DevSecOps | `trivyignore.yaml` |
 | Gitleaks secret finding | CD `gitleaks` (every commit since the live release) + DevSecOps `gitleaks` (push range) | `gitleaks.toml` / `.gitleaksignore` |
 | Semgrep ERROR, DevSecOps failure | CD `devsecops-status` blocks unless the GitLab `devsecops` status is success. A missing token, a missing status or a 90 min timeout also block | rule baseline |
-| Cosign signature verify | CD `image-gate` (retries while Tekton Chains signs) | – |
+| Cosign signature verify | `cd-image-gate` in CD and DevSecOps (retries while Tekton Chains signs) | – |
 
 `cve-allowlist.txt` and `trivyignore.yaml` stay the documented, reviewed overrides (reason + expiry).
 roxctl needs `GRPC_ENFORCE_ALPN_ENABLED=false` (Central route is reencrypt).

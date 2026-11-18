@@ -193,12 +193,19 @@ spec:
             sys.exit(f"BLOCK: roxctl image scan failed: {scan.stderr[-2000:]}")
         check = subprocess.run([str(roxctl), "-e", endpoint, "image", "check", "--image", ref, "-o", "table"], env=env)
 
-        result = json.loads(scan.stdout).get("result") or {}
-        summary = result.get("summary") or {}
-        vulns = result.get("vulnerabilities") or []
-        if int(summary.get("TOTAL-VULNERABILITIES", 0)) > 0 and not vulns:
-            sys.exit(f"BLOCK: RHACS reports vulnerabilities but none could be read: {summary}")
-        critical = {v["cveId"] for v in vulns if v.get("cveSeverity") == "CRITICAL" and v.get("componentFixedVersion")}
+        try:
+            result = json.loads(scan.stdout)["result"]
+            summary = result["summary"]
+            total, critical_count = int(summary["TOTAL-VULNERABILITIES"]), int(summary["CRITICAL"])
+            parsed = [(v["cveId"], v["cveSeverity"], v.get("componentFixedVersion") or "")
+                      for v in result.get("vulnerabilities") or []]
+        except (ValueError, KeyError, TypeError) as error:
+            sys.exit(f"BLOCK: roxctl scan output cannot be read ({type(error).__name__}: {error})")
+        if total > 0 and not parsed:
+            sys.exit(f"BLOCK: RHACS reports {total} vulnerabilities but lists none")
+        if critical_count > 0 and not any(severity == "CRITICAL" for _, severity, _ in parsed):
+            sys.exit(f"BLOCK: RHACS reports {critical_count} CRITICAL but lists none")
+        critical = {cve for cve, severity, fixed in parsed if severity == "CRITICAL" and fixed}
         allowlist = pathlib.Path("$(workspaces.source.path)/deploy/devsecops/cve-allowlist.txt")
         allowed = {line.split()[0] for line in allowlist.read_text().splitlines() if line.strip() and not line.startswith("#")}
         blocking = sorted(critical - allowed)

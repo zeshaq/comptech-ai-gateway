@@ -1,5 +1,7 @@
-# Reusable tasks for the DevSecOps pipeline.
-# image-gate: Syft SBOM (attached to the image in Quay) -> RHACS (primary, blocking) -> Trivy image (supplementary, report).
+# Reusable tasks for the DevSecOps pipelines in comptech-devsecops.
+# ai-gateway-sbom: Syft SBOM, attached to the image in Quay. The gateway pipeline gates images with cd-image-gate
+# (deploy/cd/15-gate-tasks.yaml) through the cluster resolver, the same Task the CD pipeline uses.
+# image-gate: only CAIDP's data-platform-devsecops still uses it. Delete it once that pipeline has moved off it.
 apiVersion: tekton.dev/v1
 kind: Task
 metadata: {name: image-gate, namespace: comptech-devsecops}
@@ -77,6 +79,33 @@ spec:
         # Block on CRITICAL; trivyignore.yaml is the documented override
         timeout 900 trivy image --quiet --scanners vuln --severity CRITICAL --ignorefile $IGN \
           --exit-code 1 --format table $(params.ref)
+---
+apiVersion: tekton.dev/v1
+kind: Task
+metadata: {name: ai-gateway-sbom, namespace: comptech-devsecops}
+spec:
+  params: [{name: ref}, {name: label}]
+  workspaces: [{name: source}, {name: dockerconfig}]
+  stepTemplate:
+    env:
+      - {name: DOCKER_CONFIG, value: /tmp/docker}
+      - {name: HOME, value: /tmp}
+  steps:
+    - name: sbom-syft
+      image: nexus-docker.apps.ocp.comptech-lab.com/anchore/syft:v1.55.0-debug
+      computeResources: {requests: {memory: 1Gi}, limits: {memory: 4Gi}}
+      script: |
+        #!/busybox/sh
+        set -e
+        R=$(workspaces.source.path)/reports/$(params.label)
+        mkdir -p $R /tmp/docker && cp $(workspaces.dockerconfig.path)/.dockerconfigjson /tmp/docker/config.json
+        /syft scan registry:$(params.ref) -q -o spdx-json=$R/sbom.spdx.json -o syft-table=$R/sbom.txt
+        echo "SBOM packages: $(wc -l < $R/sbom.txt)"
+    - name: cosign-attach-sbom
+      image: nexus-docker.apps.ocp.comptech-lab.com/sigstore/cosign/cosign:v2.5.3
+      onError: continue
+      env: [{name: DOCKER_CONFIG, value: $(workspaces.dockerconfig.path)}]
+      args: [attach, sbom, --type, spdx, --sbom, $(workspaces.source.path)/reports/$(params.label)/sbom.spdx.json, $(params.ref)]
 ---
 apiVersion: tekton.dev/v1
 kind: Task

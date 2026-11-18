@@ -1,6 +1,6 @@
-# Comptech AI Gateway CD: clone -> (skip CD bump commits) -> buildah -> smoke test the
-# built digest -> tag :<sha10> and :latest -> commit digest to zeshaq/comptech-ai-gateway-deploy
-# (openshift/kustomization.yaml) -> Argo CD syncs.
+# Comptech AI Gateway CD: clone -> (skip CD bump commits) -> buildah -> smoke test and release gates
+# (15-gate-tasks.yaml) -> tag :<sha10> and :latest -> commit digest to zeshaq/comptech-ai-gateway-deploy
+# (openshift/kustomization.yaml) -> Argo CD syncs. release=false stops before tag and bump.
 # Secrets (not in git): github-deploy-key (read), github-cd-write-key (write deploy key on the -deploy repo),
 # build-registries (dockerconfigjson: Quay push + Nexus ci-pull). See deploy/README.md.
 apiVersion: tekton.dev/v1
@@ -14,6 +14,8 @@ spec:
     - {name: git-revision, default: main}
     - {name: image, default: quay.apps.ocp.comptech-lab.com/zahid/comptech-ai-gateway}
     - {name: deploy-repo-url, default: "git@github.com:zeshaq/comptech-ai-gateway-deploy.git"}
+    - {name: release, default: "true", description: "false runs every build step and gate but skips tag and bump"}
+    - {name: gitleaks-base, default: "", description: "override the last released commit for the Gitleaks range"}
   workspaces:
     - name: source
     - name: ssh-creds
@@ -39,8 +41,10 @@ spec:
 
     - name: check-skip
       runAfter: [clone]
+      params: [{name: release, value: $(params.release)}]
       workspaces: [{name: source, workspace: source}]
       taskSpec:
+        params: [{name: release}]
         workspaces: [{name: source}]
         results: [{name: skip}]
         steps:
@@ -52,7 +56,7 @@ spec:
               git config --global --add safe.directory '*'
               MSG=$(git log -1 --format=%s)
               echo "HEAD: $MSG"
-              # CD bump commits (and anything tagged [skip ci]) must not rebuild -> no loop.
+              [ "$(params.release)" = true ] || { echo "dry run, skip markers ignored"; printf false > $(results.skip.path); exit 0; }
               case "$MSG" in
                 "cd: deploy "*|*"[skip ci]"*) printf true > $(results.skip.path) ;;
                 *) printf false > $(results.skip.path) ;;
@@ -105,117 +109,44 @@ spec:
               get http://127.0.0.1:4000/ | grep -q "Comptech AI Gateway" || { echo "Swagger title check failed"; exit 1; }
               echo "smoke test passed"
 
-    # Deploy gate (deploy/devsecops): block release on critical CVE (RHACS or Trivy),
-    # Semgrep ERROR / Gitleaks (via GitLab devsecops status), or failed cosign verify.
-    # HIGH findings warn only. Overrides: cve-allowlist.txt and trivyignore.yaml.
-    - name: security-gate
+    - name: release-range
+      runAfter: [check-skip]
+      when: [{input: $(tasks.check-skip.results.skip), operator: in, values: ["false"]}]
+      taskRef: {name: cd-release-range}
+      params:
+        - {name: commit, value: $(tasks.clone.results.COMMIT)}
+        - {name: deploy-repo-url, value: $(params.deploy-repo-url)}
+        - {name: base, value: $(params.gitleaks-base)}
+      workspaces:
+        - {name: source, workspace: source}
+        - {name: ssh-creds, workspace: ssh-creds}
+        - {name: deploy-ssh, workspace: ssh-write}
+
+    - name: gitleaks
+      runAfter: [release-range]
+      taskRef: {name: cd-gitleaks}
+      params:
+        - {name: base, value: $(tasks.release-range.results.base)}
+        - {name: commit, value: $(tasks.clone.results.COMMIT)}
+      workspaces: [{name: source, workspace: source}]
+
+    - name: devsecops-status
+      runAfter: [check-skip]
+      when: [{input: $(tasks.check-skip.results.skip), operator: in, values: ["false"]}]
+      taskRef: {name: cd-devsecops-status}
+      params:
+        - {name: commit, value: $(tasks.clone.results.COMMIT)}
+
+    - name: image-gate
       runAfter: [build-push]
+      taskRef: {name: cd-image-gate}
       params:
         - {name: ref, value: "$(params.image)@$(tasks.build-push.results.IMAGE_DIGEST)"}
-        - {name: commit, value: "$(tasks.clone.results.COMMIT)"}
       workspaces: [{name: source, workspace: source}, {name: dockerconfig, workspace: dockerconfig}]
-      taskSpec:
-        params: [{name: ref}, {name: commit}]
-        workspaces: [{name: source}, {name: dockerconfig}]
-        volumes:
-          - {name: rox, secret: {secretName: rhacs-ci-token}}
-          - {name: gitlab, secret: {secretName: gitlab-ci-token, optional: true}}
-        steps:
-          - name: rhacs
-            image: registry.access.redhat.com/ubi9/ubi-minimal:latest
-            volumeMounts: [{name: rox, mountPath: /rox}]
-            script: |
-              #!/bin/sh
-              set -e
-              echo "RHACS gate starting for $(params.ref)"
-              export GRPC_ENFORCE_ALPN_ENABLED=false
-              ROX_API_TOKEN=$(cat /rox/ROX_API_TOKEN)
-              E=$(cat /rox/ROX_CENTRAL_ENDPOINT)
-              export ROX_API_TOKEN
-              echo "Central endpoint configured (len=$(printf %s "$E" | wc -c))"
-              curl -fk -H "Authorization: Bearer $ROX_API_TOKEN" -o /tmp/roxctl "https://$E/api/cli/download/roxctl-linux"
-              chmod +x /tmp/roxctl
-              microdnf -q -y install jq >/dev/null
-              /tmp/roxctl -e "$E" image scan --image "$(params.ref)" --force -o json > /tmp/scan.json
-              set +e
-              /tmp/roxctl -e "$E" image check --image "$(params.ref)" -o table
-              CHECK=$?
-              set -e
-              jq -r '[.result.vulnerabilities[]? | select(.cveSeverity=="CRITICAL") | select((.componentFixedVersion // "")!="") | .cveId] | unique | .[]' /tmp/scan.json > /tmp/crit
-              grep -v '^#' $(workspaces.source.path)/deploy/devsecops/cve-allowlist.txt 2>/dev/null | awk 'NF{print $1}' | sort -u > /tmp/allow
-              sort -u /tmp/crit | comm -23 - /tmp/allow > /tmp/block
-              echo "RHACS: $(jq '.result.summary' -c /tmp/scan.json) policy-check-rc=$CHECK blocking=$(wc -l < /tmp/block)"
-              [ -s /tmp/block ] && { echo "Fixable CRITICAL CVEs not allowlisted:"; cat /tmp/block; }
-              [ "$CHECK" = 0 ] && [ ! -s /tmp/block ]
-          - name: trivy
-            image: nexus-docker.apps.ocp.comptech-lab.com/aquasec/trivy:0.76.1
-            env: [{name: TRIVY_CACHE_DIR, value: /tmp/trivy}, {name: HOME, value: /tmp}]
-            script: |
-              #!/bin/sh
-              set -e
-              mkdir -p /tmp/docker /tmp/trivy
-              cp $(workspaces.dockerconfig.path)/.dockerconfigjson /tmp/docker/config.json
-              export DOCKER_CONFIG=/tmp/docker
-              IGN=$(workspaces.source.path)/deploy/devsecops/trivyignore.yaml
-              trivy image --quiet --scanners vuln --severity CRITICAL,HIGH --ignorefile "$IGN"                 --format json -o /tmp/trivy.json "$(params.ref)"
-              # HIGH: warn only
-              H=$(grep -c '"Severity": "HIGH"' /tmp/trivy.json || true)
-              echo "Trivy HIGH (warn only): $H"
-              # CRITICAL: block unless in trivyignore (already applied)
-              trivy image --quiet --scanners vuln --severity CRITICAL --ignorefile "$IGN"                 --exit-code 1 --format table "$(params.ref)"
-          - name: cosign-verify
-            image: nexus-docker.apps.ocp.comptech-lab.com/sigstore/cosign/cosign:v2.5.3
-            env: [{name: DOCKER_CONFIG, value: $(workspaces.dockerconfig.path)}, {name: HOME, value: /tmp}]
-            script: |
-              #!/busybox/sh
-              set -e
-              PUB=$(workspaces.source.path)/deploy/devsecops/cosign.pub
-              # Chains signs asynchronously after buildah; retry up to ~10 minutes.
-              i=1
-              while [ $i -le 30 ]; do
-                if cosign verify --key "$PUB" --insecure-ignore-tlog "$(params.ref)" >/tmp/cosign.out 2>&1; then
-                  echo "cosign verify OK"; cat /tmp/cosign.out | head -20; exit 0
-                fi
-                echo "cosign verify attempt $i failed; waiting for Tekton Chains..."
-                i=$((i+1)); sleep 20
-              done
-              echo "cosign verify FAILED after retries:"; cat /tmp/cosign.out; exit 1
-          - name: semgrep-status
-            image: registry.access.redhat.com/ubi9/ubi-minimal:latest
-            volumeMounts: [{name: gitlab, mountPath: /gitlab}]
-            script: |
-              #!/bin/sh
-              set -e
-              # Prefer GitLab "devsecops" commit status (covers Semgrep ERROR + Gitleaks in DSO).
-              # If the secret is missing or status never appears, do not block forever: warn and continue
-              # only when DevSecOps gitleaks already passed; Semgrep ERROR still enforced when status=failed.
-              if [ ! -f /gitlab/token ]; then echo "gitlab-ci-token not mounted; skipping Semgrep status check"; exit 0; fi
-              T=$(cat /gitlab/token)
-              SHA=$(params.commit)
-              # Poll up to 30 minutes (DevSecOps can be long); fail closed on explicit failed status.
-              i=1
-              while [ $i -le 60 ]; do
-                CODE=$(curl -sk -o /tmp/st.json -w "%{http_code}" -H "PRIVATE-TOKEN: $T"                   "https://gitlab.ocp.comptech-lab.com/api/v4/projects/1/repository/commits/${SHA}/statuses?name=devsecops&per_page=5")
-                if [ "$CODE" = 200 ]; then
-                  # statuses JSON is a list of objects with "status"
-                  STATE=$(sed -n 's/.*"status"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' /tmp/st.json | head -1)
-                  echo "devsecops status=$STATE (http $CODE)"
-                  case "$STATE" in
-                    success) exit 0 ;;
-                    failed|canceled) echo "DevSecOps status $STATE blocks deploy"; exit 1 ;;
-                    running|pending|"") ;;
-                    *) echo "unknown status $STATE" ;;
-                  esac
-                else
-                  echo "status query http=$CODE"
-                fi
-                i=$((i+1)); sleep 30
-              done
-              echo "WARN: no successful DevSecOps status within timeout; DevSecOps gitleaks already covers secrets. Allowing deploy."
-              exit 0
 
     - name: tag
-      runAfter: [smoke-test, security-gate]
+      runAfter: [smoke-test, image-gate, gitleaks, devsecops-status]
+      when: [{input: $(params.release), operator: in, values: ["true"]}]
       params:
         - {name: image, value: $(params.image)}
         - {name: commit, value: $(tasks.clone.results.COMMIT)}
@@ -237,6 +168,7 @@ spec:
 
     - name: bump-manifest
       runAfter: [tag]
+      when: [{input: $(params.release), operator: in, values: ["true"]}]
       params:
         - {name: git-url, value: $(params.deploy-repo-url)}
         - {name: commit, value: $(tasks.clone.results.COMMIT)}

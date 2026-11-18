@@ -99,11 +99,11 @@ A release is **blocked** when any of the following fail. HIGH findings warn only
 
 | Check | Where | Override |
 |---|---|---|
-| Fixable CRITICAL CVE (RHACS) or enforced build policy | CD `security-gate` + DevSecOps `image-gate` | `cve-allowlist.txt` |
-| CRITICAL CVE (Trivy image) | CD `security-gate` + DevSecOps `image-gate` | `trivyignore.yaml` |
-| Gitleaks secret finding | CD `gitleaks-gate` + DevSecOps `gitleaks` | `gitleaks.toml` / `.gitleaksignore` |
-| Semgrep ERROR | DevSecOps `semgrep` (new vs baseline); CD waits for GitLab `devsecops` status | rule baseline |
-| Cosign signature verify | CD `security-gate` (retries while Tekton Chains signs) | – |
+| Fixable CRITICAL CVE (RHACS) or enforced build policy | CD `image-gate` + DevSecOps `image-gate` | `cve-allowlist.txt` |
+| CRITICAL CVE (Trivy image) | CD `image-gate` + DevSecOps `image-gate` | `trivyignore.yaml` |
+| Gitleaks secret finding | CD `gitleaks` (every commit since the live release) + DevSecOps `gitleaks` (push range) | `gitleaks.toml` / `.gitleaksignore` |
+| Semgrep ERROR, DevSecOps failure | CD `devsecops-status` blocks unless the GitLab `devsecops` status is success. A missing token, a missing status or a 90 min timeout also block | rule baseline |
+| Cosign signature verify | CD `image-gate` (retries while Tekton Chains signs) | – |
 
 `cve-allowlist.txt` and `trivyignore.yaml` stay the documented, reviewed overrides (reason + expiry).
 roxctl needs `GRPC_ENFORCE_ALPN_ENABLED=false` (Central route is reencrypt).
@@ -115,8 +115,9 @@ in /etc/gitlab/gitlab.rb), pipelines clone from GitLab, Nexus routes have a 10 m
 ## Relation to CD (deploy/cd) – gate, not a second deploy path
 `deploy/cd` (poller → `comptech-ai-gateway-cd` → bump in `zeshaq/comptech-ai-gateway-deploy` → Argo CD) is the only
 deploy path. This pipeline never deploys; it publishes scanned/signed `:<sha10>-secure` and `:<sha10>-ubi` tags and a
-GitLab commit status `devsecops` (success/failed) on the same commit sha. CD's `security-gate` enforces RHACS/Trivy/
-cosign on the CD-built digest, runs Gitleaks, and polls the GitLab `devsecops` status for Semgrep ERROR.
+GitLab commit status `devsecops` (success/failed) on the same commit sha. CD's gates (`deploy/cd/15-gate-tasks.yaml`)
+enforce RHACS/Trivy/cosign on the CD-built digest, run Gitleaks over every commit since the live release, and require
+the GitLab `devsecops` status to be success.
 The poller walks the last 30 commits on main and builds the latest code commit (skips `[skip ci]` and
 `cd: deploy ...`), so a later docs-only commit no longer blocks deploying an earlier UI/code change.
 Docs-only commits: use `[skip ci]` (skips CD); `[skip devsecops]` skips this pipeline.
@@ -136,5 +137,3 @@ Skip the pipeline for a commit: put `[skip devsecops]` in the subject.
 Both are part of Red Hat Trusted Software Supply Chain (separate subscription).
 - UBI variant: optional mirrors via UBI_MIRROR / CARGO_REGISTRY / NPM_REGISTRY / PIP_INDEX_URL build args.
 
-## Deploy gate (Oct 2026)
-See the Deploy gate section above for what blocks a release.

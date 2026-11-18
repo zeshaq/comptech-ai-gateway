@@ -18,12 +18,20 @@ Not managed by Argo (stay in the lab's `ocp-new/litellm/base.yaml`): namespace, 
 push to main ──(≤5 min)──> CronJob cd-git-poller (git ls-remote, read-only key)
    └─> PipelineRun comptech-ai-gateway-cd  (label cd.comptech-lab.com/sha=<sha10>, once per commit)
         clone → check-skip → buildah build+push :<full sha> → smoke-test (runs the built digest,
-        /health/liveliness, /ui title "Comptech AI Gateway", Swagger title) → skopeo tag :<sha10>, :latest
+        /health/liveliness, /ui title "Comptech AI Gateway", Swagger title)
+        + release gates (deploy/cd/15-gate-tasks.yaml, all fail closed):
+          release-range → gitleaks over every commit since the live release, devsecops-status (GitLab "devsecops"
+          must be success), image-gate (RHACS, Trivy CRITICAL, cosign)
+        → skopeo tag :<sha10>, :latest
         → bump-manifest: commit "cd: deploy <sha10> (<digest>)" to comptech-ai-gateway-deploy/openshift/kustomization.yaml
           (write deploy key `tekton-cd-write`, on the -deploy repo only)
 Argo CD app comptech-ai-gateway (openshift-gitops, auto-sync + selfHeal, ServerSideApply) → rolls llm-gateway/litellm
 ```
 * Bump commits go to the -deploy repo, so they never retrigger a build; `check-skip` also skips app commits containing `[skip ci]`.
+* The poller records every commit it started a run for in the ConfigMap `cd-handled-commits`, so pruned
+  PipelineRuns never cause a second release of the same commit.
+* The Gitleaks range starts at the commit named in the `Source:` line of the -deploy repo commit that set the
+  live digest. Pass `gitleaks-base=<sha>` only when that history is unusable.
 * Builds run with `--jobs=1`, off GPU nodes (gpu-0/gpu-1) and masters.
 * **Trigger choice:** polling, because GitHub can't reach the lab cluster for webhooks. If the cluster
   becomes reachable, a Tekton Triggers EventListener + GitHub webhook can replace the CronJob.
@@ -33,6 +41,11 @@ Argo CD app comptech-ai-gateway (openshift-gitops, auto-sync + selfHeal, ServerS
 oc create -f deploy/cd/20-pipelinerun-cd.yaml          # or:
 tkn pipeline start comptech-ai-gateway-cd -n comptech-ai-gateway-ci --use-pipelinerun <last-run>
 tkn pipelinerun logs -f --last -n comptech-ai-gateway-ci
+```
+Dry run (build, smoke test and every gate, no tag and no bump, `[skip ci]` ignored):
+```
+sed 's/value: main/value: <full sha>/; s/params: \[/params: [{name: release, value: "false"}, /' \
+  deploy/cd/20-pipelinerun-cd.yaml | oc create -f -
 ```
 Pause / resume auto-deploy:
 ```
@@ -55,7 +68,7 @@ If you want them in git, use Sealed Secrets / External Secrets; plain Secrets mu
 ## One-time setup (already done on ocp)
 ```
 oc label ns llm-gateway argocd.argoproj.io/managed-by=openshift-gitops
-oc apply -f deploy/cd/10-pipeline-cd.yaml -f deploy/cd/30-poller.yaml
+oc apply -f deploy/cd/15-gate-tasks.yaml -f deploy/cd/10-pipeline-cd.yaml -f deploy/cd/30-poller.yaml
 oc -n comptech-ai-gateway-ci create cm cd-pipelinerun-template --from-file=pipelinerun.yaml=deploy/cd/20-pipelinerun-cd.yaml
 oc apply -f deploy/cd/40-argocd-application.yaml
 # Argo instance tuned: spec.repo.execTimeout=900, controller --repo-server-timeout-seconds 900

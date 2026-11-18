@@ -1,0 +1,219 @@
+# Release gates used by comptech-ai-gateway-cd (10-pipeline-cd.yaml). Each gate fails closed and can be run on its
+# own as a TaskRun. Apply this file before 10-pipeline-cd.yaml.
+# Secrets (not in git): github-deploy-key, github-cd-write-key, rhacs-ci-token, gitlab-ci-token, build-registries.
+apiVersion: tekton.dev/v1
+kind: Task
+metadata: {name: cd-release-range, namespace: comptech-ai-gateway-ci}
+spec:
+  description: >-
+    Finds the source commit of the image that is live now (the deploy repo bump that set the current digest) and
+    deepens the shallow CD clone until every commit between it and the candidate is present.
+  params:
+    - {name: commit, description: candidate commit (full sha)}
+    - {name: deploy-repo-url, default: "git@github.com:zeshaq/comptech-ai-gateway-deploy.git"}
+    - {name: base, default: "", description: "last released commit (full sha); empty reads it from the deploy repo"}
+    - {name: max-depth, default: "400"}
+  workspaces:
+    - {name: source, description: the CD clone of the app repo}
+    - {name: ssh-creds, description: read-only deploy key for the app repo}
+    - {name: deploy-ssh, description: deploy key for the -deploy repo, only used to clone it here}
+  results:
+    - {name: base, description: last released commit}
+    - {name: commits, description: number of commits in the release}
+  steps:
+    - name: resolve
+      image: registry.redhat.io/openshift-pipelines/pipelines-git-init-rhel9@sha256:c68bcae03c8df30c59b2940518dbdf97d21349b0a7824ffd608a884c6cbc7c4d
+      env: [{name: HOME, value: /tmp}]
+      script: |
+        #!/bin/sh
+        set -eu
+        git config --global --add safe.directory '*'
+        key() {
+          mkdir -p "/tmp/ssh-$1" && cp "$2"/* "/tmp/ssh-$1/" && chmod 600 "/tmp/ssh-$1"/*
+          echo "ssh -i /tmp/ssh-$1/id_ecdsa -o UserKnownHostsFile=/tmp/ssh-$1/known_hosts -o IdentitiesOnly=yes"
+        }
+        COMMIT="$(params.commit)"
+        BASE="$(params.base)"
+        if [ -z "$BASE" ]; then
+          GIT_SSH_COMMAND="$(key deploy "$(workspaces.deploy-ssh.path)")" \
+            git clone -q --branch main "$(params.deploy-repo-url)" /tmp/deploy
+          K=openshift/kustomization.yaml
+          DIGEST=$(sed -n 's/^    digest: \(sha256:[0-9a-f]\{64\}\)$/\1/p' "/tmp/deploy/$K")
+          [ -n "$DIGEST" ] || { echo "BLOCK: no image digest in the deploy repo $K"; exit 1; }
+          for c in $(git -C /tmp/deploy log --format=%H -S"$DIGEST" -- "$K"); do
+            git -C /tmp/deploy show --format= "$c" -- "$K" | grep -qxF "+    digest: $DIGEST" || continue
+            BASE=$(git -C /tmp/deploy show -s --format=%B "$c" \
+              | sed -n 's/^Source: zeshaq\/comptech-ai-gateway@\([0-9a-f]\{40\}\)$/\1/p' | head -n1)
+            [ -z "$BASE" ] || break
+          done
+          [ -n "$BASE" ] || { echo "BLOCK: no 'Source:' commit recorded for the live digest $DIGEST"; exit 1; }
+          echo "live digest $DIGEST was built from $BASE"
+        fi
+        cd "$(workspaces.source.path)"
+        export GIT_SSH_COMMAND="$(key app "$(workspaces.ssh-creds.path)")"
+        SHALLOW="$(git rev-parse --git-dir)/shallow"
+        complete() {
+          git cat-file -e "$BASE^{commit}" 2>/dev/null || return 1
+          git merge-base --is-ancestor "$BASE" "$COMMIT" || return 1
+          [ ! -s "$SHALLOW" ] || ! git rev-list "$BASE..$COMMIT" | grep -qxFf "$SHALLOW"
+        }
+        DEPTH=25
+        until complete; do
+          [ "$DEPTH" -le "$(params.max-depth)" ] \
+            || { echo "BLOCK: $BASE is not an ancestor of $COMMIT within $(params.max-depth) commits"; exit 1; }
+          git fetch -q --depth="$DEPTH" origin "$COMMIT"
+          DEPTH=$((DEPTH * 2))
+        done
+        N=$(git rev-list --count "$BASE..$COMMIT")
+        echo "release $BASE..$COMMIT has $N commit(s):"
+        git log --oneline "$BASE..$COMMIT"
+        printf %s "$BASE" > "$(results.base.path)"
+        printf %s "$N" > "$(results.commits.path)"
+---
+apiVersion: tekton.dev/v1
+kind: Task
+metadata: {name: cd-gitleaks, namespace: comptech-ai-gateway-ci}
+spec:
+  description: Gitleaks over every commit in base..commit. No credentials are mounted into this third-party image.
+  params:
+    - {name: base}
+    - {name: commit}
+  workspaces: [{name: source}]
+  steps:
+    - name: gitleaks
+      image: nexus-docker.apps.ocp.comptech-lab.com/zricethezav/gitleaks:v8.30.1
+      workingDir: $(workspaces.source.path)
+      script: |
+        #!/bin/sh
+        set -eu
+        git config --global --add safe.directory '*'
+        echo "gitleaks range: $(params.base)..$(params.commit) ($(git rev-list --count "$(params.base)..$(params.commit)") commits)"
+        gitleaks git --config deploy/devsecops/gitleaks.toml --log-opts="$(params.base)..$(params.commit)" \
+          --redact --no-banner -v --exit-code 1 .
+---
+apiVersion: tekton.dev/v1
+kind: Task
+metadata: {name: cd-devsecops-status, namespace: comptech-ai-gateway-ci}
+spec:
+  description: >-
+    Waits for the GitLab "devsecops" commit status (Semgrep ERROR, Gitleaks, unit tests in the DevSecOps pipeline).
+    Only "success" passes. A missing token, a missing status or a timeout blocks.
+  params:
+    - {name: commit}
+    - {name: gitlab-url, default: "https://gitlab.ocp.comptech-lab.com"}
+    - {name: gitlab-project-id, default: "1"}
+    - {name: token-secret, default: gitlab-ci-token}
+    - {name: wait-minutes, default: "90"}
+  volumes:
+    - {name: gitlab, secret: {secretName: $(params.token-secret), optional: true}}
+  steps:
+    - name: wait
+      image: registry.access.redhat.com/ubi9/python-312@sha256:b93a97b7a4728f6cf2df2e760837a429290ba77f3d41cb495f5f3f7090a0ea7b
+      volumeMounts: [{name: gitlab, mountPath: /gitlab, readOnly: true}]
+      script: |
+        #!/usr/bin/env python3
+        import json, pathlib, sys, time, urllib.parse, urllib.request
+
+        token_file = pathlib.Path("/gitlab/token")
+        if not token_file.is_file():
+            sys.exit("BLOCK: secret $(params.token-secret) is not mounted, the DevSecOps result cannot be checked")
+        token = token_file.read_text().strip()
+        query = urllib.parse.urlencode({"name": "devsecops", "per_page": "100"})
+        url = "$(params.gitlab-url)/api/v4/projects/$(params.gitlab-project-id)/repository/commits/$(params.commit)/statuses?" + query
+        deadline = time.monotonic() + 60 * int("$(params.wait-minutes)")
+
+
+        def latest_state() -> str:
+            request = urllib.request.Request(url, headers={"PRIVATE-TOKEN": token})
+            try:
+                with urllib.request.urlopen(request, timeout=30) as response:
+                    statuses = json.load(response)
+            except (OSError, ValueError) as error:
+                return f"unreadable ({type(error).__name__})"
+            if not isinstance(statuses, list) or not statuses:
+                return "missing"
+            return str(max(statuses, key=lambda s: s.get("id", 0)).get("status", "missing"))
+
+
+        while True:
+            state = latest_state()
+            print(f"devsecops status of $(params.commit): {state}", flush=True)
+            if state == "success":
+                sys.exit(0)
+            if state in ("failed", "canceled", "skipped"):
+                sys.exit(f"BLOCK: DevSecOps status is {state}")
+            if time.monotonic() >= deadline:
+                sys.exit(f"BLOCK: no successful DevSecOps status within $(params.wait-minutes) minutes (last: {state})")
+            time.sleep(30)
+---
+apiVersion: tekton.dev/v1
+kind: Task
+metadata: {name: cd-image-gate, namespace: comptech-ai-gateway-ci}
+spec:
+  description: >-
+    RHACS (enforced build policies, fixable CRITICAL CVEs not in cve-allowlist.txt), Trivy CRITICAL (trivyignore.yaml)
+    and the Tekton Chains cosign signature on the image digest. HIGH findings only warn.
+  params:
+    - {name: ref, description: image@digest}
+    - {name: cosign-attempts, default: "30", description: "attempts 20s apart while Tekton Chains signs"}
+  workspaces: [{name: source}, {name: dockerconfig}]
+  volumes:
+    - {name: rox, secret: {secretName: rhacs-ci-token}}
+  steps:
+    - name: rhacs
+      image: registry.access.redhat.com/ubi9/ubi-minimal@sha256:27932e0a0da4346c6dffa965960a71ee766117244531635eec25322ecb3e91a6
+      volumeMounts: [{name: rox, mountPath: /rox, readOnly: true}]
+      script: |
+        #!/bin/sh
+        set -e
+        echo "RHACS gate for $(params.ref)"
+        export GRPC_ENFORCE_ALPN_ENABLED=false
+        ROX_API_TOKEN=$(cat /rox/ROX_API_TOKEN)
+        E=$(cat /rox/ROX_CENTRAL_ENDPOINT)
+        export ROX_API_TOKEN
+        curl -fsS -H "Authorization: Bearer $ROX_API_TOKEN" -o /tmp/roxctl "https://$E/api/cli/download/roxctl-linux"
+        chmod +x /tmp/roxctl
+        microdnf -q -y install jq >/dev/null
+        /tmp/roxctl -e "$E" image scan --image "$(params.ref)" --force -o json > /tmp/scan.json
+        set +e
+        /tmp/roxctl -e "$E" image check --image "$(params.ref)" -o table
+        CHECK=$?
+        set -e
+        jq -r '[.result.vulnerabilities[]? | select(.cveSeverity=="CRITICAL") | select((.componentFixedVersion // "")!="") | .cveId] | unique | .[]' /tmp/scan.json > /tmp/crit
+        grep -v '^#' $(workspaces.source.path)/deploy/devsecops/cve-allowlist.txt 2>/dev/null | awk 'NF{print $1}' | sort -u > /tmp/allow
+        sort -u /tmp/crit | comm -23 - /tmp/allow > /tmp/block
+        echo "RHACS: $(jq '.result.summary' -c /tmp/scan.json) policy-check-rc=$CHECK blocking=$(wc -l < /tmp/block)"
+        [ -s /tmp/block ] && { echo "Fixable CRITICAL CVEs not allowlisted:"; cat /tmp/block; }
+        [ "$CHECK" = 0 ] && [ ! -s /tmp/block ]
+    - name: trivy
+      image: nexus-docker.apps.ocp.comptech-lab.com/aquasec/trivy:0.76.1
+      env:
+        - {name: TRIVY_CACHE_DIR, value: /tmp/trivy}
+        - {name: TRIVY_DB_REPOSITORY, value: "nexus-docker.apps.ocp.comptech-lab.com/aquasecurity/trivy-db:2"}
+        - {name: HOME, value: /tmp}
+      script: |
+        #!/bin/sh
+        set -e
+        mkdir -p /tmp/docker /tmp/trivy
+        cp $(workspaces.dockerconfig.path)/.dockerconfigjson /tmp/docker/config.json
+        export DOCKER_CONFIG=/tmp/docker
+        IGN=$(workspaces.source.path)/deploy/devsecops/trivyignore.yaml
+        trivy image --quiet --scanners vuln --severity CRITICAL,HIGH --ignorefile "$IGN" --format json -o /tmp/trivy.json "$(params.ref)"
+        echo "Trivy HIGH (warn only): $(grep -c '"Severity": "HIGH"' /tmp/trivy.json || true)"
+        trivy image --quiet --scanners vuln --severity CRITICAL --ignorefile "$IGN" --exit-code 1 --format table "$(params.ref)"
+    - name: cosign-verify
+      image: nexus-docker.apps.ocp.comptech-lab.com/sigstore/cosign/cosign:v2.5.3
+      env: [{name: DOCKER_CONFIG, value: $(workspaces.dockerconfig.path)}, {name: HOME, value: /tmp}]
+      script: |
+        #!/busybox/sh
+        set -e
+        PUB=$(workspaces.source.path)/deploy/devsecops/cosign.pub
+        i=1
+        while [ $i -le $(params.cosign-attempts) ]; do
+          if cosign verify --key "$PUB" --insecure-ignore-tlog "$(params.ref)" >/tmp/cosign.out 2>&1; then
+            echo "cosign verify OK"; head -20 /tmp/cosign.out; exit 0
+          fi
+          echo "cosign verify attempt $i failed, waiting for Tekton Chains"
+          i=$((i+1)); sleep 20
+        done
+        echo "BLOCK: cosign verify failed after $(params.cosign-attempts) attempts"; cat /tmp/cosign.out; exit 1

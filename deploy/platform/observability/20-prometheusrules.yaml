@@ -20,6 +20,15 @@ spec:
           for: 10m
           labels: {severity: warning}
           annotations: {summary: "Gateway p95 latency > 30s"}
+        - alert: GatewayAllBackendsDown
+          expr: (sum(kube_pod_status_ready{namespace="ai-models",condition="true",pod=~".+-predictor-.+"}) or vector(0)) == 0
+          for: 10m
+          labels: {severity: warning}
+          annotations:
+            summary: "No model server behind the gateway is ready"
+            description: >-
+              The gateway can only reach model servers in ai-models (litellm-egress NetworkPolicy) and none of them has
+              a ready predictor pod, so every model request fails. The gateway's own probes stay green on purpose.
         - alert: GatewayPodNotReady
           expr: kube_deployment_status_replicas_available{namespace="llm-gateway",deployment="litellm"} < kube_deployment_spec_replicas{namespace="llm-gateway",deployment="litellm"}
           for: 5m

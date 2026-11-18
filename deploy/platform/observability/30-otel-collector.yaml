@@ -29,6 +29,10 @@ spec:
   mode: deployment
   replicas: 2
   serviceAccount: otel-collector
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms: [{matchExpressions: [{key: node-role.kubernetes.io/gpu, operator: DoesNotExist}]}]
   config:
     extensions:
       bearertokenauth:

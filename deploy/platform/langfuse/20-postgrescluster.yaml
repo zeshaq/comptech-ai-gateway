@@ -20,6 +20,11 @@ spec:
       databases: [langfuse]
   backups:
     pgbackrest:
+      jobs:
+        affinity:
+          nodeAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              nodeSelectorTerms: [{matchExpressions: [{key: node-role.kubernetes.io/gpu, operator: DoesNotExist}]}]
       configuration: [{secret: {name: langfuse-pgbackrest-s3}}]
       global:
         repo1-retention-full: "7"

@@ -61,6 +61,15 @@ kind: EventListener
 metadata: {name: gitlab, namespace: comptech-devsecops}
 spec:
   serviceAccountName: devsecops-el
+  resources:
+    kubernetesResource:
+      spec:
+        template:
+          spec:
+            affinity:
+              nodeAffinity:
+                requiredDuringSchedulingIgnoredDuringExecution:
+                  nodeSelectorTerms: [{matchExpressions: [{key: node-role.kubernetes.io/gpu, operator: DoesNotExist}]}]
   triggers:
     - name: push-main
       interceptors:

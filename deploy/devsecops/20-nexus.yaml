@@ -10,7 +10,7 @@ metadata: {name: nexus-data, namespace: nexus}
 spec:
   accessModes: [ReadWriteOnce]
   storageClassName: ontap-nas
-  resources: {requests: {storage: 200Gi}}
+  resources: {requests: {storage: 1500Gi}}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -48,22 +48,40 @@ spec:
   ports:
   - {name: http, port: 8081}
   - {name: docker, port: 8082}
+  - {name: docker-nim, port: 8083}
 ---
 apiVersion: route.openshift.io/v1
 kind: Route
-metadata: {name: nexus, namespace: nexus, annotations: {haproxy.router.openshift.io/timeout: 10m}}
+metadata: {name: nexus, namespace: nexus, annotations: {haproxy.router.openshift.io/timeout: 60m}}
 spec:
   host: nexus.apps.ocp.comptech-lab.com
-  to: {kind: Service, name: nexus}
+  to: {kind: Service, name: nexus-sso-proxy}
   port: {targetPort: http}
   tls: {termination: edge, insecureEdgeTerminationPolicy: Redirect}
+  httpHeaders:
+    actions:
+      request:
+        - {name: X-Forwarded-User, action: {type: Delete}}
+        - {name: X-Forwarded-Preferred-Username, action: {type: Delete}}
+        - {name: X-Forwarded-Email, action: {type: Delete}}
+        - {name: X-Forwarded-Groups, action: {type: Delete}}
+        - {name: X-Auth-Request-Preferred-Username, action: {type: Delete}}
 ---
 # Docker group connector (pull-through for docker.io/ghcr.io/cgr.dev)
 apiVersion: route.openshift.io/v1
 kind: Route
-metadata: {name: nexus-docker, namespace: nexus, annotations: {haproxy.router.openshift.io/timeout: 10m}}
+metadata: {name: nexus-docker, namespace: nexus, annotations: {haproxy.router.openshift.io/timeout: 60m}}
 spec:
   host: nexus-docker.apps.ocp.comptech-lab.com
   to: {kind: Service, name: nexus}
   port: {targetPort: docker}
+  tls: {termination: edge, insecureEdgeTerminationPolicy: Redirect}
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata: {name: nexus-docker-nim, namespace: nexus, annotations: {haproxy.router.openshift.io/timeout: 60m}}
+spec:
+  host: nexus-docker-nim.apps.ocp.comptech-lab.com
+  to: {kind: Service, name: nexus}
+  port: {targetPort: docker-nim}
   tls: {termination: edge, insecureEdgeTerminationPolicy: Redirect}

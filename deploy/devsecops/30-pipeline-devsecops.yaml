@@ -305,19 +305,36 @@ spec:
   finally:
     - name: report-gitlab
       params:
-        - {name: status, value: $(tasks.status)}
+        - name: required
+          value: >-
+            $(tasks.clone.status) $(tasks.gitleaks.status) $(tasks.semgrep.status) $(tasks.trivy-fs.status)
+            $(tasks.prepare-nexus-auth.status) $(tasks.build-upstream.status) $(tasks.gate-upstream.status)
+            $(tasks.unit-tests.status) $(tasks.smoke-upstream.status)
         - {name: rev, value: $(params.git-revision)}
         - {name: pid, value: $(params.gitlab-project-id)}
       taskSpec:
-        params: [{name: status}, {name: rev}, {name: pid}]
+        params: [{name: required}, {name: rev}, {name: pid}]
         volumes: [{name: tok, secret: {secretName: gitlab-ci-token}}]
         steps:
           - name: status
-            image: registry.access.redhat.com/ubi9/ubi-minimal:latest
+            image: registry.access.redhat.com/ubi9/ubi-minimal@sha256:27932e0a0da4346c6dffa965960a71ee766117244531635eec25322ecb3e91a6
             volumeMounts: [{name: tok, mountPath: /tok}]
             script: |
               #!/bin/sh
-              case "$(params.status)" in Succeeded|Completed) S=success ;; *) S=failed ;; esac
-              curl -s -o /dev/null -w "gitlab status $S %{http_code}\n" -X POST -H "PRIVATE-TOKEN: $(cat /tok/token)" \
+              set -- $(params.required)
+              CLONE=$1
+              shift
+              ALL_OK=true
+              ALL_SKIPPED=true
+              for t in "$@"; do
+                [ "$t" = Succeeded ] || ALL_OK=false
+                [ "$t" = None ] || ALL_SKIPPED=false
+              done
+              if [ "$CLONE" = Succeeded ] && $ALL_OK; then S=success
+              elif [ "$CLONE" = Succeeded ] && $ALL_SKIPPED; then S=skipped
+              else S=failed
+              fi
+              echo "required tasks: $(params.required)"
+              curl -sS -o /dev/null -w "gitlab status $S %{http_code}\n" -X POST -H "PRIVATE-TOKEN: $(cat /tok/token)" \
                 "https://gitlab.ocp.comptech-lab.com/api/v4/projects/$(params.pid)/statuses/$(params.rev)" \
-                --data "state=$S&name=devsecops&description=Tekton $(params.status)&target_url=https://console-openshift-console.apps.ocp.comptech-lab.com/k8s/ns/comptech-devsecops/tekton.dev~v1~PipelineRun/$(context.pipelineRun.name)"
+                --data "state=$S&name=devsecops&description=Tekton $S&target_url=https://console-openshift-console.apps.ocp.comptech-lab.com/k8s/ns/comptech-devsecops/tekton.dev~v1~PipelineRun/$(context.pipelineRun.name)"

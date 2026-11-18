@@ -121,6 +121,8 @@ the GitLab `devsecops` status to be success.
 The poller walks the last 30 commits on main and builds the latest code commit (skips `[skip ci]` and
 `cd: deploy ...`), so a later docs-only commit no longer blocks deploying an earlier UI/code change.
 Docs-only commits: use `[skip ci]` (skips CD); `[skip devsecops]` skips this pipeline.
+A skipped run reports `skipped` and any failed required task reports `failed`, so CD will not release that commit.
+The UBI build and its gate are informational and do not change the reported status.
 
 ## Operate
 ```

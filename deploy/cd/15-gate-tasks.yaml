@@ -224,10 +224,11 @@ spec:
         trivy image --quiet --scanners vuln --severity CRITICAL --ignorefile "$IGN" --exit-code 1 --format table "$(params.ref)"
     - name: cosign-verify
       image: nexus-docker.apps.ocp.comptech-lab.com/sigstore/cosign/cosign:v2.5.3-dev@sha256:1745e223f6c7f7b12a6e2da7fc632660ac2ef69be8d1f002995fb4ff19be8ab0
-      env: [{name: DOCKER_CONFIG, value: $(workspaces.dockerconfig.path)}, {name: HOME, value: /tmp}]
+      env: [{name: DOCKER_CONFIG, value: /tmp/docker}, {name: HOME, value: /tmp}]
       script: |
         #!/busybox/sh
         set -e
+        mkdir -p /tmp/docker && cp $(workspaces.dockerconfig.path)/.dockerconfigjson /tmp/docker/config.json
         PUB=$(workspaces.source.path)/deploy/devsecops/cosign.pub
         i=1
         while [ $i -le $(params.cosign-attempts) ]; do

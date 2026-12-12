@@ -147,10 +147,34 @@ def test_premium_is_false(stack):
         ({"LITELLM_OFFLINE_MODE": "1"}, 'LITELLM_OFFLINE_MODE must be exactly "true"'),
         ({"LITELLM_MODE": "DEV"}, 'LITELLM_MODE must be exactly "PRODUCTION"'),
         ({"LITELLM_WORKER_STARTUP_HOOKS": "x:y"}, "LITELLM_WORKER_STARTUP_HOOKS is set"),
+        ({"COMPTECH_GW_MODEL_API_BASE": "https://api.openai.com/v1"}, "not on the local network"),
+        ({"HTTPS_PROXY": "http://proxy.internal:3128"}, "HTTPS_PROXY is set"),
+        ({"DATABASE_URL": "postgresql://db.internal/x"}, "DATABASE_URL is set"),
     ],
 )
 def test_guard_refuses_in_image(env, message):
     assert message in start_and_expect_refusal(env)
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "message"),
+    [
+        ("general_settings:\n", "general_settings:\n  litellm_license: false\n", "litellm_license"),
+        ("litellm_settings:\n", "litellm_settings:\n  success_callback: [\"langsmith\"]\n", "success_callback"),
+        ("hosted_vllm/local-model", "sagemaker/local-model", "model server on our own machines"),
+    ],
+)
+def test_guard_refuses_settings_in_image(tmp_path, old, new, message):
+    config = tmp_path / "config.yaml"
+    shipped = (ROOT / "gateway" / "comptech" / "config.yaml").read_text()
+    assert old in shipped
+    config.write_text(shipped.replace(old, new, 1))
+    config.chmod(0o644)
+    tmp_path.chmod(0o755)
+    stderr = start_and_expect_refusal(
+        {"CONFIG_FILE_PATH": "/config/config.yaml"}, ["-v", f"{config}:/config/config.yaml:ro"]
+    )
+    assert message in stderr
 
 
 def test_guard_refuses_dotenv_file(tmp_path):
@@ -245,6 +269,7 @@ def test_every_provider_choice_refused(stack):
         requests.append(stack.gateway_request("POST", "/v1/embeddings", {"model": "local-model", "input": "x", "custom_llm_provider": provider}))
     for request, answer in zip(requests, stack.probe_many(requests), strict=True):
         assert answer["status"] == 400, (request["body"], answer)
+        assert "this gateway does not accept: custom_llm_provider" in answer["body"]  # the filter's own sentence
 
 
 def test_client_overrides_refused(stack):
@@ -257,10 +282,36 @@ def test_client_overrides_refused(stack):
         {"extra_body": {"custom_llm_provider": "replicate"}},
         {"fallbacks": ["openai/gpt-4o"]},
         {"mock_response": "x"},
+        {"model": "local-model,local-model,local-model"},
+        {"model": "hosted_vllm/local-model"},
+        {"model": "a2a/x"},
+        {"tools": [{"type": "mcp", "server_url": "litellm_proxy"}]},
+        {"messages": [{"role": "user", "content": "hi", "api_base": "http://x"}]},
     ]
     requests = [stack.gateway_request("POST", "/v1/chat/completions", {**CHAT, **o}) for o in overrides]
     for request, answer in zip(requests, stack.probe_many(requests), strict=True):
         assert answer["status"] == 400, (request["body"], answer)
+        assert "invalid_request_error" in answer["body"] and ("accept" in answer["body"] or "model must be one of" in answer["body"]), answer
+
+
+def test_picture_links_refused_even_when_streaming(stack):
+    """A streamed reply without usage numbers makes LiteLLM count tokens itself, and it would
+    download a picture link to do so. The filter refuses pictures before LiteLLM sees them."""
+    picture = {"type": "image_url", "image_url": {"url": "http://93.184.216.35/b.png", "detail": "high"}}
+    named = {"type": "image_url", "image_url": {"url": "https://img.comptech-gw-picture.invalid/b.png"}}
+    requests = [
+        stack.gateway_request("POST", "/v1/chat/completions", {**CHAT, "stream": True, "messages": [{"role": "user", "content": [p]}]})
+        for p in (picture, named)
+    ]
+    for answer in stack.probe_many(requests):
+        assert answer["status"] == 400, answer
+        assert "only text parts" in answer["body"]
+
+
+def test_streamed_text_call_served(stack):
+    answer = stack.gateway_call("POST", "/v1/chat/completions", {**CHAT, "stream": True})
+    assert answer["status"] == 200, answer
+    assert STUB_REPLY in answer["body"]
 
 
 def test_litellm_headers_ignored(stack):
@@ -283,6 +334,8 @@ def test_serves_offline(stack):
     answer = stack.gateway_call("POST", "/v1/chat/completions", CHAT)
     assert answer["status"] == 200, answer
     assert STUB_REPLY in answer["body"]
+    # Answers never name the model server's address or other internals.
+    assert not any(h.startswith(("x-litellm", "llm_provider")) for h in answer["headers"]), answer["headers"]
 
 
 def test_no_outbound_attempts(stack):

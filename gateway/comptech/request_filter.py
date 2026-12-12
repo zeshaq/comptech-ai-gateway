@@ -9,11 +9,14 @@ Every request passes through ``RequestFilter`` before LiteLLM sees it:
   LiteLLM reads many headers of its own (``x-litellm-model``, ``x-litellm-tags``,
   ``x-litellm-user-id``, other key headers, ``origin`` for browser access, ...).
 - **Bodies of model calls:** JSON only, not compressed, at most
-  ``COMPTECH_GW_MAX_BODY_BYTES`` (10 MB by default), and only the standard
-  OpenAI fields for that call. LiteLLM accepts many more fields, some of which
-  pick another provider (``custom_llm_provider``), an address or credentials,
-  so the call would leave for a hosted service while the model name still
-  says the local one.
+  ``COMPTECH_GW_MAX_BODY_BYTES`` (10 MB by default), and checked field by field
+  and value by value against body_rules.py: only standard OpenAI fields, only
+  text messages, only function tools, and ``model`` must be one of our own model
+  names. LiteLLM accepts many more fields and values, some of which pick another
+  provider, an address or credentials, or make it fetch a picture link.
+  LiteLLM then gets a fresh copy of exactly what was checked.
+- **Answer headers:** only a short list goes back. LiteLLM adds headers that
+  name the model server's address (``x-litellm-model-api-base``) and more.
 
 A refusal is a plain JSON answer; the request never reaches LiteLLM.
 """
@@ -26,43 +29,30 @@ from typing import Final
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from gateway.comptech.allowlist import COMPTECH_EXACT_PATHS
+from gateway.comptech.body_rules import BodyError, check_body
 
 DEFAULT_MAX_BODY_BYTES: Final = 10_000_000
 
-_CHAT_FIELDS: Final = frozenset(
-    {
-        "model", "messages", "temperature", "top_p", "n", "stream", "stream_options", "stop",
-        "max_tokens", "max_completion_tokens", "presence_penalty", "frequency_penalty", "logit_bias",
-        "logprobs", "top_logprobs", "user", "response_format", "seed", "tools", "tool_choice",
-        "parallel_tool_calls",
-    }
-)
-_COMPLETION_FIELDS: Final = frozenset(
-    {
-        "model", "prompt", "suffix", "max_tokens", "temperature", "top_p", "n", "stream", "stream_options",
-        "logprobs", "echo", "stop", "presence_penalty", "frequency_penalty", "best_of", "logit_bias", "user",
-        "seed",
-    }
-)
-_EMBEDDING_FIELDS: Final = frozenset({"model", "input", "encoding_format", "dimensions", "user"})
-
-# The body fields each model-call path accepts. A path here takes POST only.
-BODY_FIELDS: Final[Mapping[str, frozenset[str]]] = {
-    "/v1/chat/completions": _CHAT_FIELDS,
-    "/chat/completions": _CHAT_FIELDS,
-    "/v1/completions": _COMPLETION_FIELDS,
-    "/completions": _COMPLETION_FIELDS,
-    "/v1/embeddings": _EMBEDDING_FIELDS,
-    "/embeddings": _EMBEDDING_FIELDS,
+# The kind of call each model-call path takes (see body_rules.py). A path here takes POST only.
+BODY_KINDS: Final[Mapping[str, str]] = {
+    "/v1/chat/completions": "chat",
+    "/chat/completions": "chat",
+    "/v1/completions": "completion",
+    "/completions": "completion",
+    "/v1/embeddings": "embedding",
+    "/embeddings": "embedding",
 }
-GET_PATHS: Final = COMPTECH_EXACT_PATHS - BODY_FIELDS.keys()
+GET_PATHS: Final = COMPTECH_EXACT_PATHS - BODY_KINDS.keys()
 
 # The only request headers LiteLLM is shown. Names are lower case, as ASGI gives them.
 ALLOWED_HEADERS: Final = frozenset(
     {b"host", b"content-type", b"content-length", b"authorization", b"accept", b"accept-encoding", b"user-agent", b"connection"}
 )
 
-assert BODY_FIELDS.keys() <= COMPTECH_EXACT_PATHS
+# The only answer headers that go back to the caller.
+ALLOWED_RESPONSE_HEADERS: Final = frozenset({b"content-type", b"content-length", b"cache-control", b"retry-after"})
+
+assert BODY_KINDS.keys() <= COMPTECH_EXACT_PATHS
 
 
 class _Refusal(Exception):
@@ -78,17 +68,17 @@ def _header(scope: Scope, name: bytes) -> str | None:
     return None
 
 
-def check_fields(path: str, body: bytes) -> None:
-    """Raise _Refusal unless the body is a JSON object with only the allowed fields for this path."""
+def check_and_copy(path: str, body: bytes, model_names: frozenset[str]) -> bytes:
+    """Raise _Refusal unless the body is acceptable; return a fresh JSON copy of what was checked."""
     try:
         data = json.loads(body)
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):
         raise _Refusal(400, "The request body must be valid JSON.") from None
-    if not isinstance(data, dict):
-        raise _Refusal(400, "The request body must be a JSON object.")
-    extra = sorted(set(data) - BODY_FIELDS[path])
-    if extra:
-        raise _Refusal(400, f"These fields are not accepted by this gateway: {', '.join(extra)}.")
+    try:
+        check_body(BODY_KINDS[path], data, model_names)
+    except BodyError as e:
+        raise _Refusal(400, str(e)) from None
+    return json.dumps(data).encode()
 
 
 async def _send_json(send: Send, status: int, payload: object) -> None:
@@ -117,8 +107,9 @@ async def _send_refusal(send: Send, refusal: _Refusal) -> None:
 
 
 class RequestFilter:
-    def __init__(self, inner: ASGIApp, max_body_bytes: int | None = None) -> None:
+    def __init__(self, inner: ASGIApp, model_names: frozenset[str], max_body_bytes: int | None = None) -> None:
         self.inner = inner
+        self.model_names = model_names
         self.max_body_bytes = (
             max_body_bytes
             if max_body_bytes is not None
@@ -134,15 +125,18 @@ class RequestFilter:
             await self.inner(scope, receive, send)
             return
         try:
-            receive = await self._check(scope, receive)
+            body = await self._check(scope, receive)
         except _Refusal as refusal:
             await _send_refusal(send, refusal)
             return
-        clean_scope = dict(scope)
-        clean_scope["headers"] = [(k, v) for k, v in scope.get("headers", []) if k in ALLOWED_HEADERS]
-        await self.inner(clean_scope, receive, send)
+        headers = [(k, v) for k, v in scope.get("headers", []) if k in ALLOWED_HEADERS and k != b"content-length"]
+        if body is not None:
+            headers.append((b"content-length", str(len(body)).encode()))
+            receive = _replay(body, receive)
+        await self.inner({**scope, "headers": headers}, receive, _filter_answer_headers(send))
 
-    async def _check(self, scope: Scope, receive: Receive) -> Receive:
+    async def _check(self, scope: Scope, receive: Receive) -> bytes | None:
+        """Raise _Refusal, or return the checked body to hand on (None for a GET)."""
         path = scope.get("path", "")
         method = scope.get("method", "")
         if path not in COMPTECH_EXACT_PATHS:
@@ -154,7 +148,7 @@ class RequestFilter:
                 raise _Refusal(405, "Method Not Allowed")
             if _header(scope, b"transfer-encoding") or (_header(scope, b"content-length") or "0") != "0":
                 raise _Refusal(400, "A GET request must not have a body.")
-            return receive
+            return None
         if method != "POST":
             raise _Refusal(405, "Method Not Allowed")
         content_type = (_header(scope, b"content-type") or "").split(";")[0].strip().lower()
@@ -166,9 +160,7 @@ class RequestFilter:
         declared = _header(scope, b"content-length")
         if declared is not None and (not declared.isdigit() or int(declared) > self.max_body_bytes):
             raise _Refusal(413, "The request body is too large.")
-        body = await self._read_body(receive)
-        check_fields(path, body)
-        return _replay(body, receive)
+        return check_and_copy(path, await self._read_body(receive), self.model_names)
 
     async def _read_body(self, receive: Receive) -> bytes:
         chunks: list[bytes] = []
@@ -198,3 +190,12 @@ def _replay(body: bytes, receive: Receive) -> Callable[[], Awaitable[Message]]:
         return await receive()
 
     return replay
+
+
+def _filter_answer_headers(send: Send) -> Send:
+    async def filtered(message: Message) -> None:
+        if message["type"] == "http.response.start":
+            message = {**message, "headers": [(k, v) for k, v in message.get("headers", []) if k.lower() in ALLOWED_RESPONSE_HEADERS]}
+        await send(message)
+
+    return filtered

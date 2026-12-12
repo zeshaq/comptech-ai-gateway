@@ -4,7 +4,7 @@ This folder builds the Comptech AI Gateway as a container image that:
 
 - answers **model calls only** (chat, completions, embeddings, the model list, and the health probes);
 - holds **no code from `enterprise/`** (BerriAI's commercial licence) and has LiteLLM's paid ("premium") features off;
-- runs **offline**: it reaches nothing but the model server it is given.
+- is built to run **offline**: it is meant to reach nothing but the model server it is given. The guard refuses settings known to open a route out, and the tests check every lookup and connection a test run makes. The network the gateway runs on is still the hard guarantee: give it no route out.
 
 The plan and its "done when" points are in `docs/comptech/plan-step-1.md`. What we may use from LiteLLM is in `docs/comptech/feature-licences.md`.
 
@@ -13,9 +13,11 @@ The plan and its "done when" points are in `docs/comptech/plan-step-1.md`. What 
 | File | What it is |
 |---|---|
 | `main.py` | The entry point. Runs the guard, loads upstream's `gateway/main.py`, runs the guard again, trims routes, checks once more after start-up, and puts the request filter in front. |
-| `guard.py` | Checks run before LiteLLM loads, after, and at the end of start-up. The gateway refuses to start if a LiteLLM licence is offered in any way, enterprise code can be found, the master key is missing or weak, an offline setting is not exactly `true`, `LITELLM_MODE` is not `PRODUCTION`, a `.env` file is present, a model has no address, or the settings file does something the guard cannot check. |
+| `guard.py` | Checks run before LiteLLM loads and again after. The gateway refuses to start if a LiteLLM licence is offered in any way, enterprise code can be found, the master key is missing or weak, an offline setting is not exactly `true`, `LITELLM_MODE` is not `PRODUCTION`, a `.env` file or proxy setting is present, the settings file holds anything outside its allow-list, or a model is not a local model server (`hosted_vllm/`) at a local address. |
 | `allowlist.py` | The exact paths the gateway answers. |
-| `request_filter.py` | The outermost layer, at every request: allowed paths and methods only, no websockets or query strings, a short list of headers, and for model calls a JSON body with only the standard OpenAI fields (so a caller cannot pick another provider, address or credentials). |
+| `request_filter.py` | The outermost layer, at every request: allowed paths and methods only, no websockets or query strings, a short list of request and answer headers, and for model calls a JSON body checked by `body_rules.py`. LiteLLM gets a fresh copy of what was checked. |
+| `body_rules.py` | The allow-list for model-call bodies, value by value: standard OpenAI fields, text-only messages, function tools only, and `model` must be one of our own model names. |
+| `checks.py` | Checks on what LiteLLM actually loaded, run at the end of start-up. |
 | `image-packages.txt` | The packages the image must hold. A test and `check-reproducible.sh` compare the image with it. |
 | `config.yaml` | Default settings: one local model, no hosted model, telemetry off. No secrets. |
 | `Dockerfile`, `Dockerfile.dockerignore` | The image. The ignore file lets in only `gateway/` and `litellm/`, so `enterprise/` and `.env` files never reach the build. |

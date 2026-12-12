@@ -91,9 +91,11 @@ Plan: `docs/comptech/plan-step-1.md`. Licence findings: `docs/comptech/feature-l
 |---|---|
 | `gateway/comptech/__init__.py` | New package |
 | `gateway/comptech/main.py` | Entry point `gateway.comptech.main:app`: guard, upstream app, guard again, Comptech route trim, checks after start-up, request filter |
-| `gateway/comptech/guard.py` | Start-up guard: no licence by any route, no enterprise modules, strong master key, offline settings exactly on, `LITELLM_MODE=PRODUCTION`, no `.env`, one checked settings file, every model has an address |
+| `gateway/comptech/guard.py` | Start-up guard: no licence by any route, no enterprise modules, strong master key, offline settings exactly on, `LITELLM_MODE=PRODUCTION`, no `.env`, no proxy settings, an allow-list for the settings file, local model servers at local addresses only |
 | `gateway/comptech/allowlist.py` | Exact data-plane paths |
-| `gateway/comptech/request_filter.py` | Outermost layer: paths, methods, headers and body fields checked at every request |
+| `gateway/comptech/request_filter.py` | Outermost layer: paths, methods, request and answer headers, and bodies checked at every request |
+| `gateway/comptech/body_rules.py` | Allow-list for model-call bodies, field by field and value by value (text only, our own model names, function tools) |
+| `gateway/comptech/checks.py` | Checks run after start-up on what LiteLLM actually loaded |
 | `gateway/comptech/config.yaml` | Default settings, no hosted model |
 | `gateway/comptech/Dockerfile` | Image built without `enterprise/`, pinned base, packages and hashes |
 | `gateway/comptech/Dockerfile.dockerignore` | Build context limited to `gateway/` and `litellm/`, without upstream's sample settings files |

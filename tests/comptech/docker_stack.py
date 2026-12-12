@@ -166,10 +166,11 @@ class Stack:
         wait_for(lambda: self.gateway_call("GET", "/health/readiness")["status"] == 200, 60, "the gateway to answer")
 
     def _run(self, role: str, args: list[str], command: list[str], env: Mapping[str, str] | None = None) -> str:
+        """Start a container. Its exact name is recorded first, so clean-up finds it even if docker run fails."""
         name = f"{self.prefix}-{role}"
-        cid = docker("run", "-d", "--name", name, "--network", self.networks[0], *args, self.image, *command, env=env)
-        self.containers.append(cid.stdout.strip())
-        return cid.stdout.strip()
+        self.containers.append(name)
+        docker("run", "-d", "--name", name, "--network", self.networks[0], *args, self.image, *command, env=env)
+        return name
 
     def _gateway_ready_or_dead(self) -> bool:
         if READY_LINE in self.logs():
@@ -178,8 +179,8 @@ class Stack:
         return state != "true"
 
     def close(self) -> None:
-        for cid in reversed(self.containers):
-            docker("rm", "-f", cid, check=False)
+        for name in reversed(self.containers):  # exact names, never a filter
+            docker("rm", "-f", name, check=False)
         for net in self.networks:
             docker("network", "rm", net, check=False)
 

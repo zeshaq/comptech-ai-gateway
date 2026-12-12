@@ -11,21 +11,24 @@ from starlette.routing import Route, WebSocketRoute
 from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from gateway.comptech.request_filter import ALLOWED_HEADERS, BODY_FIELDS, GET_PATHS, RequestFilter
+from gateway.comptech.request_filter import ALLOWED_HEADERS, BODY_KINDS, GET_PATHS, RequestFilter
 
 CHAT = {"model": "local-model", "messages": [{"role": "user", "content": "hi"}]}
 
 
 async def echo(request: Request) -> JSONResponse:
     body = await request.body()
-    return JSONResponse({"reached": True, "body": body.decode(), "headers": dict(request.headers)})
+    return JSONResponse(
+        {"reached": True, "body": body.decode(), "headers": dict(request.headers)},
+        headers={"x-litellm-model-api-base": "http://stub:8000/v1", "llm_provider-x": "y", "retry-after": "3"},
+    )
 
 
 def make_client(max_body_bytes: int = 10_000) -> tuple[Starlette, TestClient]:
-    routes = [Route(p, echo, methods=["POST"]) for p in BODY_FIELDS] + [Route(p, echo, methods=["GET"]) for p in GET_PATHS]
+    routes = [Route(p, echo, methods=["POST"]) for p in BODY_KINDS] + [Route(p, echo, methods=["GET"]) for p in GET_PATHS]
     routes.append(Route("/key/generate", echo, methods=["GET", "POST", "OPTIONS"]))
     inner = Starlette(routes=routes)
-    return inner, TestClient(RequestFilter(inner, max_body_bytes=max_body_bytes))
+    return inner, TestClient(RequestFilter(inner, model_names=frozenset({"local-model"}), max_body_bytes=max_body_bytes))
 
 
 def test_allowed_chat_call_reaches_the_app_unchanged():
@@ -116,22 +119,23 @@ def test_non_openai_fields_refused(field):
     answer = client.post("/v1/chat/completions", content=body, headers={"content-type": "application/json"})
     assert answer.status_code == 400
     assert field in answer.json()["error"]["message"]
+    assert "not accept" in answer.json()["error"]["message"]
 
 
-@pytest.mark.parametrize("path", sorted(BODY_FIELDS))
+@pytest.mark.parametrize("path", sorted(BODY_KINDS))
 def test_every_model_path_checks_fields(path):
     _, client = make_client()
-    answer = client.post(path, content=json.dumps({"model": "m", "custom_llm_provider": "replicate"}),
+    answer = client.post(path, content=json.dumps({"model": "local-model", "custom_llm_provider": "replicate"}),
                          headers={"content-type": "application/json"})
     assert answer.status_code == 400
 
 
 def test_embedding_fields():
     _, client = make_client()
-    ok = client.post("/v1/embeddings", content=json.dumps({"model": "m", "input": "x", "dimensions": 8}),
+    ok = client.post("/v1/embeddings", content=json.dumps({"model": "local-model", "input": "x", "dimensions": 8}),
                      headers={"content-type": "application/json"})
     assert ok.status_code == 200
-    bad = client.post("/v1/embeddings", content=json.dumps({"model": "m", "input": "x", "messages": []}),
+    bad = client.post("/v1/embeddings", content=json.dumps({"model": "local-model", "input": "x", "messages": []}),
                       headers={"content-type": "application/json"})
     assert bad.status_code == 400
 
@@ -177,7 +181,7 @@ def test_streamed_body_too_large_refused():
     _, client = make_client(max_body_bytes=100)
 
     def chunks():
-        yield b'{"model": "m", "messages": [{"role": "user", "content": "'
+        yield b'{"model": "local-model", "messages": [{"role": "user", "content": "'
         yield b"x" * 500
         yield b'"}]}'
 
@@ -194,6 +198,29 @@ def test_lifespan_passes_through():
         yield
         events.append("stop")
 
-    with TestClient(RequestFilter(Starlette(lifespan=lifespan))):
+    with TestClient(RequestFilter(Starlette(lifespan=lifespan), model_names=frozenset({"local-model"}))):
         pass
     assert events == ["start", "stop"]
+
+
+def test_litellm_gets_the_checked_copy_with_a_matching_length():
+    _, client = make_client()
+    sent = '{"model": "local-model", "messages": [{"role": "user", "content": "hi"}], "model": "local-model"}'
+    answer = client.post("/v1/chat/completions", content=sent, headers={"content-type": "application/json"}).json()
+    assert json.loads(answer["body"]) == CHAT
+    assert answer["headers"]["content-length"] == str(len(answer["body"].encode()))
+
+
+def test_deep_nesting_is_a_400_not_a_crash():
+    _, client = make_client(max_body_bytes=1_000_000)
+    answer = client.post("/v1/chat/completions", content=b"[" * 200_000, headers={"content-type": "application/json"})
+    assert answer.status_code == 400
+
+
+def test_only_allowed_answer_headers_go_back():
+    _, client = make_client()
+    answer = client.post("/v1/chat/completions", content=json.dumps(CHAT), headers={"content-type": "application/json"})
+    assert "x-litellm-model-api-base" not in answer.headers
+    assert "llm_provider-x" not in answer.headers
+    assert answer.headers["retry-after"] == "3"
+    assert answer.headers["content-type"] == "application/json"

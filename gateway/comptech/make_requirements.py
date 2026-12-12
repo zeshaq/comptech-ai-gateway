@@ -13,6 +13,11 @@ workspace members, LiteLLM itself (the image uses its source), the Postgres
 drivers ``psycopg`` and ``psycopg-binary`` (LGPL-3.0; no database is used yet),
 and the rest of the ``extra_proxy`` extra.
 
+``soundfile`` stays, though its wheel bundles libsndfile (LGPL-2.1): LiteLLM
+imports it at start-up (litellm/proxy/pass_through_endpoints/
+llm_provider_handlers/transcribe_passthrough_logging_handler.py). It is
+recorded in docs/comptech/feature-licences.md for the lawyer.
+
 Both exports come from the same lock file, so a package that appears in both
 has the same version and hashes.
 """

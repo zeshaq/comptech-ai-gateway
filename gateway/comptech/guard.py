@@ -12,9 +12,13 @@ start, with a plain sentence, when:
 - there is no strong master key (without one LiteLLM answers anyone);
 - the offline settings are not all exactly "true" (LiteLLM ignores "1" or "yes");
 - the settings could come from anywhere but the one checked settings file;
-- the settings turn on anything that lets a caller pick a provider, an
-  address or credentials, or let a call through unchecked;
-- a model has no address, so LiteLLM would fall back to a hosted service.
+- the settings file holds anything not on its allow-list (sections, keys,
+  providers): a block-list kept missing settings that open a route out, such
+  as logging callbacks to outside services;
+- a model's address is empty (LiteLLM would fall back to a hosted service) or
+  is not on the local network (a single-label name, a private address, or a
+  local suffix such as .svc or .internal);
+- proxy settings would send calls through another machine.
 
 Each check is a small function that returns a list of problems, so the tests
 can call them one by one. Only ``enforce()`` reads the real process. See
@@ -22,8 +26,10 @@ docs/comptech/feature-licences.md for the reasons and line numbers.
 """
 
 import importlib.util
+import ipaddress
 import os
 import sys
+import urllib.parse
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Final
@@ -56,19 +62,23 @@ FORBIDDEN_ENV: Final[Mapping[str, str]] = {
     "SERVER_ROOT_PATHS": "a path prefix would change the paths the allow-list matches",
     "LITELLM_WORKER_STARTUP_HOOKS": "it runs code the guard cannot check",
     "LITELLM_DEV_ENV_HOT_RELOAD": "it lets a .env file override the checked environment",
+    "AIOHTTP_TRUST_ENV": "it makes model calls follow proxy settings to another machine",
+    "DISABLE_AIOHTTP_TRANSPORT": "it switches to an HTTP client that follows proxy settings",
+    "DATABASE_URL": "step 1 runs without a database; step 3 decides how one is added",
 }
 LICENCE_MARKER: Final = "LITELLM_LICENSE"
+# Proxy settings, in any letter case: they would send calls through another machine.
+PROXY_ENV: Final = frozenset({"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "WS_PROXY", "WSS_PROXY"})
 
-# Settings keys refused at any depth of the settings file.
-FORBIDDEN_SETTINGS: Final[Mapping[str, str]] = {
-    "include": "keep all settings in one file, so the guard sees them all",
-    "environment_variables": "set the environment on the container instead, so the guard can check it",
-    "litellm_license": "it turns on paid features",
-    "allow_client_side_credentials": "it lets a caller send its own provider credentials and addresses",
-    "configurable_clientside_auth_params": "it lets a caller send its own provider credentials and addresses",
-    "pass_through_all_models": "it sends unknown model names straight to their provider",
-    "allow_requests_on_db_unavailable": "it lets calls through without checking who sent them",
-}
+# The settings file's allow-list. Anything else is refused. Widen it on purpose, with a test.
+ALLOWED_SECTIONS: Final = frozenset({"model_list", "general_settings", "litellm_settings"})
+ALLOWED_GENERAL_SETTINGS: Final = frozenset({"master_key", "enable_jwt_auth"})
+ALLOWED_LITELLM_SETTINGS: Final = frozenset({"telemetry"})
+ALLOWED_MODEL_KEYS: Final = frozenset({"model_name", "litellm_params"})
+ALLOWED_MODEL_PARAMS: Final = frozenset({"model", "api_base", "api_key", "timeout", "stream_timeout", "max_retries"})
+# Model servers on our own machines. Hosted providers are a recorded decision (rule 2), not a setting here.
+LOCAL_PROVIDERS: Final[tuple[str, ...]] = ("hosted_vllm/",)
+LOCAL_SUFFIXES: Final[tuple[str, ...]] = (".local", ".internal", ".svc", ".cluster.local", ".lan", ".home.arpa")
 
 ENTERPRISE_MODULES: Final[tuple[str, ...]] = ("litellm_enterprise", "enterprise")
 SETTINGS_ENDINGS: Final = (".yaml", ".yml")
@@ -85,6 +95,9 @@ def check_environment(environ: Mapping[str, str]) -> list[str]:
     for name, reason in FORBIDDEN_ENV.items():
         if name in environ:
             problems.append(f"{name} is set. Remove it: {reason}.")
+    for name in sorted(environ):
+        if name.upper() in PROXY_ENV:
+            problems.append(f"{name} is set. Remove it: it would send calls through another machine.")
     for name in REQUIRED_TRUE_ENV:
         if environ.get(name) != "true":
             problems.append(f'{name} must be exactly "true". It is one of the offline settings.')
@@ -105,23 +118,80 @@ def check_environment(environ: Mapping[str, str]) -> list[str]:
     return problems
 
 
-def _walk_keys(node: object) -> Iterator[tuple[str, object]]:
-    if isinstance(node, Mapping):
-        for key, value in node.items():
-            yield str(key), value
-            yield from _walk_keys(value)
-    elif isinstance(node, list):
-        for item in node:
-            yield from _walk_keys(item)
+def local_address_problem(url: str) -> str | None:
+    """None when the address is on the local network; otherwise the reason it is not."""
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return "it is not an http or https address"
+    host = parts.hostname.rstrip(".").lower()
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        if "." not in host or host.endswith(LOCAL_SUFFIXES):
+            return None
+        return "its host name is not a local one (one word, or ending in " + ", ".join(LOCAL_SUFFIXES) + ")"
+    if ip.is_link_local:
+        return "it is a link-local address, where cloud machines keep their credentials"
+    if ip.is_private or ip.is_loopback:
+        return None
+    return "it is a public address"
 
 
-def _resolves(value: object, environ: Mapping[str, str]) -> bool:
-    """True when a settings value names a non-empty address, directly or through os.environ/NAME."""
-    if not isinstance(value, str) or not value.strip():
-        return False
+def _resolve(value: object, environ: Mapping[str, str]) -> str:
+    """The text a settings value stands for: itself, or the environment setting os.environ/NAME names."""
+    if not isinstance(value, str):
+        return ""
     if value.startswith("os.environ/"):
-        return bool(environ.get(value.removeprefix("os.environ/"), "").strip())
-    return value.startswith(("http://", "https://"))
+        return environ.get(value.removeprefix("os.environ/"), "").strip()
+    return value.strip()
+
+
+def _unexpected(keys: object, allowed: frozenset[str]) -> list[str]:
+    return sorted(str(k) for k in keys if k not in allowed) if isinstance(keys, Mapping) else []
+
+
+def model_names(settings: object) -> frozenset[str]:
+    """The model names the settings file defines: the only names callers may ask for."""
+    models = settings.get("model_list") if isinstance(settings, Mapping) else None
+    if not isinstance(models, list):
+        return frozenset()
+    return frozenset(m["model_name"] for m in models if isinstance(m, Mapping) and isinstance(m.get("model_name"), str))
+
+
+def check_model(entry: object, environ: Mapping[str, str]) -> list[str]:
+    if not isinstance(entry, Mapping):
+        return ["Each entry in model_list must be a mapping."]
+    name = entry.get("model_name")
+    label = repr(name)
+    problems = [f"The model {label} has settings this gateway does not accept: {', '.join(_unexpected(entry, ALLOWED_MODEL_KEYS))}."] if _unexpected(entry, ALLOWED_MODEL_KEYS) else []
+    if not isinstance(name, str) or not name or "," in name or "/" in name:
+        problems.append(f"The model name {label} must be plain text without commas or slashes.")
+    params = entry.get("litellm_params")
+    if not isinstance(params, Mapping):
+        return problems + [f"The model {label} needs litellm_params."]
+    extra = _unexpected(params, ALLOWED_MODEL_PARAMS)
+    if extra:
+        problems.append(f"The model {label} has litellm_params this gateway does not accept: {', '.join(extra)}.")
+    model = params.get("model")
+    if not isinstance(model, str) or not model.startswith(LOCAL_PROVIDERS):
+        problems.append(
+            f"The model {label} must use a model server on our own machines ({', '.join(LOCAL_PROVIDERS)}). "
+            "Turning on a hosted model is a recorded decision, not a setting."
+        )
+    address = _resolve(params.get("api_base"), environ)
+    if not address:
+        problems.append(
+            f"The model {label} has no address (litellm_params.api_base, or the environment setting it names, "
+            "is empty). LiteLLM would send its calls to a hosted service."
+        )
+    else:
+        reason = local_address_problem(address)
+        if reason:
+            problems.append(f"The model {label} has an address that is not on the local network: {reason}.")
+    api_key = params.get("api_key")
+    if api_key is not None and not (isinstance(api_key, str) and api_key.startswith("os.environ/")):
+        problems.append(f"The model {label} must take its api_key from the environment (os.environ/NAME), never the file.")
+    return problems
 
 
 def check_settings(settings: object, environ: Mapping[str, str]) -> list[str]:
@@ -129,16 +199,19 @@ def check_settings(settings: object, environ: Mapping[str, str]) -> list[str]:
     if not isinstance(settings, Mapping):
         return ["The settings file must be a YAML mapping."]
     problems: list[str] = []
-    seen: set[str] = set()
-    for key, value in _walk_keys(settings):
-        if key in FORBIDDEN_SETTINGS and key not in seen and value not in (None, False, "false", "False"):
-            seen.add(key)
-            problems.append(f"The settings file sets {key}. Remove it: {FORBIDDEN_SETTINGS[key]}.")
+    for where, node, allowed in (
+        ("The settings file", settings, ALLOWED_SECTIONS),
+        ("general_settings", settings.get("general_settings") or {}, ALLOWED_GENERAL_SETTINGS),
+        ("litellm_settings", settings.get("litellm_settings") or {}, ALLOWED_LITELLM_SETTINGS),
+    ):
+        if not isinstance(node, Mapping):
+            problems.append(f"{where} must be a mapping.")
+            continue
+        extra = _unexpected(node, allowed)
+        if extra:
+            problems.append(f"{where} has settings this gateway does not accept: {', '.join(extra)}.")
     general = settings.get("general_settings") or {}
-    if not isinstance(general, Mapping):
-        problems.append("general_settings must be a mapping.")
-        general = {}
-    master_key = general.get("master_key")
+    master_key = general.get("master_key") if isinstance(general, Mapping) else None
     if master_key is not None and master_key != f"os.environ/{MASTER_KEY_ENV}":
         problems.append(
             f"general_settings.master_key must be absent or exactly os.environ/{MASTER_KEY_ENV}. "
@@ -147,18 +220,15 @@ def check_settings(settings: object, environ: Mapping[str, str]) -> list[str]:
     litellm_settings = settings.get("litellm_settings") or {}
     if not isinstance(litellm_settings, Mapping) or litellm_settings.get("telemetry") is not False:
         problems.append("litellm_settings.telemetry must be false.")
-    models = settings.get("model_list") or []
-    if not isinstance(models, list):
-        problems.append("model_list must be a list.")
+    models = settings.get("model_list")
+    if not isinstance(models, list) or not models:
+        problems.append("model_list must list at least one model.")
         models = []
     for entry in models:
-        name = entry.get("model_name", "?") if isinstance(entry, Mapping) else "?"
-        params = entry.get("litellm_params") if isinstance(entry, Mapping) else None
-        if not isinstance(params, Mapping) or not _resolves(params.get("api_base"), environ):
-            problems.append(
-                f"The model {name!r} has no address (litellm_params.api_base, or the environment "
-                "setting it names, is empty). LiteLLM would send its calls to a hosted service."
-            )
+        problems += check_model(entry, environ)
+    names = [m.get("model_name") for m in models if isinstance(m, Mapping)]
+    if len(names) != len(set(map(str, names))):
+        problems.append("Each model in model_list needs its own name.")
     return problems
 
 

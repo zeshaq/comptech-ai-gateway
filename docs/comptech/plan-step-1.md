@@ -197,5 +197,20 @@ The review found that the path filter and the enterprise-free image held, but th
 
 Also: the package install failed twice at download, at random. The Dockerfile now gives uv longer timeouts and retries, and tries the install up to three times; the hashes keep every attempt identical.
 
-Tests: 239 pass (unit, repository and image).
+Tests: 239 pass (unit, repository and image). Pushed as `53a02cdc54`.
+
+### Second Fable review at `xhigh` (12 December 2026) and what was done
+
+| # | Finding | Fix |
+|---|---|---|
+| 1 | A streamed chat call with a picture link made LiteLLM download the picture to count tokens. | New `body_rules.py`: messages may hold text only; pictures, audio and files are refused until a caller needs them. Tested with a stub that streams without usage numbers. |
+| 2 | `litellm_license: false` passed the guard; LiteLLM checks presence only and called the licence server. | The settings file now has an allow-list (sections, keys, model settings), so the key is refused whatever its value. |
+| 3 | The guard was a block-list: logging callbacks, providers that ignore `api_base`, public addresses and proxy settings still opened routes out. | Allow-lists: only `hosted_vllm/` model servers, only local addresses (one-word names, private addresses, or local suffixes; never link-local), no callbacks, and proxy settings refused. |
+| 4 | `model` and `tools` values reached LiteLLM features (60 calls from one request with "a,a,a…"; `a2a/`; MCP tools). | `model` must be exactly one of our own model names; tools must be of type `function`. |
+| 5 | The filter parsed JSON differently from LiteLLM; very deep nesting crashed it. | LiteLLM now gets a fresh copy of exactly what was checked; deep nesting is a 400. |
+| 6 | Some tests could pass with the property broken. | The log prints the real `premium_user`; checks after start-up moved to `checks.py` with unit tests; provider and override tests check the filter's own sentence; containers are recorded by exact name before they start. |
+| 7 | Answers named the model server's address. | Only a short list of answer headers goes back. |
+| nits | `soundfile` bundles LGPL-2.1 code; README claimed too much; licence page not updated; `DATABASE_URL`. | `soundfile` has to stay (LiteLLM imports it at start-up) and is recorded for the lawyer; README and `feature-licences.md` updated; `DATABASE_URL` is refused until step 3. |
+
+Tests: 353 pass.
 

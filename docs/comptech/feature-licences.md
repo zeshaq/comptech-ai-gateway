@@ -97,6 +97,27 @@ How the enterprise package is picked up: MIT code tries to import `litellm_enter
 - **Off without `enterprise/`:** guardrails chosen by tag (a "mode" setting). They fail with "only available in litellm-enterprise" (`custom_guardrail.py:1217-1225`, `:1246-1254`). So we only use guardrails that are on for every call, and decide per application inside our own hook.
 - **An option with no extra service:** the built-in pattern filter `litellm_content_filter` is MIT and has no `premium_user` check. It can mask matches of a regular expression (`content_filter.py:216`). Its bundled patterns cover e-mail, US and Brazilian phone numbers and cards (`patterns.json`), not Bangladeshi account, phone or national ID numbers, so we would add our own. Use it in `pre_call` mode; `during_call` with masking is unreliable (`content_filter.py:302-307`).
 
+## Found while building step 1 (12 December 2026)
+
+Not licence gates, but behaviour of MIT code that decides what reaches a model. Each is now handled in `gateway/comptech/`, with a test.
+
+- **Callers can pick another provider.** LiteLLM's own block-list of body fields (`litellm/proxy/auth/auth_utils.py:392`) does not include `custom_llm_provider`, so a call naming our local model could be sent to a hosted provider. Other values steer it too: `model` with several names separated by commas, a provider prefix, or `a2a/`; tools of type `mcp`.
+- **Picture links are downloaded.** When a streamed answer has no usage numbers, LiteLLM counts tokens itself and downloads any picture link to measure it (`litellm/litellm_core_utils/token_counter.py:232-248`). Only private addresses are blocked.
+- **`litellm_license` is checked by presence.** Any value, even `false`, makes LiteLLM ask the licence server (`litellm/proxy/proxy_server.py:7214-7216`).
+- **A `.env` file is read** unless `LITELLM_MODE` is something other than `DEV` (`litellm/_process_defaults.py:23-24`).
+- **Offline settings need exactly `true`** (`litellm/litellm_core_utils/offline_mode.py:7`).
+- **Only `.yaml` or `.yml` settings files are loaded**; any other name is silently ignored (`litellm/proxy/proxy_server.py:5738-5743`).
+- **A model with no address goes to the provider's public service.** For example `hosted_vllm` with an empty `api_base` called api.openai.com. Some providers ignore `api_base` altogether (SageMaker, watsonx, Azure sign-in).
+- **Logging callbacks and proxy settings open routes out** (`success_callback`, `callbacks`; `AIOHTTP_TRUST_ENV`, `DISABLE_AIOHTTP_TRANSPORT` with `HTTP_PROXY`).
+- **Answers name internals.** Answer headers such as `x-litellm-model-api-base` give the model server's address.
+- **`prisma` is imported even with no database.** It is the database library (Apache 2.0); without it a refused key becomes a 500.
+
+## Licences of third-party packages in the image, for the lawyer
+
+- `soundfile` bundles `libsndfile` under **LGPL-2.1**. LiteLLM imports it at start-up (`litellm/proxy/pass_through_endpoints/llm_provider_handlers/transcribe_passthrough_logging_handler.py:16`), so it cannot be left out without changing upstream code. It is loaded as a separate shared library, not built into our code.
+- `psycopg` and `psycopg-binary` (**LGPL-3.0**) are left out until a database is needed (step 3).
+- The full list of packages in the image is `gateway/comptech/image-packages.txt`.
+
 ## Other gates found on the way
 
 These matter for the data-plane image.

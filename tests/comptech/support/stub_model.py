@@ -26,7 +26,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         length = int(self.headers.get("content-length", 0))
         request = json.loads(self.rfile.read(length) or b"{}")
-        if self.path == "/v1/chat/completions":
+        if self.path == "/v1/chat/completions" and request.get("stream"):
+            self._stream(request)
+        elif self.path == "/v1/chat/completions":
             self._send(
                 200,
                 {
@@ -42,6 +44,21 @@ class Handler(BaseHTTPRequestHandler):
             )
         else:
             self._send(404, {"error": "not found"})
+
+    def _stream(self, request: dict) -> None:
+        """Stream the reply with no usage numbers, as many OpenAI-style servers do by default.
+        LiteLLM then counts tokens itself, which is when it would fetch a picture link."""
+        self.send_response(200)
+        self.send_header("content-type", "text/event-stream")
+        self.end_headers()
+        model = request.get("model", "local-model")
+        for delta, finish in (({"role": "assistant", "content": REPLY}, None), ({}, "stop")):
+            chunk = {"id": "stub-1", "object": "chat.completion.chunk", "created": 0, "model": model,
+                     "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+            self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+        self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
+        self.close_connection = True
 
     def log_message(self, *args) -> None:
         pass

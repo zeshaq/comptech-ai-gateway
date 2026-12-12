@@ -94,31 +94,128 @@ def test_good_settings_pass():
     assert guard.check_settings(good_settings(), good_env()) == []
 
 
-@pytest.mark.parametrize("key", sorted(guard.FORBIDDEN_SETTINGS))
-def test_forbidden_settings_refused_at_top(key):
-    assert has(guard.check_settings(good_settings(**{key: True}), good_env()), key)
-
-
-@pytest.mark.parametrize("key", sorted(guard.FORBIDDEN_SETTINGS))
-def test_forbidden_settings_refused_when_nested(key):
+@pytest.mark.parametrize(
+    ("section", "key", "value"),
+    [
+        (None, "include", ["other.yaml"]),
+        (None, "environment_variables", {"X": "1"}),
+        (None, "router_settings", {"pass_through_all_models": True}),
+        (None, "callbacks", ["datadog"]),
+        ("general_settings", "litellm_license", "x"),
+        ("general_settings", "litellm_license", False),  # LiteLLM checks presence only, then calls home
+        ("general_settings", "litellm_license", None),
+        ("general_settings", "allow_requests_on_db_unavailable", False),
+        ("general_settings", "allow_client_side_credentials", True),
+        ("general_settings", "custom_auth", "x.y"),
+        ("litellm_settings", "success_callback", ["langsmith"]),
+        ("litellm_settings", "callbacks", ["datadog"]),
+        ("litellm_settings", "failure_callback", ["sentry"]),
+    ],
+)
+def test_settings_outside_the_allow_list_refused_whatever_the_value(section, key, value):
     settings = good_settings()
-    settings["general_settings"][key] = "x"
-    settings["router_settings"] = {"deep": [{key: ["anything"]}]}
-    problems = guard.check_settings(settings, good_env())
-    assert sum(key in p for p in problems) == 1
+    (settings if section is None else settings[section])[key] = value
+    assert has(guard.check_settings(settings, good_env()), key)
 
 
-@pytest.mark.parametrize("value", [False, "false", None])
-def test_forbidden_settings_switched_off_are_fine(value):
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("configurable_clientside_auth_params", ["api_base"]),
+        ("aws_region_name", "eu-west-1"),
+        ("vertex_project", "x"),
+        ("custom_llm_provider", "openai"),
+    ],
+)
+def test_model_params_outside_the_allow_list_refused(key, value):
     settings = good_settings()
-    settings["general_settings"]["allow_requests_on_db_unavailable"] = value
-    assert guard.check_settings(settings, good_env()) == []
+    settings["model_list"][0]["litellm_params"][key] = value
+    assert has(guard.check_settings(settings, good_env()), key)
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["openai/local-model", "sagemaker/x", "watsonx/ibm/granite", "azure/x", "anthropic/claude", "local-model", "", None],
+)
+def test_only_local_model_servers(model):
+    settings = good_settings()
+    settings["model_list"][0]["litellm_params"]["model"] = model
+    assert has(guard.check_settings(settings, good_env()), "model server on our own machines")
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "http://stub:8000/v1", "http://vllm.comptech.svc:8000/v1", "http://gpu.internal/v1", "https://box.lan/v1",
+        "http://10.0.0.5:8000/v1", "http://192.168.1.9/v1", "http://172.20.0.3/v1", "http://127.0.0.1:8000/v1",
+        "http://[fd00::5]:8000/v1",
+    ],
+)
+def test_local_addresses_accepted(address):
+    assert guard.local_address_problem(address) is None
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "https://api.openai.com/v1", "http://example.com/v1", "http://93.184.216.34/v1", "http://169.254.169.254/latest",
+        "ftp://stub/v1", "stub:8000", "http://[2606:4700::1111]/v1", "http://8.8.8.8/v1",
+    ],
+)
+def test_outside_addresses_refused(address):
+    assert guard.local_address_problem(address) is not None
+
+
+def test_outside_model_address_refused_in_settings():
+    problems = guard.check_settings(good_settings(), good_env(COMPTECH_GW_MODEL_API_BASE="https://api.openai.com/v1"))
+    assert has(problems, "not on the local network")
+
+
+@pytest.mark.parametrize("api_key", ["sk-literal", 42])
+def test_model_api_key_must_come_from_environment(api_key):
+    settings = good_settings()
+    settings["model_list"][0]["litellm_params"]["api_key"] = api_key
+    assert has(guard.check_settings(settings, good_env()), "api_key")
+
+
+@pytest.mark.parametrize("name", ["a,b", "openai/x", "", None])
+def test_model_names_must_be_plain(name):
+    settings = good_settings()
+    settings["model_list"][0]["model_name"] = name
+    assert has(guard.check_settings(settings, good_env()), "must be plain text")
+
+
+def test_duplicate_model_names_refused():
+    settings = good_settings()
+    settings["model_list"].append(settings["model_list"][0])
+    assert has(guard.check_settings(settings, good_env()), "its own name")
+
+
+@pytest.mark.parametrize("models", [[], None])
+def test_at_least_one_model(models):
+    assert has(guard.check_settings(good_settings(model_list=models), good_env()), "at least one model")
+
+
+def test_model_names_helper():
+    assert guard.model_names(good_settings()) == frozenset({"local-model"})
+    assert guard.model_names({"model_list": "x"}) == frozenset()
+
+
+@pytest.mark.parametrize("name", ["HTTP_PROXY", "https_proxy", "ALL_PROXY", "AIOHTTP_TRUST_ENV", "DISABLE_AIOHTTP_TRANSPORT", "DATABASE_URL"])
+def test_routes_through_other_machines_refused(name):
+    assert has(guard.check_environment(good_env(**{name: "x"})), name)
 
 
 @pytest.mark.parametrize("key", ["sk-literal-key", "os.environ/OTHER_KEY"])
 def test_master_key_in_file_refused(key):
     settings = good_settings(general_settings={"master_key": key})
     assert has(guard.check_settings(settings, good_env()), "master_key")
+
+
+def test_jwt_switch_allowed_because_litellm_gates_it():
+    settings = good_settings()
+    settings["general_settings"]["enable_jwt_auth"] = True
+    assert guard.check_settings(settings, good_env()) == []
 
 
 @pytest.mark.parametrize("telemetry", [True, None])
@@ -141,7 +238,7 @@ def test_model_address_from_environment_must_be_set(env_value):
 def test_model_address_must_be_a_url(api_base):
     settings = good_settings()
     settings["model_list"][0]["litellm_params"]["api_base"] = api_base
-    assert has(guard.check_settings(settings, good_env()), "has no address")
+    assert guard.check_settings(settings, good_env()) != []
 
 
 def test_literal_model_address_accepted():

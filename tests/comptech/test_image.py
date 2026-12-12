@@ -555,20 +555,52 @@ def test_real_token_counts_replace_estimates_in_image():
         assert set(calls[:-1]) == {200}
 
 
-def test_completions_and_embeddings_are_counted_in_image():
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        ("/v1/completions", {"model": "local-model", "prompt": "usage:1000", "max_tokens": 10}),
+        ("/v1/embeddings", {"model": "local-model", "input": "usage:1000"}),
+    ],
+)
+def test_completions_and_embeddings_are_counted_in_image(path, body):
+    """Each call reserves about 40 tokens but reports 1,000: with 2,500 a minute, real counts close the
+    limit by the fourth call; on estimates alone it would take about 60."""
+    from tests.comptech.docker_stack import wait_for
+
     with Stack(IMAGE, limits={"tokens_per_minute": 2500}) as s:
-        completion = {"model": "local-model", "prompt": "usage:1000", "max_tokens": 10}
-        embedding = {"model": "local-model", "input": "usage:1000"}
         statuses = []
-        from tests.comptech.docker_stack import wait_for
 
         def refused() -> bool:
-            path, body = (("/v1/completions", completion), ("/v1/embeddings", embedding))[len(statuses) % 2]
             statuses.append(s.gateway_call("POST", path, body)["status"])
             return statuses[-1] == 429
 
-        wait_for(refused, 60, "the token limit to close on completion and embedding counts")
-        assert len(statuses) <= 6 and set(statuses[:-1]) == {200}, statuses
+        wait_for(refused, 60, f"the token limit to close on {path} counts")
+        assert len(statuses) <= 4 and set(statuses[:-1]) == {200}, statuses
+
+
+def test_a_completions_stream_left_early_still_counts_for_the_day():
+    """LiteLLM sends no report when a caller leaves a completions stream; the estimate must stay charged
+    for the day, also after the call has closed."""
+    from tests.comptech.docker_stack import wait_for
+
+    body = {"model": "local-model", "prompt": "write", "max_tokens": 1000, "stream": True}
+    with Stack(IMAGE, limits={"tokens_per_day": 1500}) as s:
+        left = s.probe_many([{**s.gateway_request("POST", "/v1/completions", body), "leave_after_first_chunk": True}])[0]
+        assert left["status"] == 200, left
+        wait_for(lambda: "usage_unreported" in s.logs(), 90, "the call to close with no report")
+        answer = s.gateway_call("POST", "/v1/completions", {**body, "stream": False})
+        assert answer["status"] == 429 and "for today" in answer["body"], answer
+
+
+def test_retries_are_off_in_image():
+    """A failing model is called once per call: LiteLLM's retries would be model work counted as 0."""
+    with Stack(IMAGE) as s:
+        s.stub_control("fail-chat")
+        before = s.stub_counts().get("/v1/chat/completions", 0)
+        answer = s.gateway_call("POST", "/v1/chat/completions", CHAT)
+        assert answer["status"] >= 400, answer
+        assert s.stub_counts().get("/v1/chat/completions", 0) == before + 1
+        s.stub_control("serve-chat")
 
 
 def test_more_than_one_process_refused_in_image():

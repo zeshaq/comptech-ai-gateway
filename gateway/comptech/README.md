@@ -97,7 +97,8 @@ Every registered application has three limits, set per issuer in the sign-in fil
 ```
 
 - Requests are counted at sign-in, before the request is read. Refused calls are not counted.
-- Each call reserves an estimate of its tokens (its size in bytes divided by 2, plus its answer limit times `n` or `best_of`, times the number of prompts). A call that gives no answer limit gets `default_max_tokens` written in. The real count, from LiteLLM's own record of the call, replaces the estimate as soon as it arrives; LiteLLM retries failed calls, so every report is added.
+- Each call reserves an estimate of its tokens (its size in bytes divided by 2, plus its answer limit times `n` or `best_of`, times the number of prompts). A call that gives no answer limit gets `default_max_tokens` written in; `max_tokens` and `max_completion_tokens` go up to 1,000,000, and not both in one call. The real count, from LiteLLM's own record of the call, replaces the estimate once it is above zero. A count of zero never lowers the charge, and a call with no count keeps its estimate, for the day too, unless the model refused it (4xx); such calls raise a `usage_unreported` event.
+- LiteLLM's own retries are off: a caller that wants a retry sends the call again, and it is counted again.
 - A refusal is HTTP 429, type `rate_limit_error`, with a plain sentence and `Retry-After` in seconds. A call bigger than a whole limit is told so, without `Retry-After`.
 - Each refusal is an event line, `comptech-event: {...}`: the first of a burst at once, later ones folded and counted in a closing event. Step 4 sends events to the record keeper.
 - **One process.** Counts live in the gateway's memory: a container started with `--workers` stops. Run one copy per platform; several copies, or a restart, do not share or keep counts (open points in `docs/comptech/plan-step-3.md`).

@@ -87,6 +87,10 @@ LIMITER: Final = Limiter(SIGNIN.limits_for, REFUSAL_EVENTS)
 import litellm as _litellm  # noqa: E402
 
 _litellm.callbacks.append(UsageRecorder(LIMITER))
+# No retries by LiteLLM's router: each retry is model work that LiteLLM reports as 0 tokens.
+# A caller that wants a retry sends the call again, and it is counted again.
+_litellm.num_retries = 0
+ONE_PROCESS_PID: Final = os.getpid()
 
 
 def route_paths(app: Starlette) -> list[str]:
@@ -99,6 +103,7 @@ async def _housekeeping() -> None:
         await asyncio.sleep(5)
         try:
             LIMITER.sweep()
+            LIMITER.flush_unreported()
             REFUSAL_EVENTS.flush()
         except Exception as e:
             print(f"comptech-gateway: housekeeping round failed: {type(e).__name__}", flush=True)
@@ -120,6 +125,8 @@ async def _comptech_lifespan(
         loop_reason = loop_problem(asyncio.get_running_loop())
         if loop_reason:
             problems.append(loop_reason)
+        if os.getpid() != ONE_PROCESS_PID:  # a launcher that imported the gateway and then forked
+            problems.append("The gateway was started in a forked process. Run one process: limits are counted in its memory.")
         # Keys from issuers' addresses: the first fetch must work, then they refresh in the background.
         if not problems:
             for fetcher in SIGNIN.fetchers():
@@ -145,6 +152,8 @@ async def _comptech_lifespan(
             for task in refreshers:
                 task.cancel()
             await asyncio.gather(*refreshers, return_exceptions=True)
+            REFUSAL_EVENTS.flush(everything=True)  # do not lose folded refusals at shutdown
+            LIMITER.flush_unreported()
 
 
 litellm_app.router.lifespan_context = _comptech_lifespan

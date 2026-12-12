@@ -37,7 +37,10 @@ def set_sink(sink: Sink) -> None:
 
 
 def emit_event(event: dict) -> None:
-    _sink(event)
+    try:
+        _sink(event)
+    except Exception:
+        pass  # an event that cannot be sent must never turn a refusal into an error
 
 
 def utc_now_text(wall: float) -> str:
@@ -73,11 +76,11 @@ class RefusalEvents:
             burst[1] += 1
             burst[2] = now
 
-    def flush(self) -> None:
-        """Send a closing event for each burst quiet for FOLD_SECONDS, then forget it."""
+    def flush(self, everything: bool = False) -> None:
+        """Send a closing event for each burst quiet for FOLD_SECONDS (or every burst, at shutdown), then forget it."""
         now = self.clock()
         for key, burst in list(self._bursts.items()):
-            if now - burst[2] < FOLD_SECONDS:
+            if not everything and now - burst[2] < FOLD_SECONDS:
                 continue
             if burst[1] > 0:
                 emit_event(

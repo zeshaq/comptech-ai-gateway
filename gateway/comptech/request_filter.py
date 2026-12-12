@@ -242,14 +242,16 @@ class RequestFilter:
             identity, data, body_bytes = await self._check(scope, receive, counted)
             body = None
             if data is not None:
+                tokens = 0
                 if self.limiter is not None:
                     tokens, data = estimate(BODY_KINDS[scope["path"]], data, body_bytes,
                                             self.signin.default_max_tokens_for(identity.name))
+                body = serialise(data)
+                if self.limiter is not None:  # last: nothing after a reservation can refuse the call
                     try:
                         reservation = self.limiter.reserve(identity.name, tokens)
                     except LimitError as e:
                         raise _limit_refusal(e, identity) from None
-                body = serialise(data)
         except _Refusal as refusal:
             for caller, second in counted:  # a refused call is not counted as a request
                 self.limiter.forget_request(caller, second)
@@ -267,11 +269,18 @@ class RequestFilter:
             state[SCOPE_KEY] = identity
         if reservation is not None:
             state[RESERVATION_SCOPE_KEY] = reservation
+        answer_status: list[int] = []
+
+        async def send_and_note(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                answer_status.append(message.get("status", 0))
+            await send(message)
+
         try:
-            await self.inner({**scope, "headers": headers, "state": state}, receive, _filter_answer_headers(send))
+            await self.inner({**scope, "headers": headers, "state": state}, receive, _filter_answer_headers(send_and_note))
         finally:
             if reservation is not None:
-                self.limiter.end(reservation)
+                self.limiter.end(reservation, answer_status[0] if answer_status else None)
 
     async def _check(self, scope: Scope, receive: Receive, counted: list):
         """Raise _Refusal, or return (identity, checked body data, body size); data is None for a GET,

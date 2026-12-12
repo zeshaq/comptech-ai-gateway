@@ -106,15 +106,48 @@ def test_the_first_report_replaces_the_estimate_and_more_reports_add(sent):
     refused(lim.reserve, A, 1)
 
 
-def test_no_report_keeps_the_minute_and_gives_back_the_day(sent):
+def test_no_report_keeps_the_estimate_for_minute_and_day_and_raises_an_event(sent):
+    """LiteLLM sends no report when a caller leaves a completions stream early: that call is not free."""
     lim, clock, _ = make(tpm=1000, tpd=1000)
     rid = lim.reserve(A, 800)
-    lim.end(rid)
+    lim.end(rid, 200)
     clock.now += limits.REPORT_GRACE_SECONDS
     lim.sweep()
     refused(lim.reserve, A, 300)  # the minute still holds 800
     clock.now += 60
+    e = refused(lim.reserve, A, 300)  # and so does the day
+    assert e.limit == "tokens_per_day"
+    lim.flush_unreported()
+    assert sent[-1]["type"] == "usage_unreported" and sent[-1]["calls"] == 1 and sent[-1]["caller"] == A
+
+
+def test_a_model_refusal_with_no_report_gives_the_day_back(sent):
+    lim, clock, _ = make(tpm=1000, tpd=1000)
+    rid = lim.reserve(A, 800)
+    lim.end(rid, 400)
+    clock.now += limits.REPORT_GRACE_SECONDS
+    lim.sweep()
+    clock.now += 60
     lim.reserve(A, 1000)  # the day got the 800 back
+
+
+@pytest.mark.parametrize("reports", [[0], [0, 0, 0], []])
+def test_zero_reports_never_lower_the_charge(sent, reports):
+    """LiteLLM reports 0 for a failed attempt, and some model servers leave usage out."""
+    lim, clock, _ = make(tpm=1000, tpd=10_000)
+    rid = lim.reserve(A, 900)
+    for value in reports:
+        lim.report(rid, value)
+    refused(lim.reserve, A, 200)  # still 900 in the minute
+
+
+def test_a_late_extra_lands_in_the_current_second(sent):
+    lim, clock, _ = make(tpm=10_000, tpd=10**9)
+    rid = lim.reserve(A, 100)
+    clock.now += 90  # the call's own minute has passed
+    lim.report(rid, 9_950)
+    e = refused(lim.reserve, A, 200)  # the extra 9,850 counts now: 9,850 + 200 > 10,000
+    assert e.limit == "tokens_per_minute"
 
 
 def test_a_late_report_still_counts(sent):

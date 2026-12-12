@@ -42,7 +42,30 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 opener = urllib.request.build_opener(NoRedirect)
 answers = []
+def leave_after_first_chunk(url: str, body: str, token: str) -> int:
+    """POST a streaming call, read until the first chunk arrives, then hang up. Returns the status."""
+    parts = urllib.parse.urlsplit(url)
+    data = body.encode()
+    lines = [
+        f"POST {parts.path} HTTP/1.1", f"Host: {parts.hostname}:{parts.port}", "Content-Type: application/json",
+        f"Content-Length: {len(data)}", f"Authorization: Bearer {token}", "Connection: close",
+    ]
+    with socket.create_connection((parts.hostname, parts.port), timeout=30) as conn:
+        conn.sendall(("\r\n".join(lines) + "\r\n\r\n").encode() + data)
+        received = b""
+        while b"data:" not in received:
+            more = conn.recv(4096)
+            if not more:
+                break
+            received += more
+    return int(received.split(b"\r\n", 1)[0].split()[1])
+
+
 for item in json.load(sys.stdin):
+    if item.get("leave_after_first_chunk"):
+        status = leave_after_first_chunk(item["url"], item["body"], item.get("token", ""))
+        answers.append({"status": status, "body": "", "headers": {}})
+        continue
     if item.get("websocket"):
         answers.append({"status": websocket_status(item["url"], item.get("token", "")), "body": "", "headers": {}})
         continue

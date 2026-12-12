@@ -119,5 +119,21 @@ Built as planned. 708 tests pass (unit, repository and image).
 
 Changes from the plan:
 
-- Image tests cover requests per minute, real counts replacing estimates (chat, completions, embeddings), events, and the one-process rule. Timeouts and callers leaving mid-stream are covered at the limiter level (every report summed, no report closes at the estimate for the minute) rather than in the image, where they would need long waits.
+- Image tests cover requests per minute, real counts replacing estimates (chat, completions, embeddings), events, and the one-process rule.
+
+### Fable review at `xhigh` (12 December 2026) and what was done
+
+| # | Finding | Fix |
+|---|---|---|
+| 1 | A completions stream whose caller leaves early was free for the day: LiteLLM sends no report at all there, and a call with no report gave the day its estimate back. | A call with no count keeps its estimate for the minute and the day, unless the model refused it (4xx); a `usage_unreported` event names the caller. Image test: a completions stream left after its first chunk still blocks the next call for the day, after the call has closed. |
+| 2 | A report of 0 wiped the reservation: LiteLLM reports 0 for a failed attempt and then retries twice; a model server leaving `usage` out was charged nothing. | A sum of zero never lowers the charge. LiteLLM's retries are off (`num_retries` 0, checked after start-up). Image test: a failing model is called exactly once per call. |
+| 3 | A huge `max_tokens` gave a 500. | `max_tokens` and `max_completion_tokens` go up to 1,000,000. |
+| 4 | Both answer limits together reserved the smaller one. | Refused together. |
+| 5 | The embeddings test allowed as many calls as estimates alone would need. | One test per route, closing by the fourth call. |
+| 6 | Sweeping ran three times per call over every remembered call. | Sweeping runs only in housekeeping. |
+| 7 | A count above the estimate arriving after the call's minute never reached the window. | The extra is charged to the current second. |
+| 8 | The callback check was loose. | The recorder must be in both of LiteLLM's async callback lists. |
+| nits | A launcher that forks after import; an event sink that raises; closing events lost at shutdown; a refusal after `reserve()` would skip `end()`. | The process number is compared at start-up; `emit_event()` never raises; bursts and unreported counts are flushed at shutdown; the reservation is now the last step before the call. A wall clock stepped back over midnight, and the one-second edge of the window, are accepted as they are. |
+
+Tests: 720 pass.
 

@@ -29,6 +29,7 @@ RESPONSE_FORMATS: Final = frozenset({"text", "json_object", "json_schema"})
 ENCODING_FORMATS: Final = frozenset({"float", "base64"})
 MAX_LIST_ITEMS: Final = 2048  # OpenAI's own limit for embedding inputs
 MAX_MESSAGES: Final = 1024
+MAX_ANSWER_TOKENS: Final = 1_000_000
 
 
 def _is_int(value: object) -> bool:
@@ -181,7 +182,7 @@ _SHARED: Final[Mapping[str, Callable[[object], None]]] = {
     "stream": _kind(lambda v: isinstance(v, bool), "stream must be true or false."),
     "stream_options": _stream_options,
     "stop": lambda v: _string_or_strings(v, "stop", limit=4),
-    "max_tokens": _kind(lambda v: _is_int(v) and v > 0, "max_tokens must be a positive whole number."),
+    "max_tokens": _kind(lambda v: _is_int(v) and 0 < v <= MAX_ANSWER_TOKENS, "max_tokens must be a whole number from 1 to 1000000."),
     "presence_penalty": _kind(_is_number, "presence_penalty must be a number."),
     "frequency_penalty": _kind(_is_number, "frequency_penalty must be a number."),
     "logit_bias": _logit_bias,
@@ -192,7 +193,9 @@ _SHARED: Final[Mapping[str, Callable[[object], None]]] = {
 CHAT_RULES: Final[Mapping[str, Callable[[object], None]]] = {
     **_SHARED,
     "messages": _messages,
-    "max_completion_tokens": _kind(lambda v: _is_int(v) and v > 0, "max_completion_tokens must be a positive whole number."),
+    "max_completion_tokens": _kind(
+        lambda v: _is_int(v) and 0 < v <= MAX_ANSWER_TOKENS, "max_completion_tokens must be a whole number from 1 to 1000000."
+    ),
     "logprobs": _kind(lambda v: isinstance(v, bool), "logprobs must be true or false."),
     "top_logprobs": _kind(lambda v: _is_int(v) and 0 <= v <= 20, "top_logprobs must be a whole number from 0 to 20."),
     "response_format": _response_format,
@@ -243,3 +246,7 @@ def check_body(kind: str, body: object, model_names: frozenset[str]) -> None:
     for name, value in data.items():
         if name != "model":
             rules[name](value)
+    _require(
+        not ("max_tokens" in data and "max_completion_tokens" in data),
+        "Send max_tokens or max_completion_tokens, not both.",
+    )

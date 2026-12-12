@@ -76,6 +76,7 @@ def test_guard_problems_are_included(monkeypatch):
 def litellm_stub(**changes: object) -> SimpleNamespace:
     values = {name: [] for name in checks.CALLBACK_LISTS}
     values["cache"] = None
+    values["num_retries"] = 0
     values.update(changes)
     return SimpleNamespace(**values)
 
@@ -155,7 +156,16 @@ def test_our_sign_in_hook_must_be_loaded():
     assert any("sign-in hook" in p for p in problems)
 
 
-def test_our_usage_recorder_must_be_registered(monkeypatch):
-    monkeypatch.setattr(checks, "REQUIRED_CALLBACK_CLASSES", frozenset({"gateway.comptech.usage.UsageRecorder"}))
-    problems = checks.after_start_up_problems(proxy(), ENV, MODELS, litellm_stub())
-    assert any("own callbacks are missing" in p for p in problems)
+def test_our_usage_recorder_must_be_in_both_async_lists(monkeypatch):
+    monkeypatch.setattr(checks, "REQUIRED_CALLBACK_CLASSES", frozenset({f"{__name__}.FakeHook"}))
+    monkeypatch.setattr(checks, "ALLOWED_CALLBACK_CLASSES", frozenset({f"{__name__}.FakeHook"}))
+    hook = FakeHook()
+    problems = checks.after_start_up_problems(proxy(), ENV, MODELS, litellm_stub(callbacks=[hook], _async_success_callback=[hook]))
+    assert any("missing from _async_failure_callback" in p for p in problems)
+    ok = litellm_stub(_async_success_callback=[hook], _async_failure_callback=[hook])
+    assert checks.after_start_up_problems(proxy(), ENV, MODELS, ok) == []
+
+
+def test_retries_must_be_off():
+    problems = checks.after_start_up_problems(proxy(), ENV, MODELS, litellm_stub(num_retries=None))
+    assert any("retries must be off" in p for p in problems)

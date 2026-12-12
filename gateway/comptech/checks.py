@@ -5,6 +5,7 @@ proxy_server module, without starting LiteLLM.
 """
 
 from collections.abc import Mapping
+from types import SimpleNamespace
 
 from gateway.comptech import guard
 
@@ -42,10 +43,10 @@ CALLBACK_LISTS = (
 )
 
 
-def callback_classes(litellm_module: object) -> set[str]:
+def callback_classes(litellm_module: object, lists: tuple[str, ...] = CALLBACK_LISTS) -> set[str]:
     """Every callback LiteLLM holds, by its class's full name ("str" for a callback named by text)."""
     found = set()
-    for name in CALLBACK_LISTS:
+    for name in lists:
         for c in getattr(litellm_module, name, None) or []:
             if isinstance(c, str):
                 found.add("str:" + c)
@@ -90,9 +91,14 @@ def after_start_up_problems(
             problems.append("A response cache is set up. Step 1 runs without one.")
         if getattr(litellm_module, "secret_manager_client", None) is not None:
             problems.append("A secret manager is set up. Step 1 reads secrets from its environment only.")
-        missing = sorted(REQUIRED_CALLBACK_CLASSES - callback_classes(litellm_module))
-        if missing:
-            problems.append(f"The gateway's own callbacks are missing: {', '.join(missing)}.")
+        for list_name in ("_async_success_callback", "_async_failure_callback"):
+            in_list = callback_classes(SimpleNamespace(**{list_name: getattr(litellm_module, list_name, None) or []}),
+                                       lists=(list_name,))
+            missing = sorted(REQUIRED_CALLBACK_CLASSES - in_list)
+            if missing:
+                problems.append(f"The gateway's own callbacks are missing from {list_name}: {', '.join(missing)}.")
+        if getattr(litellm_module, "num_retries", None) != 0:
+            problems.append("LiteLLM's retries must be off (num_retries 0): a retry is model work it reports as 0 tokens.")
         unknown = sorted(callback_classes(litellm_module) - ALLOWED_CALLBACK_CLASSES)
         if unknown:
             problems.append(f"Callbacks beyond the clean start-up set are present: {', '.join(unknown)}.")

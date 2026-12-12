@@ -34,7 +34,7 @@ def test_full_chat_accepted():
                 {"role": "tool", "tool_call_id": "1", "content": "42"},
             ],
             "temperature": 0.2, "top_p": 1, "n": 1, "stream": True, "stream_options": {"include_usage": True},
-            "stop": ["\n"], "max_tokens": 10, "max_completion_tokens": 10, "presence_penalty": 0,
+            "stop": ["\n"], "max_completion_tokens": 10, "presence_penalty": 0,
             "frequency_penalty": 0.5, "logit_bias": {"50256": -100}, "logprobs": True, "top_logprobs": 2,
             "user": "app-1", "response_format": {"type": "json_schema", "json_schema": {"name": "x", "schema": {}}},
             "seed": 7, "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}],
@@ -139,3 +139,14 @@ def test_list_limits():
     refused("completion", {"model": "local-model", "prompt": ["x"] * 2049})
     refused("chat", {**CHAT, "messages": [{"role": "user", "content": "x"}] * 1025})
     refused("chat", {**CHAT, "stop": ["a", "b", "c", "d", "e"]})
+
+
+@pytest.mark.parametrize("field", ["max_tokens", "max_completion_tokens"])
+def test_answer_limits_have_a_top(field):
+    ok("chat", {**CHAT, field: 1_000_000})
+    refused("chat", {**CHAT, field: 1_000_001})
+    refused("chat", {**CHAT, field: int("1" + "0" * 4299)})
+
+
+def test_both_answer_limits_together_refused():
+    assert "not both" in refused("chat", {**CHAT, "max_tokens": 100000, "max_completion_tokens": 1})

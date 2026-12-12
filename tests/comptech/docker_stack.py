@@ -326,7 +326,7 @@ class Stack:
         return json.loads(self.probe("GET", "http://127.0.0.1:8000/seen")["body"])
 
     def stub_control(self, setting: str) -> None:
-        """Change the stub: "hang-jwks" makes /jwks hang; "serve-jwks" serves it again."""
+        """Change the stub: "hang-jwks"/"serve-jwks" for /jwks; "fail-chat"/"serve-chat" for model calls."""
         assert self.probe("POST", f"http://127.0.0.1:8000/control/{setting}", {})["status"] == 200
 
     def wait_until_serving(self) -> None:

@@ -5,10 +5,15 @@ The plan is docs/comptech/plan-step-3.md. In short:
 - Windows are 60 one-second counters ("the last 60 seconds"); the day is the UTC day.
 - Requests are counted at sign-in; refused calls are not counted.
 - Each call reserves an estimate of its tokens before it runs (``estimate()``).
-  Reports from LiteLLM (``report()``) replace it: every report is added, because
-  LiteLLM retries failed calls. When the call ends (``end()``) and no report has
-  come within REPORT_GRACE_SECONDS, the estimate stays in the minute window and
-  the day gets it back. A late report still counts.
+  Reports from LiteLLM (``report()``) are added up; once their sum is above zero
+  it replaces the estimate. A sum of zero never lowers the charge: LiteLLM
+  reports 0 for a failed attempt, and a model server may leave its usage out.
+- When the call ends (``end()``), it is closed REPORT_GRACE_SECONDS later. With
+  no count above zero by then, the estimate stays charged, for the minute and
+  the day, unless the answer was a refusal from the model's side (4xx), when the
+  day gets it back. (LiteLLM sends no report at all when a caller leaves a
+  completions stream early.) A late report still counts; an amount reported
+  after the call's minute has passed is charged to the current second.
 - Tokens are always charged to the second and the day the call started, so a
   correction after midnight never changes the new day.
 - A refusal raises ``LimitError`` with a plain sentence and, when waiting helps,
@@ -86,8 +91,9 @@ class Reservation:
     start_day: str
     minute_charged: int  # what this call currently counts in the minute window
     day_charged: int  # what this call currently counts in its day
-    reported: int | None = None  # the sum of reports so far; None until the first
+    reported: int = 0  # the sum of reports so far
     ended_at: float | None = None
+    status: int | None = None  # the answer's HTTP status, when the call ended
 
 
 @dataclass
@@ -134,6 +140,7 @@ class Limiter:
         self._open: dict[int, Reservation] = {}
         self._closed: dict[int, tuple[Reservation, float]] = {}
         self._ids = count(1)
+        self.unreported: dict[str, int] = {}  # calls closed with no count, per caller, since the last event
 
     # ----- helpers -----
     def _second(self) -> int:
@@ -157,7 +164,6 @@ class Limiter:
     def check_request(self, caller: str) -> int:
         """Count one request, or refuse it (a refused request is not counted). Returns the second it was
         counted in, so a call refused later (for tokens, or its body) can be handed back."""
-        self.sweep()
         limits = self.limits_for(caller)
         state, second = self._state(caller), self._second()
         if state.requests.total(second) + 1 > limits.requests_per_minute:
@@ -173,7 +179,6 @@ class Limiter:
 
     def reserve(self, caller: str, tokens: int) -> int:
         """Set tokens aside for a call, or refuse it. Returns the reservation number."""
-        self.sweep()
         limits = self.limits_for(caller)
         state, second, today = self._state(caller), self._second(), self._today()
         if tokens > limits.tokens_per_minute:
@@ -199,8 +204,12 @@ class Limiter:
 
     # ----- reports and the end of a call -----
     def _set(self, r: Reservation, minute: int, day: int) -> None:
-        state = self._state(r.caller)
-        state.tokens.add(r.start_second, minute - r.minute_charged, self._second())
+        state, now = self._state(r.caller), self._second()
+        delta = minute - r.minute_charged
+        if r.start_second > now - WINDOW_SECONDS:
+            state.tokens.add(r.start_second, delta, now)
+        elif delta > 0:
+            state.tokens.add(now, delta, now)  # the call's minute has passed: charge the extra to this second
         state.days[r.start_day] = max(0, state.days.get(r.start_day, 0) + day - r.day_charged)
         r.minute_charged, r.day_charged = minute, day
 
@@ -212,22 +221,26 @@ class Limiter:
         r = self._open.get(rid) or (self._closed.get(rid, (None, 0.0))[0])
         if r is None:
             return
-        r.reported = (r.reported or 0) + tokens
-        self._set(r, r.reported, r.reported)
+        r.reported += tokens
+        if r.reported > 0:  # a sum of zero never lowers the charge
+            self._set(r, r.reported, r.reported)
 
-    def end(self, rid: int) -> None:
+    def end(self, rid: int, status: int | None = None) -> None:
         r = self._open.get(rid)
         if r is not None and r.ended_at is None:
             r.ended_at = self.clock()
-        self.sweep()
+            r.status = status
 
     def sweep(self) -> None:
         """Close calls that ended more than REPORT_GRACE_SECONDS ago; forget closed calls after a while."""
         now = self.clock()
         for rid, r in list(self._open.items()):
             if r.ended_at is not None and now - r.ended_at >= REPORT_GRACE_SECONDS:
-                if r.reported is None:  # no report: the minute keeps the estimate, the day gets it back
-                    self._set(r, r.minute_charged, 0)
+                if r.reported == 0:
+                    if r.status is not None and 400 <= r.status < 500:
+                        self._set(r, r.minute_charged, 0)  # the model refused the call: the day gets it back
+                    else:
+                        self.unreported[r.caller] = self.unreported.get(r.caller, 0) + 1
                 del self._open[rid]
                 self._closed[rid] = (r, now)
         for rid, (_, closed_at) in list(self._closed.items()):
@@ -238,6 +251,14 @@ class Limiter:
             for day in [d for d in state.days if d < today]:
                 if not any(r.start_day == day for r in self._open.values()):
                     del state.days[day]
+
+    def flush_unreported(self) -> None:
+        """One event per caller with calls that closed with no token count (housekeeping)."""
+        from gateway.comptech.events import emit_event, utc_now_text
+
+        for caller, number in list(self.unreported.items()):
+            emit_event({"type": "usage_unreported", "caller": caller, "calls": number, "at": utc_now_text(self.wall())})
+            del self.unreported[caller]
 
     def open_count(self) -> int:
         return len(self._open)

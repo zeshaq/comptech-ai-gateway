@@ -18,7 +18,7 @@ def proxy(**changes: object) -> SimpleNamespace:
         "user_custom_auth": signin_hook.user_api_key_auth,
         "premium_user": False,
         "user_config_file_path": ENV["CONFIG_FILE_PATH"],
-        "llm_router": SimpleNamespace(model_list=[deployment]),
+        "llm_router": SimpleNamespace(model_list=[deployment], disable_cooldowns=True),
     }
     values.update(changes)
     return SimpleNamespace(**values)
@@ -44,7 +44,7 @@ def test_settings_file_must_be_the_checked_one():
     assert any("did not load the settings file" in p for p in problems)
 
 
-@pytest.mark.parametrize("router", [None, SimpleNamespace(model_list=[])])
+@pytest.mark.parametrize("router", [None, SimpleNamespace(model_list=[], disable_cooldowns=True)])
 def test_models_must_be_loaded(router):
     assert any("No model was loaded" in p for p in checks.after_start_up_problems(proxy(llm_router=router), ENV, MODELS))
 
@@ -59,7 +59,7 @@ def test_models_must_be_loaded(router):
     ],
 )
 def test_loaded_models_must_stay_local(params, text):
-    router = SimpleNamespace(model_list=[{"model_name": "local-model", "litellm_params": params}])
+    router = SimpleNamespace(model_list=[{"model_name": "local-model", "litellm_params": params}], disable_cooldowns=True)
     assert any(text in p for p in checks.after_start_up_problems(proxy(llm_router=router), ENV, MODELS))
 
 
@@ -131,7 +131,7 @@ def test_secret_manager_refused():
 def test_loaded_api_keys_checked(api_key, env, text):
     deployment = {"model_name": "local-model", "litellm_params": {"model": "hosted_vllm/x", "api_base": "http://stub:8000/v1", "api_key": api_key}}
     environ = {**ENV, "LITELLM_MASTER_KEY": "the-master-key", **env}
-    problems = checks.after_start_up_problems(proxy(llm_router=SimpleNamespace(model_list=[deployment])), environ, MODELS)
+    problems = checks.after_start_up_problems(proxy(llm_router=SimpleNamespace(model_list=[deployment], disable_cooldowns=True)), environ, MODELS)
     assert any(text in p for p in problems)
 
 
@@ -173,10 +173,12 @@ def test_retries_must_be_off():
 
 @pytest.mark.parametrize(
     ("router_changes", "text"),
-    [({"num_retries": 2}, "router's retries"), ({"retry_policy": object()}, "retry policy"), ({"fallbacks": [{"a": ["b"]}]}, "fallbacks")],
+    [({"num_retries": 2}, "router's retries"), ({"retry_policy": object()}, "retry policy"), ({"fallbacks": [{"a": ["b"]}]}, "fallbacks"),
+     ({"disable_cooldowns": False}, "cooldowns must be off")],
 )
 def test_router_retries_and_fallbacks_must_be_off(router_changes, text):
     deployment = {"model_name": "local-model", "litellm_params": {"model": "hosted_vllm/local-model", "api_base": "http://stub:8000/v1"}}
-    router = SimpleNamespace(**{"model_list": [deployment], "num_retries": 0, "retry_policy": None, "fallbacks": [], **router_changes})
+    router = SimpleNamespace(**{"model_list": [deployment], "num_retries": 0, "retry_policy": None, "fallbacks": [],
+                                "disable_cooldowns": True, **router_changes})
     problems = checks.after_start_up_problems(proxy(llm_router=router), ENV, MODELS, litellm_stub())
     assert any(text in p for p in problems)

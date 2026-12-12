@@ -15,7 +15,7 @@ Words used here:
 
 **Each platform (issuer) has its own keeper, queue and gate.** Entries about DataMesh's callers go only to DataMesh's keeper, and digidoc's only to digidoc's. A keeper outage affects only that platform's callers. Nothing about records ever fails the health probes, so the container platform does not restart the gateway (and lose waiting entries) because a keeper is down.
 
-**Every entry has a unique id:** `<start-up id>-<number>`, where the start-up id is random for each gateway start and the number counts per keeper. The HTTP keeper also gets it as an `Idempotency-Key` header: the keeper must store an id once, even if it arrives twice. Call numbers inside one keeper never reveal another platform's volume.
+**Every entry has a unique id:** `<start-up id>-<platform label>-<number>`, where the start-up id is random for each gateway start and the number counts per keeper. The HTTP keeper also gets it as an `Idempotency-Key` header: the keeper must store an id once, even if it arrives twice. Call numbers inside one keeper never reveal another platform's volume.
 
 **A start note opens each keeper.** At start-up the gateway writes a `gateway_started` entry to every keeper, holding the start-up id, the gateway's version, and the platform's settings that matter (`on_keeper_failure`, which applications keep text). If any keeper cannot take it, start-up stops. It also explains write-ahead records left without a final record by a crash.
 
@@ -160,4 +160,19 @@ The review confirmed the core: no model call ran without a write-ahead record; r
 | 11 | Calls refused by the keeper's gate left no record; `/records` passed with no volume mounted. | Gate refusals are recorded (folded) once the keeper is back; the guard requires a separate volume at `/records`. |
 | 12 | Tests that passed with the property broken. | Answer fingerprints checked against the definition; the shutdown test has an open call; the HTTP keeper test forces retries and counts posts; unit tests for the deadline, the gate, pacing, per-platform numbers, the prompt comparison, the half-line cut, value comparisons and the volume check. |
 | nits | Passed values could replace `id`; errors in the usage recorder were silent; an existing file's mode was not corrected. | Fixed keys are set last; a short log line names the error type; the file is set to 0600 on opening. |
+
+### Verification review at `xhigh` (12 December 2026) and what was done
+
+The fixes were confirmed; no call ran unrecorded and no prompt, answer or model address reached a record or log. One regression and some smaller points were found:
+
+| Finding | Fix |
+|---|---|
+| The file keeper wrote in the shared thread pool: a record disk that hangs (rather than failing) could fill the pool and stall the other platform's keeper and name lookups. | Each file keeper has a thread of its own; a hung disk blocks only that keeper. Unit test: many waits on a hung disk leave the shared pool free. |
+| A slow batch, after its time limit, was written by its thread and then written again. | A started batch is never abandoned or started again: the writer waits for the same write. Unit test. |
+| Shutdown could pass 40 seconds. | Each batch gets only the time left; stop notes go together; the README asks for a 60-second stop grace period. |
+| The log filter hid what operators need (a port in use) and missed uvicorn's access lines (caller address, query string). | Exception types and uvicorn's own messages are kept (without tracebacks); access lines drop the address and the query; the asyncio logger and Python warnings are filtered too. The filters are in `logs.py`, with unit tests. |
+| A call refused for a failed write-ahead was recorded twice. | Recorded once (its own final record). |
+| A record file owned by another user leaked a descriptor. | It is closed, with a plain sentence. |
+| Seen during the review: after model failures, LiteLLM's router answered 429 for some seconds (its cooldown). | Cooldowns are off, set on the router after start-up and checked by `checks.py`. |
+| Nits: default ports in the URL comparison; old id form in the pages; `keeper_check` undocumented; a "stored once" assertion that could not fail; no image test of the volume refusal. | Fixed; the stub keeper now keeps duplicates, so the assertion can fail; an image test for the volume refusal. |
 

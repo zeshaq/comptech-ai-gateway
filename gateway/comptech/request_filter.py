@@ -267,7 +267,8 @@ class RequestFilter:
                 self.limiter.forget_request(caller, second)
             # Every refusal after sign-in is recorded (folded), the keeper's own gate included: its count is
             # written once the keeper is back.
-            if self.ledger is not None and refusal.identity is not None and refusal.status not in (401, 403):
+            if (self.ledger is not None and refusal.identity is not None and refusal.status not in (401, 403)
+                    and refusal.reason != "write_ahead_failed"):
                 self.ledger.refused(refusal.identity.name, refusal.reason or _REASONS.get(refusal.status, "refused"),
                                     refusal.status)
             # Sign-in refusals log themselves; limit refusals are events (limits.py).
@@ -365,8 +366,8 @@ class RequestFilter:
         platform = self.ledger.platform_of(identity.name)
         if platform.refuse:
             self.limiter.cancel(reservation)
-            self.ledger.keeper_refused(reservation)
-            raise _Refusal(503, KEEPER_DOWN, identity, reason="keeper_unavailable")
+            self.ledger.keeper_refused(reservation)  # its own final record: not recorded again as a refusal
+            raise _Refusal(503, KEEPER_DOWN, identity, reason="write_ahead_failed")
         from gateway.comptech.events import emit_event, utc_now_text
         import time as _time
 

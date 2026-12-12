@@ -76,13 +76,16 @@ def python_in_image(*command: str, user: str | None = None) -> str:
     return result.stdout
 
 
-def start_and_expect_refusal(env: dict[str, str | None], extra_args: list[str] | None = None) -> str:
+def start_and_expect_refusal(env: dict[str, str | None], extra_args: list[str] | None = None,
+                             records_volume: bool = True) -> str:
     """Start the gateway with this environment; it must stop with exit code 2 before any network use."""
     merged = {**GOOD_ENV, "LITELLM_MASTER_KEY": TEST_KEY, "COMPTECH_GW_EGRESS_LOG": "all", **env}
     signin_dir = make_signin_dir()
     records_dir = tempfile.mkdtemp(prefix="comptech-gw-test-records-")
     os.chmod(records_dir, 0o733)
-    args = ["--network", "none", "-v", f"{signin_dir}:/signin:ro", "-v", f"{records_dir}:/records"]
+    args = ["--network", "none", "-v", f"{signin_dir}:/signin:ro"]
+    if records_volume:
+        args += ["-v", f"{records_dir}:/records"]
     passed = {}
     for name, value in merged.items():
         if value is not None:
@@ -216,6 +219,10 @@ def test_guard_refuses_settings_in_image(tmp_path, old, new, message):
         {"CONFIG_FILE_PATH": "/config/config.yaml"}, ["-v", f"{config}:/config/config.yaml:ro"]
     )
     assert message in stderr
+
+
+def test_no_records_volume_stops_start_up():
+    assert "no volume is mounted at /records" in start_and_expect_refusal({}, records_volume=False)
 
 
 def test_guard_refuses_dotenv_file(tmp_path):
@@ -859,8 +866,8 @@ def test_a_retried_entry_is_stored_once_in_image():
         assert s.gateway_call("POST", "/v1/chat/completions", CHAT)["status"] in (200, 503)
         wait_for(lambda: len(_finals(s.record_entries())) >= 1, 90, "a final record despite the failures")
         posts = json.loads(s.probe("GET", "http://127.0.0.1:8000/records-posts")["body"])
-        stored = s.record_entries()
-        assert len({e["id"] for e in stored}) == len(stored)  # stored once each
+        stored = s.record_entries()  # every entry the stub accepted, duplicates included
+        assert len({e["id"] for e in stored}) == len(stored)  # the gateway never sent an accepted entry again
         assert any(n >= 2 for n in posts.values())  # and some entries were sent more than once
 
 

@@ -26,7 +26,7 @@ COUNTS: Counter = Counter()
 COUNTS_LOCK = threading.Lock()
 SEEN_AUTHORIZATION: list = []  # every Authorization header received on model calls
 JWKS_STATE = {"hang": False}  # the key set at /jwks is read from /signin/a.json
-RECORDS: dict = {}  # the stub's HTTP record keeper: entries by idempotency key, each stored once
+RECORDS: list = []  # the stub's HTTP record keeper: every entry it accepted, duplicates included
 RECORD_POSTS: dict = {}  # how many times each idempotency key was posted
 RECORDS_STATE = {"flaky": False}  # "records-flaky": the first POST of each entry answers 500
 CHAT_STATE = {"fail": False, "slow": False, "echo_fail": False}  # "fail-chat": model calls answer 500; "slow-chat": they wait 6 s
@@ -49,7 +49,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, dict(COUNTS))
         elif self.path == "/records-api":
             with COUNTS_LOCK:
-                self._send(200, list(RECORDS.values()))
+                self._send(200, list(RECORDS))
         elif self.path == "/records-posts":
             with COUNTS_LOCK:
                 self._send(200, dict(RECORD_POSTS))
@@ -84,7 +84,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(500, {"error": "the stub keeper fails each entry once"})
                 return
             with COUNTS_LOCK:
-                RECORDS.setdefault(key, request)
+                RECORDS.append(request)
             self._send(201, {"ok": True})
             return
         with COUNTS_LOCK:

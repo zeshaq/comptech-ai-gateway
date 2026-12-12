@@ -107,6 +107,8 @@ def after_start_up_problems(
             problems.append("The router's retries must be off (num_retries 0).")
         if getattr(router_for_retries, "retry_policy", None) is not None:
             problems.append("The router must have no retry policy.")
+        if getattr(router_for_retries, "disable_cooldowns", False) is not True:
+            problems.append("The router's cooldowns must be off: with one model they turn an outage into rate limits.")
         if getattr(router_for_retries, "fallbacks", None):
             problems.append("The router must have no fallbacks: a fallback is another model call.")
         unknown = sorted(callback_classes(litellm_module) - ALLOWED_CALLBACK_CLASSES)

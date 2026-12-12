@@ -59,28 +59,13 @@ except OSError:
         pass
     raise SystemExit(2)
 
-import logging  # noqa: E402
 
 from starlette.applications import Starlette  # noqa: E402
 
 
-class _HideDetails(logging.Filter):
-    """LiteLLM's and uvicorn's warnings and errors can quote the model server's answer (which may echo
-    the prompt), the model's address, or a traceback. Keep only where it happened, never the text."""
+from gateway.comptech.logs import hide_details  # noqa: E402
 
-    def filter(self, record: logging.LogRecord) -> bool:
-        if record.levelno >= logging.WARNING or record.exc_info:
-            record.msg = (f"{record.levelname.lower()} in {record.name} ({record.module}:{record.lineno}); "
-                          "details hidden: they may hold prompt text or addresses")
-            record.args = None
-            record.exc_info = None
-            record.exc_text = None
-            record.stack_info = None
-        return True
-
-
-for _name in ("LiteLLM", "LiteLLM Proxy", "LiteLLM Router", "uvicorn.error"):
-    logging.getLogger(_name).addFilter(_HideDetails())
+hide_details()
 from starlette.types import Lifespan  # noqa: E402
 
 from gateway.comptech.allowlist import is_allowed  # noqa: E402
@@ -174,6 +159,10 @@ async def _comptech_lifespan(
         from litellm.proxy import proxy_server
 
         app_.router.routes = [r for r in app_.router.routes if is_allowed(getattr(r, "path", ""))]
+        if proxy_server.llm_router is not None:
+            # One local model: a cooldown after failures would only turn a model outage into "rate limit"
+            # answers. The router's own setting; checks.py confirms it.
+            proxy_server.llm_router.disable_cooldowns = True
         problems = after_start_up_problems(proxy_server, os.environ, MODEL_NAMES, litellm)
         loop_reason = loop_problem(asyncio.get_running_loop())
         if loop_reason:
@@ -218,12 +207,15 @@ async def _comptech_lifespan(
             LIMITER.flush_unreported()
             LEDGER.stop_all()  # a final record for every open call
             LEDGER.flush_folds(everything=True)
-            # All platforms drain together under one deadline, so one dead keeper does not use the others' time.
+            # All platforms drain together under one deadline, so one dead keeper does not use the others' time;
+            # the stop notes go together too.
             await asyncio.gather(*(p.drain(_records.SHUTDOWN_DRAIN_SECONDS) for p in PLATFORMS.values()))
+            await asyncio.gather(*(
+                p.write_now(p.make("gateway_stopped", start_up_id=START_UP_ID, waiting_left=p.waiting(),
+                                   at=_records.utc_text(time.time())), deadline=2.0)
+                for p in PLATFORMS.values()
+            ))
             for platform in PLATFORMS.values():
-                await platform.write_now(platform.make("gateway_stopped", start_up_id=START_UP_ID,
-                                                       waiting_left=platform.waiting(), at=_records.utc_text(time.time())),
-                                         deadline=2.0)
                 await platform.keeper.close()
 
 

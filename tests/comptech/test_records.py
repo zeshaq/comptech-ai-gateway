@@ -431,3 +431,60 @@ def test_a_failed_write_leaves_no_half_line(tmp_path, monkeypatch):
     assert path.stat().st_size == size
     run(keeper.write([{"id": "3"}]))
     assert [json.loads(l)["id"] for l in path.read_text().splitlines()] == ["1", "3"]
+
+
+class SlowKeeper(MemoryKeeper):
+    def __init__(self):
+        super().__init__()
+        self.release = asyncio.Event()
+        self.calls = 0
+
+    async def write(self, entries):
+        self.calls += 1
+        await self.release.wait()
+        self.entries.extend(entries)
+
+
+def test_a_slow_batch_is_never_abandoned_or_written_twice():
+    async def scenario():
+        p = PlatformRecords("platform-a", SlowKeeper(), KEY, "k1", frozenset(), True, "s", Clock())
+        for i in range(3):
+            p.enqueue({"id": str(i)})
+        assert await p.drain_once(timeout=0.01) is False  # still being written
+        assert await p.drain_once(timeout=0.01) is False  # the same write, not a second one
+        p.keeper.release.set()
+        assert await p.drain_once(timeout=1) is True
+        assert p.keeper.calls == 1 and [e["id"] for e in p.keeper.entries] == ["0", "1", "2"]
+
+    run(scenario())
+
+
+def test_a_hung_disk_does_not_block_the_shared_thread_pool(tmp_path, monkeypatch):
+    import threading
+
+    stuck = threading.Event()
+    keeper = FileKeeper(str(tmp_path / "a.jsonl"))
+    monkeypatch.setattr(keeper, "_write_sync", lambda lines: stuck.wait(10))
+
+    async def scenario():
+        for _ in range(64):  # many write-aheads give up waiting on the hung disk
+            try:
+                await asyncio.wait_for(keeper.write([{"id": "x"}]), timeout=0.001)
+            except (TimeoutError, KeeperError):
+                pass
+        return await asyncio.wait_for(asyncio.to_thread(lambda: "shared pool still free"), timeout=2)
+
+    try:
+        assert run(scenario()) == "shared pool still free"
+    finally:
+        stuck.set()
+
+
+def test_a_file_owned_by_another_user_is_refused_plainly(tmp_path, monkeypatch):
+    def denied(fd, mode):
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(records.os, "fchmod", denied)
+    with pytest.raises(KeeperError) as e:
+        run(FileKeeper(str(tmp_path / "a.jsonl")).write([{"id": "1"}]))
+    assert "another user" in str(e.value)

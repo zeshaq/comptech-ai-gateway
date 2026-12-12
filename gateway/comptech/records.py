@@ -5,8 +5,9 @@ The plan is docs/comptech/plan-step-4.md. In short:
 - Each platform (issuer) has its own keeper (a file, or an HTTP address on the local network),
   its own queue of entries waiting to be written, and its own gate: while entries wait too long
   or too many wait, that platform's calls are refused (503). Records never fail the probes.
-- Every entry has a unique id: "<start-up id>-<number per keeper>"; the HTTP keeper also gets it
-  as an Idempotency-Key header.
+- Every entry has a unique id: "<start-up id>-<platform label>-<number per keeper>"; the HTTP keeper
+  also gets it as an Idempotency-Key header. A "keeper_check" note is written only to test a keeper
+  after a failed write-ahead record, before the gate opens again.
 - A model call gets a write-ahead record before it runs (the call waits for it) and a final record
   once it has ended and LiteLLM has reported, or REPORT_WAIT_SECONDS after the end.
 - Entries are built from a closed list of keys; no token, key, header, address or error text.
@@ -70,11 +71,13 @@ class FileKeeper:
     """Appends one JSON line per entry, flushed to disk before a write counts. Runs off the event loop."""
 
     def __init__(self, path: str) -> None:
-        import threading
+        from concurrent.futures import ThreadPoolExecutor
 
         self.path = path
         self._fd: int | None = None
-        self._thread_lock = threading.Lock()  # one write at a time, even if a waiting call gave up
+        # A thread of its own: a disk that hangs blocks only this keeper, never the shared thread pool
+        # (other platforms' keepers, name lookups). One thread also means one write at a time.
+        self._thread = ThreadPoolExecutor(max_workers=1, thread_name_prefix="comptech-records")
 
     def _open(self) -> int:
         # O_NONBLOCK: opening a FIFO (or other special file) for writing must fail, never wait.
@@ -83,7 +86,11 @@ class FileKeeper:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             os.close(fd)
             raise KeeperError("the record file is not a regular file")
-        os.fchmod(fd, 0o600)  # also for a file that was there before
+        try:
+            os.fchmod(fd, 0o600)  # also for a file that was there before
+        except OSError:
+            os.close(fd)
+            raise KeeperError("the record file cannot be made private (is it owned by another user?)") from None
         return fd
 
     def _fd_current(self) -> int:
@@ -102,37 +109,37 @@ class FileKeeper:
         return self._fd
 
     def _write_sync(self, lines: bytes) -> None:
-        with self._thread_lock:
-            fd = self._fd_current()
-            size = os.fstat(fd).st_size
-            try:
-                view = memoryview(lines)
-                while view:
-                    written = os.write(fd, view)
-                    view = view[written:]
-                os.fsync(fd)
+        fd = self._fd_current()
+        size = os.fstat(fd).st_size
+        try:
+            view = memoryview(lines)
+            while view:
+                written = os.write(fd, view)
+                view = view[written:]
+            os.fsync(fd)
+        except OSError:
+            try:  # a write that failed part-way (a full disk) must not leave half a line
+                os.ftruncate(fd, size)
             except OSError:
-                try:  # a write that failed part-way (a full disk) must not leave half a line
-                    os.ftruncate(fd, size)
-                except OSError:
-                    pass
-                raise
+                pass
+            raise
 
     async def write(self, entries: list[dict]) -> None:
         lines = b"".join(json.dumps(e, sort_keys=True, ensure_ascii=True).encode() + b"\n" for e in entries)
         try:
-            await asyncio.to_thread(self._write_sync, lines)
+            await asyncio.get_running_loop().run_in_executor(self._thread, self._write_sync, lines)
         except OSError as e:
             raise KeeperError(f"the record file cannot be written ({e.strerror})") from None
 
     async def close(self) -> None:
+        self._thread.shutdown(wait=False, cancel_futures=True)
         if self._fd is not None:
             os.close(self._fd)
             self._fd = None
 
 
 class HttpKeeper:
-    """POSTs each entry as JSON. Only a 2xx answer counts. One pooled connection, no redirects."""
+    """POSTs each entry as JSON. Only a 2xx answer counts. Up to 4 pooled connections, no redirects."""
 
     def __init__(self, url: str, token: str, ca_file: str | None = None) -> None:
         import httpx
@@ -189,6 +196,8 @@ class PlatformRecords:
         self._dropped = 0
         self._wake = asyncio.Event()
         self._write_ahead_failed = False  # set by a failed write-ahead; cleared by any successful write
+        self._inflight: asyncio.Future | None = None  # the batch being written; never abandoned
+        self._inflight_count = 0
 
     def new_id(self) -> str:
         """Unique across platforms and starts: the start-up id, this platform's label, a number per keeper."""
@@ -244,23 +253,32 @@ class PlatformRecords:
     def waiting(self) -> int:
         return len(self._queue)
 
-    async def drain_once(self) -> bool | None:
-        """Write up to one batch. True: the queue is empty; False: the keeper failed; None: more is waiting."""
-        if self._dropped:
-            self._queue.appendleft(_Waiting(self.make("event", type="records_dropped", count=self._dropped,
-                                                       at=utc_text(self.wall())), self.clock(), 0))
-            self._dropped = 0
-        if not self._queue:
-            return True
-        batch = [w for _, w in zip(range(BATCH), self._queue)]
+    async def drain_once(self, timeout: float = WRITE_AHEAD_SECONDS * 4) -> bool | None:
+        """Write up to one batch. True: the queue is empty; False: the keeper failed, or the batch is still
+        being written after `timeout`; None: more is waiting. A batch once started is never abandoned and
+        never started again: the next call waits for the same write, so nothing is written twice."""
+        if self._inflight is None:
+            if self._dropped:
+                self._queue.appendleft(_Waiting(self.make("event", type="records_dropped", count=self._dropped,
+                                                           at=utc_text(self.wall())), self.clock(), 0))
+                self._dropped = 0
+            if not self._queue:
+                return True
+            batch = [w.entry for _, w in zip(range(BATCH), self._queue)]
+            self._inflight_count = len(batch)
+            self._inflight = asyncio.ensure_future(self.keeper.write(batch))
+        done, _ = await asyncio.wait({self._inflight}, timeout=max(0.0, timeout))
+        if not done:
+            _log(f"{self.label}: the record keeper is slow; {len(self._queue)} entries waiting")
+            return False
+        finished, self._inflight = self._inflight, None
         try:
-            await asyncio.wait_for(self.keeper.write([w.entry for w in batch]), timeout=WRITE_AHEAD_SECONDS * 4)
-        except (KeeperError, TimeoutError) as e:
-            _log(f"{self.label}: {e if isinstance(e, KeeperError) else 'the record keeper did not answer in time'}; "
-                 f"{len(self._queue)} entries waiting")
+            finished.result()
+        except Exception as e:
+            _log(f"{self.label}: {e if isinstance(e, KeeperError) else type(e).__name__}; {len(self._queue)} entries waiting")
             return False
         self._write_ahead_failed = False  # the keeper takes writes again
-        for _ in batch:
+        for _ in range(self._inflight_count):
             self._bytes -= self._queue.popleft().size
         return True if not self._queue else None
 
@@ -291,9 +309,10 @@ class PlatformRecords:
         await self.write_now(self.make("keeper_check", at=utc_text(self.wall())))
 
     async def drain(self, seconds: float) -> None:
+        """Write what waits, within `seconds` in all (each batch gets only the time left)."""
         deadline = self.clock() + seconds
-        while self._queue and self.clock() < deadline:
-            if await self.drain_once() is False:
+        while (self._queue or self._inflight) and self.clock() < deadline:
+            if await self.drain_once(timeout=deadline - self.clock()) is False:
                 await asyncio.sleep(min(1.0, max(0.0, deadline - self.clock())))
 
 

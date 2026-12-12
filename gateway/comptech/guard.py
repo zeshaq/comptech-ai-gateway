@@ -476,7 +476,8 @@ def check_signin_file(path: str, resolve=None, environ: Mapping[str, str] | None
 
 def _normal_url(url: str) -> str:
     parts = urllib.parse.urlsplit(url)
-    return f"{parts.scheme.lower()}://{(parts.hostname or '').rstrip('.').lower()}:{parts.port or ''}{parts.path.rstrip('/')}"
+    default = {"https": 443, "http": 80}.get(parts.scheme.lower())
+    return f"{parts.scheme.lower()}://{(parts.hostname or '').rstrip('.').lower()}:{parts.port or default}{parts.path.rstrip('/')}"
 
 
 def _record_values_differ(issuers: list, environ: Mapping[str, str] | None) -> list[str]:

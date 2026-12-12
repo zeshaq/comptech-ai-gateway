@@ -30,7 +30,11 @@ for top in ("/app/litellm", "/app/gateway"):
 '
 
 for tag in "$A" "$B"; do
-    docker build --no-cache -q -f gateway/comptech/Dockerfile -t "$tag" . >/dev/null
+    if ! docker build --no-cache --progress=plain -f gateway/comptech/Dockerfile -t "$tag" . > "$OUT/build-${tag##*:}.log" 2>&1; then
+        echo "The build of $tag failed. The end of its log:" >&2
+        tail -40 "$OUT/build-${tag##*:}.log" >&2
+        exit 1
+    fi
     docker run --rm --network none --user 0 --entrypoint /app/.venv/bin/python "$tag" -c "$LIST" > "$OUT/${tag##*:}.txt"
 done
 

@@ -171,5 +171,7 @@ Sign-in (step 2), limits (step 3), the call record (step 4), the model-rules che
 
 ### Task status
 
-Tasks 1 to 6 and 8 are done. Task 7: `check-reproducible.sh` is written but not run; it waits for the owner's word. Task 9: the Fable review. Task 10: the commit.
+Tasks 1 to 8 and 10 are done (commit `3edf83bf50`, pushed). Task 9, the Fable review, is under way.
+
+Task 7, run on 12 December 2026 under the owner's standing rule to take the recommended answer: two builds without cache gave the **same system packages, Python packages and source files**. The image IDs differ (timestamps), which the plan allowed for. The first attempt failed at the package download step and passed on a re-run, most likely a passing network error; the script now prints the end of the build log when a build fails, so the cause is always visible.
 

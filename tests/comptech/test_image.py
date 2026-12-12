@@ -147,7 +147,7 @@ def test_premium_is_false(stack):
         ({"LITELLM_SECRET_AWS_KMS_LITELLM_LICENSE": "x"}, "LITELLM_SECRET_AWS_KMS_LITELLM_LICENSE is set"),
         ({"LITELLM_MASTER_KEY": None}, "LITELLM_MASTER_KEY must be set"),
         ({"COMPTECH_GW_MODEL_API_BASE": None}, "has no address"),
-        ({"CONFIG_FILE_PATH": "/app/gateway/comptech/config.conf"}, "must end in .yaml or .yml"),
+        ({"CONFIG_FILE_PATH": "/app/gateway/comptech/README.md"}, "must end in .yaml or .yml"),
         ({"LITELLM_OFFLINE_MODE": "1"}, 'LITELLM_OFFLINE_MODE must be exactly "true"'),
         ({"LITELLM_MODE": "DEV"}, 'LITELLM_MODE must be exactly "PRODUCTION"'),
         ({"LITELLM_WORKER_STARTUP_HOOKS": "x:y"}, "LITELLM_WORKER_STARTUP_HOOKS is set"),
@@ -173,8 +173,9 @@ def test_premium_is_false(stack):
 def test_guard_refuses_in_image(env, message):
     stderr = start_and_expect_refusal(env)
     assert message in stderr
-    # Only the change under test is refused: the good model address is a literal.
-    assert "does not resolve" not in stderr or "does not resolve" in message, stderr
+    # Only the change under test is refused: the good model address is a literal, so there is
+    # one problem for each setting the case changes, and no other.
+    assert 1 <= stderr.count("\n- ") <= len(env), stderr
 
 
 @pytest.mark.parametrize(
@@ -347,10 +348,16 @@ def test_serves_offline(stack):
 @pytest.mark.parametrize("stream", [False, True])
 def test_redirect_not_followed(stack, word, stream):
     """A model server that answers 307 must not make the gateway re-send the prompt elsewhere,
-    to a public address or to another private one."""
+    to a public address or to another private one. The stub counts what reached it."""
+    stack.wait_until_serving()  # a failed call pauses the model; each case must really reach the stub
+    before = stack.stub_counts()
     body = {**CHAT, "stream": stream, "messages": [{"role": "user", "content": word}]}
     answer = stack.gateway_call("POST", "/v1/chat/completions", body)
+    after = stack.stub_counts()
+    assert answer["status"] != 429, answer  # 429 would mean the stub was never asked
     assert 400 <= answer["status"] < 600, answer  # the gateway answered, with an error
+    assert after.get("/v1/chat/completions", 0) >= before.get("/v1/chat/completions", 0) + 1  # the redirect was served
+    assert after.get("/v1/followed", 0) == 0  # and not followed to the private target
     assert "comptech-redirect-was-followed" not in answer["body"]
     assert not any("203.0.113.9" in line for line in stack.witness_lines())
 
@@ -360,7 +367,7 @@ def test_no_outbound_attempts(stack):
     the name server the gateway asks for outside names; the test's own audit hook (WITNESS),
     added before uvicorn and the gateway loaded; and the gateway's own connection check. The
     canary lookup at the end proves the name-server record works."""
-    stack.gateway_call("POST", "/v1/chat/completions", CHAT)
+    stack.wait_until_serving()
     stack.send_canary()
     assert set(stack.dns_queries()) == {CANARY}  # asked once per address family
     stub_ip = stack.stub_ip()
@@ -422,12 +429,20 @@ def test_nothing_served_without_start_up_checks():
     assert [a["status"] for a in answers] == [503, 503], answers
 
 
-def test_other_event_loops_refused():
-    # uvloop is not in the image, so uvicorn itself cannot start on it; "auto" falls back to asyncio.
+def test_uvloop_cannot_start():
+    # uvloop is not in the image, so uvicorn itself cannot start on it. The check on any other
+    # loop (checks.loop_problem) has a unit test.
     with pytest.raises(RuntimeError) as stopped:
         with Stack(IMAGE, command=["--host", "0.0.0.0", "--port", "4000", "--loop", "uvloop"]):
             pass
     assert "uvloop" in str(stopped.value)
+
+
+def test_image_command_starts_on_python_loop():
+    """The image's own CMD (no command given) starts to ready and serves."""
+    with Stack(IMAGE) as s:
+        assert s.gateway_call("POST", "/v1/chat/completions", CHAT)["status"] == 200
+        assert "Run it with --loop asyncio" not in s.logs()
 
 
 def test_offline_settings_baked():

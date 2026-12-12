@@ -186,10 +186,10 @@ class Stack:
             args += ["-v", f"{self.config}:/config/config.yaml:ro", "-e", "CONFIG_FILE_PATH=/config/config.yaml"]
         for name, value in self.extra_env.items():
             args += ["-e", f"{name}={value}"]
-        command = self.command or ["--host", "0.0.0.0", "--port", "4000", "--loop", "asyncio"]
+        command = list(self.command)  # empty: the image's own CMD
         if self.witness:
             args += ["--entrypoint", PYTHON]
-            command = ["-c", WITNESS, *command]
+            command = ["-c", WITNESS, *(command or ["--host", "0.0.0.0", "--port", "4000", "--loop", "asyncio"])]
         self.gateway = self._run("gw", args, command, env={"LITELLM_MASTER_KEY": self.master_key})
         if not self.expect_ready:
             wait_for(lambda: self.gateway_call("GET", "/health/readiness")["status"] != -1, 240, "the gateway to answer")
@@ -278,6 +278,15 @@ class Stack:
         code = f"import socket\ntry:\n    socket.getaddrinfo({CANARY!r}, 80)\nexcept OSError:\n    pass\n"
         docker("exec", self.gateway, PYTHON, "-c", code, check=False)
         wait_for(lambda: CANARY in self.dns_queries(), 30, "the canary lookup to reach the name-server logger")
+
+    def stub_counts(self) -> dict[str, int]:
+        """How many requests each path of the stub model server has received."""
+        return json.loads(self.probe("GET", "http://127.0.0.1:8000/counts")["body"])
+
+    def wait_until_serving(self) -> None:
+        """LiteLLM pauses a model for a few seconds after it fails; wait until a plain call works again."""
+        chat = {"model": "local-model", "messages": [{"role": "user", "content": "hello"}]}
+        wait_for(lambda: self.gateway_call("POST", "/v1/chat/completions", chat)["status"] == 200, 60, "the model to serve again")
 
     def witness_lines(self) -> list[str]:
         """The test's own record of every socket event (WITNESS)."""

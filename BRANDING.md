@@ -96,7 +96,7 @@ Plan: `docs/comptech/plan-step-1.md`. Licence findings: `docs/comptech/feature-l
 | `gateway/comptech/request_filter.py` | Outermost layer: paths, methods, request and answer headers, and bodies checked at every request |
 | `gateway/comptech/body_rules.py` | Allow-list for model-call bodies, field by field and value by value (text only, our own model names, function tools) |
 | `gateway/comptech/checks.py` | Checks run after start-up on what LiteLLM actually loaded |
-| `gateway/comptech/egress.py` | Connection check: an audit hook refusing every connection outside the private ranges, and no redirects in httpx |
+| `gateway/comptech/egress.py` | Connection check: an audit hook judging every connection, datagram and name lookup (private addresses and approved model hosts only; reverse lookups refused), and no redirects in httpx, httpx2 or requests |
 | `gateway/comptech/config.yaml` | Default settings, no hosted model |
 | `gateway/comptech/Dockerfile` | Image built without `enterprise/`, pinned base, packages and hashes |
 | `gateway/comptech/Dockerfile.dockerignore` | Build context limited to `gateway/` and `litellm/`, without upstream's sample settings files |

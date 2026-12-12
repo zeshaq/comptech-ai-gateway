@@ -5,11 +5,12 @@ It adds a Python audit hook that sees every ``socket.connect``,
 ``socket.sendto`` and ``socket.sendmsg`` the process makes, and refuses (raises
 PermissionError) any whose address is not in a private range, or is a cloud
 metadata address, or is a name rather than an address. Sockets of any family
-other than internet and unix sockets are refused. Name lookups
-(``socket.getaddrinfo``, ``gethostbyname``, ``gethostbyaddr``) are refused too,
-unless the name is an address already or is one of the model hosts the guard
-approved (``allow_names``): a lookup itself sends the name to a name server,
-which on some hosts is a public one. This holds whatever caused the connection: a
+other than internet and unix sockets are refused. Forward name lookups
+(``socket.getaddrinfo``, ``gethostbyname``) are refused too, unless the name is
+an address already or is one of the model hosts the guard approved
+(``allow_names``): a lookup itself sends the name to a name server, which on
+some hosts is a public one. Reverse lookups (``gethostbyaddr``,
+``getnameinfo``) are always refused. This holds whatever caused the connection: a
 redirect from the model server, a name that resolves to a public address, a DNS
 change after start-up, or a LiteLLM feature nobody has found yet.
 
@@ -19,8 +20,10 @@ LiteLLM sets httpx to follow them. Its aiohttp client already refuses them.
 Limits, by design and checked elsewhere:
 - uvloop opens connections in C, out of the hook's sight, so the image runs
   uvicorn on Python's own event loop and main.py refuses to start on any other.
-- ``socket.connect(("name", port))`` looks the name up in C before the audit
-  event; the connection is still refused, because the address is a name.
+- A name given straight to ``connect``, ``sendto``, ``sendmsg`` or ``bind``
+  is looked up in C before the audit event, so that lookup is not judged; the
+  connection or datagram is still refused, because its address is a name. No
+  code on the model path does this; it resolves first, through ``getaddrinfo``.
 - Another program started by the gateway would not carry the hook. None is.
 
 ``COMPTECH_GW_EGRESS_LOG=all`` also logs allowed connections (the tests use it).
@@ -42,7 +45,8 @@ LOG_PREFIX: Final = "comptech-egress:"
 _installed = False
 _allowed_names: set[str] = set()
 CONNECT_EVENTS: Final = ("socket.connect", "socket.sendto", "socket.sendmsg")
-LOOKUP_EVENTS: Final = ("socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyaddr")
+LOOKUP_EVENTS: Final = ("socket.getaddrinfo", "socket.gethostbyname")
+REVERSE_LOOKUP_EVENTS: Final = ("socket.gethostbyaddr", "socket.getnameinfo")
 
 
 def allow_names(names) -> None:
@@ -51,12 +55,14 @@ def allow_names(names) -> None:
 
 
 def _normal(name: object) -> str:
+    """Lower case only. A trailing dot is kept: "localhost." and "10.0.0.5." go to the name
+    server, unlike "localhost" and "10.0.0.5", so they are different names here."""
     if isinstance(name, bytes):
         try:
             name = name.decode("idna")
         except UnicodeError:
             name = name.decode("ascii", errors="replace")  # an odd name is then simply not on the list
-    return str(name).rstrip(".").lower()
+    return str(name).lower()
 
 
 def _is_address(host: object) -> bool:
@@ -90,6 +96,8 @@ def _refuse(what: str, detail: str) -> None:
 
 
 def _hook(event: str, args: tuple) -> None:
+    if event in REVERSE_LOOKUP_EVENTS:
+        _refuse("reverse lookup", repr(args[0] if args else None))
     if event in LOOKUP_EVENTS:
         name = args[0] if args else None
         if name is None or _is_address(name) or _normal(name) in _allowed_names or _normal(name) in ("", "localhost"):

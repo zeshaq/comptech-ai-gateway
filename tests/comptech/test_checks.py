@@ -128,3 +128,19 @@ def test_loaded_api_keys_checked(api_key, env, text):
     environ = {**ENV, "LITELLM_MASTER_KEY": "the-master-key", **env}
     problems = checks.after_start_up_problems(proxy(llm_router=SimpleNamespace(model_list=[deployment])), environ, MODELS)
     assert any(text in p for p in problems)
+
+
+def test_loop_check():
+    import asyncio
+
+    loop = asyncio.new_event_loop()
+    try:
+        assert checks.loop_problem(loop) is None
+    finally:
+        loop.close()
+
+    class OtherLoop:
+        pass
+
+    OtherLoop.__module__ = "uvloop"
+    assert "--loop asyncio" in checks.loop_problem(OtherLoop())

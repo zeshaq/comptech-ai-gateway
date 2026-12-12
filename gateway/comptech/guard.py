@@ -433,7 +433,7 @@ def collect_problems(environ: Mapping[str, str]) -> list[str]:
     problems += check_enterprise_absent(litellm_dir=litellm_dir)
     problems += check_no_dotenv(litellm_dir, Path.cwd())
     path = environ.get("CONFIG_FILE_PATH")
-    if path:
+    if path and path.lower().endswith(SETTINGS_ENDINGS):  # a wrong ending is already reported
         settings, read_problems = load_settings(path)
         problems += read_problems or check_settings(settings, environ, resolve_host)
     return problems

@@ -35,7 +35,7 @@ ALLOWED_LOADED_GENERAL_SETTINGS: frozenset[str] = frozenset({"master_key"})
 CALLBACK_LISTS = (
     "callbacks", "input_callback", "success_callback", "failure_callback", "service_callback",
     "_async_success_callback", "_async_failure_callback", "_async_input_callback", "audit_log_callbacks",
-    "pre_call_rules", "post_call_rules",
+    "pre_call_rules", "post_call_rules", "batch_line_item_callbacks",
 )
 
 
@@ -51,6 +51,14 @@ def callback_classes(litellm_module: object) -> set[str]:
             else:
                 found.add(f"{type(c).__module__}.{type(c).__qualname__}")
     return found
+
+
+def loop_problem(loop: object) -> str | None:
+    """Only Python's own event loop lets the connection check (egress.py) see every connection."""
+    module = type(loop).__module__
+    if module.split(".")[0] == "asyncio":
+        return None
+    return f"uvicorn runs on {module}. Run it with --loop asyncio: other event loops open connections out of sight of the connection check."
 
 
 def _api_key_problem(value: object, environ: Mapping[str, str]) -> str | None:

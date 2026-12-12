@@ -105,7 +105,7 @@ Image tests run only when `COMPTECH_GW_IMAGE` names a built image, as upstream d
 | 3 | `test_admin_routes_404`: in the image, a fixed list all answer 404: `/key/generate`, `/user/new`, `/team/new`, `/model/new`, `/config/update`, `/ui`, `/docs`, `/openapi.json`, `/routes`, `/health/test_connection`, `/health/drain`, `/health/readiness/details`, `/health/license`, `/mcp`, `/v1/mcp/server`, `/langfuse/x`, `/v1/a2a/x`, `/scim/v2/Users`, `/policies`, `/guardrails/list`, `/config_overrides`, `/lazy/warm/scim`, `/metrics`. The same list is asked twice, and the route table the gateway logs is read before and after, to show nothing loaded on first use. |
 | 3 | `test_no_key_401`: a chat call with no key, and one with a wrong key, both get 401. The master key is made fresh for each test run. |
 | 4 | `test_serves_offline`: gateway, stub model server and probe on an internal network named `comptech-gw-test-<id>-net`. The probe waits until `/health/readiness` answers, then sends a chat call; the stub's answer comes back. |
-| 4 | `test_no_outbound_attempts`: same run, with a small Python audit hook (`sys.addaudithook`, a standard Python way to watch low-level actions). The test mounts it as a `sitecustomize.py` file, which Python loads at start-up; it is never in the image itself. The hook logs every `socket.getaddrinfo` and `socket.connect` destination. After start-up and the chat call, the only destination is the stub. This sees every Python client, whether or not it honours proxy settings (`litellm/llms/custom_httpx/http_handler.py:683` turns them off for httpx). |
+| 4 | `test_no_outbound_attempts`: three records must show nothing but the stub model server: a logging name server for outside names (with a canary lookup proving it works); the test's own audit hook, added before uvicorn and the gateway load (a "witness", not part of the image); and the gateway's own connection check (`egress.py`, `COMPTECH_GW_EGRESS_LOG=all`). (At first this used a mounted `sitecustomize.py` hook; see the review tables below.) |
 | 4 | `test_offline_settings_baked`: every offline setting from `BRANDING.md` is set in the image's environment. |
 | 4 | `test_hosted_model_refused`: a call naming a hosted model (for example `openai/gpt-4o`) is refused, because the default settings file does not list it. |
 | 5 | `test_pins`: the Dockerfile's `FROM` lines all carry `@sha256:`; every `apk add` names versions; `uv sync` has `--frozen`. Plus a script, `gateway/comptech/check-reproducible.sh`, that builds twice without cache and compares `uv pip freeze` and `apk info -v`. It is slow, so it runs by hand and before each release, not on every test run. |
@@ -263,5 +263,18 @@ The review found no way for a caller or the model server to make the gateway rea
 | 6 | Redirects: httpx2 and requests were not covered; the redirect test accepted a failed probe and tried only a public target. | Redirects are off in httpx, httpx2 and requests; the test tries a public and a private target, streamed and not, and requires an error answer from the gateway. |
 | nits | A huge timeout crashed the guard; a model key holding the master key with a prefix passed; `LITELLM_MASTER_KEY=oidc/...`; IPv4 with a `%` zone; four callback lists unchecked; trailing dots; Kubernetes' fixed variables. | Bounds checked first; any key containing the master key refused; the master key may not be a reference; zone ids only for IPv6; the lists added; names resolved as LiteLLM asks for them; the eight fixed `KUBERNETES_*` names allowed. |
 
-Tests: 527 pass.
+Tests: 527 pass. Pushed as `7d93dffea4`.
+
+### Verification review at `xhigh` (12 December 2026)
+
+A last, narrow review checked the fifth review's fixes and each "done when" point. **All seven points hold.** It found no way out and no regression in serving. What it found, and what was done:
+
+| Finding | Fix |
+|---|---|
+| Three of the four redirect cases never reached the stub: after the first redirect, LiteLLM pauses the model for a few seconds, and the next cases got 429, which the test accepted. | Each case first waits until a plain call works again; the stub counts its requests, and the test requires the redirect to have been served and the private target never asked. |
+| Reverse lookups (`gethostbyaddr`, `getnameinfo`) still reached the name server; a name given straight to `connect`, `sendto`, `sendmsg` or `bind` is looked up in C before the hook. | Reverse lookups are refused. The second limit is written down in `egress.py`; no code on the model path does it. |
+| No test started the image's own command any more; the loop check had no test. | A test starts the image's own command to ready; the loop check moved to `checks.py` with a unit test. |
+| Nits: trailing dots passed the lookup check; one callback list unchecked; two out-of-date lines. | Trailing dots count as different names; the list added; the lines corrected. |
+
+Step 1 is done.
 

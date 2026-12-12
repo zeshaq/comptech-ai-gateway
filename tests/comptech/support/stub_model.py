@@ -1,6 +1,8 @@
 """A stand-in model server for tests: answers like an OpenAI-compatible server."""
 
 import json
+import threading
+from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 REPLY = "comptech-stub-reply"
@@ -11,6 +13,9 @@ REDIRECTS = {
     "comptech-redirect-private": "http://stub:8000/v1/followed",
 }
 FOLLOWED = "comptech-redirect-was-followed"
+# How many requests each path received, so tests can see what reached the model server.
+COUNTS: Counter = Counter()
+COUNTS_LOCK = threading.Lock()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -25,6 +30,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         if self.path == "/health":
             self._send(200, {"ok": True})
+        elif self.path == "/counts":
+            with COUNTS_LOCK:
+                self._send(200, dict(COUNTS))
         elif self.path == "/v1/models":
             self._send(200, {"object": "list", "data": [{"id": "local-model", "object": "model"}]})
         else:
@@ -33,6 +41,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         length = int(self.headers.get("content-length", 0))
         request = json.loads(self.rfile.read(length) or b"{}")
+        with COUNTS_LOCK:
+            COUNTS[self.path] += 1
         target = next((t for word, t in REDIRECTS.items() if word in json.dumps(request.get("messages"))), None)
         if self.path == "/v1/followed":
             self._send(200, {"id": "x", "object": "chat.completion", "created": 0, "model": "local-model",

@@ -62,16 +62,30 @@ def test_hook_refuses_other_socket_families():
         egress._hook("socket.sendto", (fake_socket(17), (b"eth0", 0)))  # 17 is AF_PACKET on Linux
 
 
-@pytest.mark.parametrize("event", ["socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyaddr"])
+@pytest.mark.parametrize("event", ["socket.getaddrinfo", "socket.gethostbyname"])
 def test_lookups_of_unapproved_names_refused(event):
     with pytest.raises(PermissionError):
         egress._hook(event, ("secret-data.example.com", 80, 0, 0, 0, 0))
 
 
 def test_lookups_of_addresses_localhost_and_approved_names_allowed():
-    egress.allow_names({"model-server.internal."})
+    egress.allow_names({"model-server.internal"})
     for name in ("10.0.0.5", "0.0.0.0", "::1", "localhost", None, "", "MODEL-SERVER.internal", b"model-server.internal"):
         egress._hook("socket.getaddrinfo", (name, 80, 0, 0, 0, 0))
+
+
+@pytest.mark.parametrize("name", ["localhost.", "10.0.0.5.", "model-server.internal."])
+def test_trailing_dots_are_different_names(name):
+    """A trailing dot sends the name to the name server; it is not the approved name."""
+    egress.allow_names({"model-server.internal"})
+    with pytest.raises(PermissionError):
+        egress._hook("socket.getaddrinfo", (name, 80, 0, 0, 0, 0))
+
+
+@pytest.mark.parametrize(("event", "args"), [("socket.gethostbyaddr", ("8.8.8.8",)), ("socket.gethostbyaddr", ("10.0.0.5",)), ("socket.getnameinfo", (("8.8.8.8", 80), 0))])
+def test_reverse_lookups_always_refused(event, args):
+    with pytest.raises(PermissionError):
+        egress._hook(event, args)
 
 
 def test_redirects_are_not_followed():

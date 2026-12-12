@@ -35,7 +35,7 @@ from starlette.applications import Starlette  # noqa: E402
 from starlette.types import Lifespan  # noqa: E402
 
 from gateway.comptech.allowlist import is_allowed  # noqa: E402
-from gateway.comptech.checks import after_start_up_problems, callback_classes  # noqa: E402
+from gateway.comptech.checks import after_start_up_problems, callback_classes, loop_problem  # noqa: E402
 from gateway.comptech.request_filter import RequestFilter  # noqa: E402
 from gateway.main import app as litellm_app  # noqa: E402
 
@@ -61,12 +61,9 @@ async def _comptech_lifespan(
 
         app_.router.routes = [r for r in app_.router.routes if is_allowed(getattr(r, "path", ""))]
         problems = after_start_up_problems(proxy_server, os.environ, MODEL_NAMES, litellm)
-        loop = asyncio.get_running_loop()
-        if type(loop).__module__.split(".")[0] != "asyncio":
-            problems.append(
-                f"uvicorn runs on {type(loop).__module__}. Run it with --loop asyncio: other event loops open "
-                "connections out of sight of the connection check."
-            )
+        loop_reason = loop_problem(asyncio.get_running_loop())
+        if loop_reason:
+            problems.append(loop_reason)
         if problems:
             guard.stop(problems)
         print(

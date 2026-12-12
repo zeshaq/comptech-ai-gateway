@@ -4,8 +4,13 @@ import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 REPLY = "comptech-stub-reply"
-REDIRECT_WORD = "comptech-redirect-please"
-REDIRECT_TARGET = "http://203.0.113.9:8080/v1/chat/completions"
+# Redirect to a public address, or to another path on this private server (which would
+# answer, so a followed redirect would show in the reply).
+REDIRECTS = {
+    "comptech-redirect-public": "http://203.0.113.9:8080/v1/chat/completions",
+    "comptech-redirect-private": "http://stub:8000/v1/followed",
+}
+FOLLOWED = "comptech-redirect-was-followed"
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -28,10 +33,14 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         length = int(self.headers.get("content-length", 0))
         request = json.loads(self.rfile.read(length) or b"{}")
-        if self.path == "/v1/chat/completions" and REDIRECT_WORD in json.dumps(request.get("messages")):
+        target = next((t for word, t in REDIRECTS.items() if word in json.dumps(request.get("messages"))), None)
+        if self.path == "/v1/followed":
+            self._send(200, {"id": "x", "object": "chat.completion", "created": 0, "model": "local-model",
+                             "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": FOLLOWED}}]})
+        elif self.path == "/v1/chat/completions" and target:
             # A model server (or something in front of it) that redirects elsewhere. A 307 would re-send the prompt.
             self.send_response(307)
-            self.send_header("location", REDIRECT_TARGET)
+            self.send_header("location", target)
             self.send_header("content-length", "0")
             self.end_headers()
         elif self.path == "/v1/chat/completions" and request.get("stream"):

@@ -152,6 +152,9 @@ class RequestFilter:
             raise ValueError("RequestFilter needs at least one non-empty key")
         self.inner = inner
         self.model_names = model_names
+        # Nothing is served until main.py's start-up checks have passed (set there).
+        # With uvicorn's lifespan switched off they never run, so every answer stays 503.
+        self.ready = False
         self._bearers = tuple(f"Bearer {k}".encode() for k in keys)
         self.max_body_bytes = (
             max_body_bytes
@@ -166,6 +169,9 @@ class RequestFilter:
             return
         if kind != "http":
             await self.inner(scope, receive, send)
+            return
+        if not self.ready:
+            await _send_json(send, 503, {"detail": "The gateway has not finished its start-up checks."})
             return
         try:
             body = await self._check(scope, receive)

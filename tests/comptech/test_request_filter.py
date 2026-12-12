@@ -29,10 +29,9 @@ def make_client(max_body_bytes: int = 10_000) -> tuple[Starlette, TestClient]:
     routes = [Route(p, echo, methods=["POST"]) for p in BODY_KINDS] + [Route(p, echo, methods=["GET"]) for p in GET_PATHS]
     routes.append(Route("/key/generate", echo, methods=["GET", "POST", "OPTIONS"]))
     inner = Starlette(routes=routes)
-    client = TestClient(
-        RequestFilter(inner, model_names=frozenset({"local-model"}), keys=KEYS, max_body_bytes=max_body_bytes),
-        headers={"authorization": "Bearer test-key"},
-    )
+    app = RequestFilter(inner, model_names=frozenset({"local-model"}), keys=KEYS, max_body_bytes=max_body_bytes)
+    app.ready = True
+    client = TestClient(app, headers={"authorization": "Bearer test-key"})
     return inner, client
 
 
@@ -250,6 +249,7 @@ def test_missing_or_wrong_key_refused_before_the_body_is_read(authorization, met
         headers.append((b"authorization", authorization.encode()))
     scope = {"type": "http", "method": method, "path": path, "query_string": b"", "headers": headers}
     app = RequestFilter(Starlette(), model_names=frozenset({"local-model"}), keys=KEYS)
+    app.ready = True
     asyncio.run(app(scope, must_not_receive, send))
     assert sent[0]["status"] == 401
     assert json.loads(sent[1]["body"])["error"]["type"] == "auth_error"
@@ -257,7 +257,9 @@ def test_missing_or_wrong_key_refused_before_the_body_is_read(authorization, met
 
 def test_probes_need_no_key():
     inner, _ = make_client()
-    client = TestClient(RequestFilter(inner, model_names=frozenset({"local-model"}), keys=KEYS))
+    app = RequestFilter(inner, model_names=frozenset({"local-model"}), keys=KEYS)
+    app.ready = True
+    client = TestClient(app)
     assert client.get("/health/readiness").status_code == 200
     assert client.get("/v1/models").status_code == 401
 
@@ -288,3 +290,13 @@ def test_non_json_numbers_refused(constant):
     body = '{"model": "local-model", "messages": [{"role": "user", "content": "hi"}], "temperature": %s}' % constant
     answer = client.post("/v1/chat/completions", content=body, headers={"content-type": "application/json"})
     assert answer.status_code == 400
+
+
+def test_nothing_served_until_ready():
+    inner, _ = make_client()
+    app = RequestFilter(inner, model_names=frozenset({"local-model"}), keys=KEYS)
+    client = TestClient(app, headers={"authorization": "Bearer test-key"})
+    assert client.get("/health/readiness").status_code == 503
+    assert client.post("/v1/chat/completions", content=json.dumps(CHAT), headers={"content-type": "application/json"}).status_code == 503
+    app.ready = True
+    assert client.get("/health/readiness").status_code == 200

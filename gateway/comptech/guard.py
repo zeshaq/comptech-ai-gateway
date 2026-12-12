@@ -33,7 +33,6 @@ docs/comptech/feature-licences.md for the reasons and line numbers.
 
 import importlib.util
 import ipaddress
-import math
 import os
 import re
 import socket
@@ -45,7 +44,7 @@ from typing import Final
 
 import yaml
 
-from gateway.comptech.egress import address_allowed
+from gateway.comptech.egress import address_allowed, allow_names
 
 MASTER_KEY_ENV: Final = "LITELLM_MASTER_KEY"
 MIN_MASTER_KEY_LENGTH: Final = 32
@@ -91,6 +90,11 @@ ALLOWED_ENV: Final = frozenset(
         "TERM", "TZ", "CONFIG_FILE_PATH", MASTER_KEY_ENV,
         # Locale names; Python itself sets LC_CTYPE when it switches the C locale to UTF-8.
         "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE",
+        # Kubernetes adds these to every container, even with enableServiceLinks: false.
+        # LiteLLM does not read them.
+        "KUBERNETES_SERVICE_HOST", "KUBERNETES_SERVICE_PORT", "KUBERNETES_SERVICE_PORT_HTTPS",
+        "KUBERNETES_PORT", "KUBERNETES_PORT_443_TCP", "KUBERNETES_PORT_443_TCP_PROTO",
+        "KUBERNETES_PORT_443_TCP_PORT", "KUBERNETES_PORT_443_TCP_ADDR",
         *REQUIRED_TRUE_ENV, *REQUIRED_EXACT_ENV,
     }
 )
@@ -154,7 +158,7 @@ def check_environment(environ: Mapping[str, str]) -> list[str]:
         if name in environ and environ[name] != value:
             problems.append(f"{name} must be {value!r}, the image's own value, or unset.")
     for name in sorted(environ):
-        if name.startswith(OWN_ENV_PREFIX) and environ[name].strip().lower().startswith(REFERENCE_PREFIXES):
+        if (name.startswith(OWN_ENV_PREFIX) or name == MASTER_KEY_ENV) and environ[name].strip().lower().startswith(REFERENCE_PREFIXES):
             problems.append(f"{name} holds a reference ({environ[name].split('/', 1)[0]}/...). LiteLLM would resolve it again, for example by fetching a cloud token.")
     for name, value in REQUIRED_EXACT_ENV.items():
         if environ.get(name) != value:
@@ -228,12 +232,13 @@ def resolve_host(host: str) -> list[str]:
 
 def resolved_address_problem(url: str, resolve) -> str | None:
     """Judge the addresses a model's host name resolves to, not only how the name is spelt."""
-    host = (urllib.parse.urlsplit(url).hostname or "").rstrip(".")
+    host = urllib.parse.urlsplit(url).hostname or ""  # as LiteLLM will ask for it, trailing dot and all
     try:
         ipaddress.ip_address(host)
         return None  # an address literal was judged already
     except ValueError:
         pass
+    allow_names({host})  # passed the spelling rules, so the connection check may look it up
     addresses = resolve(host)
     if not addresses:
         return f"its host name {host!r} does not resolve. Start the model server first"
@@ -303,18 +308,18 @@ def check_model(entry: object, environ: Mapping[str, str], resolve=None) -> list
             "never from the file and never the master key."
         )
     key_value = _resolve(api_key, environ) if isinstance(api_key, str) else ""
-    if key_value and key_value == environ.get(MASTER_KEY_ENV):
+    master = environ.get(MASTER_KEY_ENV, "")
+    if key_value and master and master in key_value:
         problems.append(f"The model {label} would send the master key to its model server. Give it its own key.")
     for key in sorted(NUMBER_MODEL_PARAMS & set(params)):
         value = params[key]
         limit = TIMING_LIMITS[key]
         whole = key == "max_retries"
+        # Compare with the bounds before anything else: a huge number must not crash the guard.
         ok = (
             not isinstance(value, bool)
             and isinstance(value, int if whole else (int, float))
-            and math.isfinite(value)
-            and (0 <= value if whole else 0 < value)
-            and value <= limit
+            and (0 <= value <= limit if whole else 0 < value <= limit)
         )
         if not ok:
             kind = "a whole number from 0" if whole else "a number above 0"

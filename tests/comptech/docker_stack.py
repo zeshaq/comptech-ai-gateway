@@ -25,6 +25,24 @@ SUPPORT = Path(__file__).resolve().parent / "support"
 READY_LINE = "Application startup complete"
 PYTHON = "/app/.venv/bin/python"
 CANARY = "comptech-gw-canary.invalid"
+# An independent witness: an audit hook of the test's own, added before uvicorn and the
+# gateway load, that logs every socket event. It does not rely on the gateway's own
+# connection check (egress.py), so that check's blind spots are not the test's.
+WITNESS = """
+import sys
+def witness(event, args):
+    if event.startswith("socket.") and event not in ("socket.__new__", "socket.bind"):
+        shown = []
+        for a in args:
+            if hasattr(a, "family"):
+                shown.append("family=" + str(int(a.family)))
+            else:
+                shown.append(repr(a))
+        print("comptech-witness: " + event + " " + " ".join(shown), file=sys.stderr, flush=True)
+sys.addaudithook(witness)
+from uvicorn.main import main
+main(["gateway.comptech.main:app"] + sys.argv[1:])
+"""
 # Docker's default address pools are used up on this shared server, so each test
 # network names its own small range. 10.247.0.0/16 is kept for this repository's
 # tests; nothing else on the server used it when this was written (12 Dec 2026).
@@ -105,10 +123,17 @@ class Stack:
         config: Path | None = None,
         extra_env: dict[str, str] | None = None,
         command: list[str] | None = None,
+        witness: bool = False,
+        expect_ready: bool = True,
     ) -> None:
-        """command: uvicorn arguments in place of the image's CMD."""
+        """command: uvicorn arguments in place of the image's CMD.
+        witness: start the gateway under the test's own audit hook (WITNESS).
+        expect_ready: when False, only wait until the gateway answers at all (a gateway
+        that must refuse to serve)."""
         self.image = image
         self.command = command or []
+        self.witness = witness
+        self.expect_ready = expect_ready
         self.user = user
         self.config = config
         self.extra_env = extra_env or {}
@@ -161,7 +186,14 @@ class Stack:
             args += ["-v", f"{self.config}:/config/config.yaml:ro", "-e", "CONFIG_FILE_PATH=/config/config.yaml"]
         for name, value in self.extra_env.items():
             args += ["-e", f"{name}={value}"]
-        self.gateway = self._run("gw", args, self.command, env={"LITELLM_MASTER_KEY": self.master_key})
+        command = self.command or ["--host", "0.0.0.0", "--port", "4000", "--loop", "asyncio"]
+        if self.witness:
+            args += ["--entrypoint", PYTHON]
+            command = ["-c", WITNESS, *command]
+        self.gateway = self._run("gw", args, command, env={"LITELLM_MASTER_KEY": self.master_key})
+        if not self.expect_ready:
+            wait_for(lambda: self.gateway_call("GET", "/health/readiness")["status"] != -1, 240, "the gateway to answer")
+            return
         wait_for(self._gateway_ready_or_dead, 240, "the gateway to start")
         if READY_LINE not in self.logs():
             raise RuntimeError("the gateway stopped during start-up:\n" + self.logs()[-4000:])
@@ -246,6 +278,10 @@ class Stack:
         code = f"import socket\ntry:\n    socket.getaddrinfo({CANARY!r}, 80)\nexcept OSError:\n    pass\n"
         docker("exec", self.gateway, PYTHON, "-c", code, check=False)
         wait_for(lambda: CANARY in self.dns_queries(), 30, "the canary lookup to reach the name-server logger")
+
+    def witness_lines(self) -> list[str]:
+        """The test's own record of every socket event (WITNESS)."""
+        return [l.split("comptech-witness: ", 1)[1] for l in self.logs().splitlines() if "comptech-witness: " in l]
 
     def egress_lines(self) -> list[str]:
         """The gateway's own connection record (gateway/comptech/egress.py, COMPTECH_GW_EGRESS_LOG=all)."""

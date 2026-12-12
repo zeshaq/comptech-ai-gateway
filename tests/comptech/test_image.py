@@ -51,8 +51,10 @@ KNOWN_SHORT_ENTERPRISE_FILES = {
     "enterprise/litellm_enterprise/proxy/common_utils/__init__.py",
 }
 
-# A start-up environment the guard accepts, apart from the master key (passed by name).
-GOOD_ENV = {"COMPTECH_GW_MODEL_API_BASE": "http://stub:8000/v1", "COMPTECH_GW_MODEL_API_KEY": "none"}
+# A start-up environment the guard accepts with no network, apart from the master key (passed by
+# name). The model address is a literal, so nothing needs resolving and each refusal below is
+# caused by the one change it makes, not by a name that cannot resolve.
+GOOD_ENV = {"COMPTECH_GW_MODEL_API_BASE": "http://10.247.0.2:8000/v1", "COMPTECH_GW_MODEL_API_KEY": "none"}
 TEST_KEY = "k" * 40
 
 
@@ -83,7 +85,7 @@ def start_and_expect_refusal(env: dict[str, str | None], extra_args: list[str] |
 
 @pytest.fixture(scope="module")
 def stack():
-    with Stack(IMAGE) as s:
+    with Stack(IMAGE, witness=True) as s:
         yield s
 
 
@@ -118,12 +120,14 @@ def test_unneeded_contents_absent():
         "print(json.dumps({\n"
         "  'psycopg': importlib.util.find_spec('psycopg') is not None,\n"
         "  'pyroscope': importlib.util.find_spec('pyroscope') is not None,\n"
+        "  'uvloop': importlib.util.find_spec('uvloop') is not None,\n"
+        "  'granian': importlib.util.find_spec('granian') is not None,\n"
         "  'sample_settings': glob.glob('/app/litellm/proxy/*.yaml') + glob.glob('/app/litellm/proxy/example_config_yaml'),\n"
         "  'screens': os.path.exists('/app/litellm/proxy/_experimental/out'),\n"
         "}))\n"
     )
     found = json.loads(python_in_image("-c", code).strip().splitlines()[-1])
-    assert found == {"psycopg": False, "pyroscope": False, "sample_settings": [], "screens": False}
+    assert found == {"psycopg": False, "pyroscope": False, "uvloop": False, "granian": False, "sample_settings": [], "screens": False}
 
 
 def test_image_packages_match_committed_list():
@@ -147,24 +151,30 @@ def test_premium_is_false(stack):
         ({"LITELLM_OFFLINE_MODE": "1"}, 'LITELLM_OFFLINE_MODE must be exactly "true"'),
         ({"LITELLM_MODE": "DEV"}, 'LITELLM_MODE must be exactly "PRODUCTION"'),
         ({"LITELLM_WORKER_STARTUP_HOOKS": "x:y"}, "LITELLM_WORKER_STARTUP_HOOKS is set"),
-        ({"COMPTECH_GW_MODEL_API_BASE": "https://api.openai.com/v1"}, "not on the local network"),
+        ({"COMPTECH_GW_MODEL_API_BASE": "https://api.openai.com/v1"}, "its host name is not a local one"),
         ({"HTTPS_PROXY": "http://proxy.internal:3128"}, "HTTPS_PROXY is set"),
         ({"DATABASE_URL": "postgresql://db.internal/x"}, "DATABASE_URL is set"),
         ({"REDIS_HOST": "10.9.0.1", "REDIS_PORT": "6379"}, "REDIS_HOST is set"),
         ({"LITELLM_ENABLE_PYROSCOPE": "true", "PYROSCOPE_SERVER_ADDRESS": "http://p.internal"}, "LITELLM_ENABLE_PYROSCOPE is set"),
         ({"DATABASE_HOST": "db.internal", "IAM_TOKEN_DB_AUTH": "true"}, "IAM_TOKEN_DB_AUTH is set"),
         ({"ACTIONS_ID_TOKEN_REQUEST_URL": "http://x.internal"}, "ACTIONS_ID_TOKEN_REQUEST_URL is set"),
-        ({"COMPTECH_GW_MODEL_API_BASE": "http://api\u3002openai\u3002com/v1"}, "not on the local network"),
-        ({"COMPTECH_GW_MODEL_API_BASE": "http://0xA9FEA9FE/v1"}, "not on the local network"),
-        ({"COMPTECH_GW_MODEL_API_BASE": "http://metadata.google.internal/v1"}, "not on the local network"),
-        ({"COMPTECH_GW_MODEL_API_BASE": "http://ws:8000/v1"}, "not on the local network"),
+        ({"COMPTECH_GW_MODEL_API_BASE": "http://api\u3002openai\u3002com/v1"}, "characters other than ASCII"),
+        ({"COMPTECH_GW_MODEL_API_BASE": "http://0xA9FEA9FE/v1"}, "its host name is a number"),
+        ({"COMPTECH_GW_MODEL_API_BASE": "http://metadata.google.internal/v1"}, "cloud metadata address"),
+        ({"COMPTECH_GW_MODEL_API_BASE": "http://ws:8000/v1"}, "'ws' does not resolve"),
+        ({"COMPTECH_GW_MODEL_API_BASE": "http://169.254.169.254/v1"}, "not in a private address range"),
+        ({"LITELLM_MASTER_KEY": "oidc/google/" + "x" * 40}, "LITELLM_MASTER_KEY holds a reference"),
         ({"COMPTECH_GW_MODEL_API_KEY": "os.environ/oidc/google/x"}, "holds a reference"),
         ({"COMPTECH_GW_MODEL_API_KEY": TEST_KEY}, "would send the master key"),
+        ({"COMPTECH_GW_MODEL_API_KEY": "Bearer " + TEST_KEY}, "would send the master key"),
         ({"PYTHONPATH": "/evil:/app"}, "PYTHONPATH must be '/app'"),
     ],
 )
 def test_guard_refuses_in_image(env, message):
-    assert message in start_and_expect_refusal(env)
+    stderr = start_and_expect_refusal(env)
+    assert message in stderr
+    # Only the change under test is refused: the good model address is a literal.
+    assert "does not resolve" not in stderr or "does not resolve" in message, stderr
 
 
 @pytest.mark.parametrize(
@@ -333,26 +343,35 @@ def test_serves_offline(stack):
     assert not any(h.startswith(("x-litellm", "llm_provider")) for h in answer["headers"]), answer["headers"]
 
 
-def test_redirect_not_followed(stack):
-    """A model server that answers 307 must not make the gateway re-send the prompt elsewhere."""
-    body = {**CHAT, "messages": [{"role": "user", "content": "comptech-redirect-please"}]}
+@pytest.mark.parametrize("word", ["comptech-redirect-public", "comptech-redirect-private"])
+@pytest.mark.parametrize("stream", [False, True])
+def test_redirect_not_followed(stack, word, stream):
+    """A model server that answers 307 must not make the gateway re-send the prompt elsewhere,
+    to a public address or to another private one."""
+    body = {**CHAT, "stream": stream, "messages": [{"role": "user", "content": word}]}
     answer = stack.gateway_call("POST", "/v1/chat/completions", body)
-    assert answer["status"] != 200, answer
-    assert not any("203.0.113.9" in line for line in stack.egress_lines())
+    assert 400 <= answer["status"] < 600, answer  # the gateway answered, with an error
+    assert "comptech-redirect-was-followed" not in answer["body"]
+    assert not any("203.0.113.9" in line for line in stack.witness_lines())
 
 
 def test_no_outbound_attempts(stack):
-    """Every call above ran on this gateway. Two independent records must show nothing but the stub:
-    the name server the gateway asks for outside names, and the gateway's own connection check,
-    which logs every connection and datagram (COMPTECH_GW_EGRESS_LOG=all). The canary lookup at
-    the end proves the name-server record works."""
+    """Every call above ran on this gateway. Three records must show nothing but the stub:
+    the name server the gateway asks for outside names; the test's own audit hook (WITNESS),
+    added before uvicorn and the gateway loaded; and the gateway's own connection check. The
+    canary lookup at the end proves the name-server record works."""
     stack.gateway_call("POST", "/v1/chat/completions", CHAT)
     stack.send_canary()
     assert set(stack.dns_queries()) == {CANARY}  # asked once per address family
-    stub = f"allowed connect '{stack.stub_ip()}' 8000"
-    lines = stack.egress_lines()
-    assert stub in lines, "the connection record did not show the call to the stub"
-    assert [line for line in lines if line != stub] == []
+    stub_ip = stack.stub_ip()
+    witnessed = stack.witness_lines()
+    sends = [l for l in witnessed if l.startswith(("socket.connect ", "socket.sendto ", "socket.sendmsg "))]
+    lookups = [l for l in witnessed if l.startswith(("socket.getaddrinfo ", "socket.gethostbyname ", "socket.gethostbyaddr "))]
+    assert any(f"('{stub_ip}', 8000)" in l for l in sends), "the witness did not see the call to the stub"
+    assert [l for l in sends if f"('{stub_ip}', 8000)" not in l and "family=1 " not in l + " "] == []
+    assert all(l.split(" ")[1] in ("'stub'", "'0.0.0.0'", f"'{stub_ip}'") for l in lookups), lookups
+    egress = stack.egress_lines()
+    assert [l for l in egress if l != f"allowed connect '{stub_ip}' 8000"] == []
 
 
 def test_connection_check_refuses_outside_addresses_in_image():
@@ -373,26 +392,42 @@ def test_connection_check_refuses_outside_addresses_in_image():
         "        out[address[0]] = 'other: ' + str(e)\n"
         "    s.close()\n"
         "u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
-        "try:\n"
-        "    u.sendto(b'x', ('8.8.8.8', 53))\n"
-        "    out['sendto'] = 'sent'\n"
-        "except PermissionError:\n"
-        "    out['sendto'] = 'refused'\n"
+        "for name, send in [('sendto', lambda: u.sendto(b'x', ('8.8.8.8', 53))),\n"
+        "                   ('sendmsg', lambda: u.sendmsg([b'x'], [], 0, ('8.8.8.8', 53))),\n"
+        "                   ('lookup', lambda: socket.getaddrinfo('secret-data.example.com', 80)),\n"
+        "                   ('v4 zone', lambda: socket.socket().connect(('10.0.0.1%x', 80)))]:\n"
+        "    try:\n"
+        "        send()\n"
+        "        out[name] = 'sent'\n"
+        "    except PermissionError:\n"
+        "        out[name] = 'refused'\n"
+        "    except OSError as e:\n"
+        "        out[name] = 'other: ' + str(e)\n"
         "print(json.dumps(out))\n"
     )
     found = json.loads(python_in_image("-c", code).strip().splitlines()[-1])
     # Python looks a name up before the audit event, so with no network the name fails there;
     # if it had resolved, the hook would refuse it as a name. Either way nothing connects.
-    name_result = found.pop("api.openai.com")
-    assert name_result == "refused" or "name resolution" in name_result or "not known" in name_result, name_result
+    for key in ("api.openai.com", "v4 zone"):
+        result = found.pop(key)
+        assert result == "refused" or "name resolution" in result or "not known" in result, (key, result)
     assert set(found.values()) == {"refused"}, found
 
 
+def test_nothing_served_without_start_up_checks():
+    """With uvicorn's lifespan off, the start-up checks never run, so nothing may be served."""
+    with Stack(IMAGE, command=["--host", "0.0.0.0", "--port", "4000", "--loop", "asyncio", "--lifespan", "off"],
+               expect_ready=False) as s:
+        answers = s.probe_many([s.gateway_request("GET", "/health/readiness"), s.gateway_request("POST", "/v1/chat/completions", CHAT)])
+    assert [a["status"] for a in answers] == [503, 503], answers
+
+
 def test_other_event_loops_refused():
+    # uvloop is not in the image, so uvicorn itself cannot start on it; "auto" falls back to asyncio.
     with pytest.raises(RuntimeError) as stopped:
         with Stack(IMAGE, command=["--host", "0.0.0.0", "--port", "4000", "--loop", "uvloop"]):
             pass
-    assert "Run it with --loop asyncio" in str(stopped.value)
+    assert "uvloop" in str(stopped.value)
 
 
 def test_offline_settings_baked():

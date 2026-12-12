@@ -249,14 +249,14 @@ def test_jwt_switch_refused_because_litellm_gates_it():
     [
         "REDIS_HOST", "REDIS_URL", "DATABASE_HOST", "IAM_TOKEN_DB_AUTH", "AZURE_POSTGRESQL_AUTH",
         "LITELLM_ENABLE_PYROSCOPE", "PYROSCOPE_SERVER_ADDRESS", "USE_DDTRACE", "USE_DDPROFILER", "USE_LITELLM_PROXY",
-        "ACTIONS_ID_TOKEN_REQUEST_URL", "OPENAI_API_KEY", "LANGSMITH_API_KEY", "SERVER_ROOT_PATHS", "KUBERNETES_SERVICE_HOST",
+        "ACTIONS_ID_TOKEN_REQUEST_URL", "OPENAI_API_KEY", "LANGSMITH_API_KEY", "SERVER_ROOT_PATHS", "KUBERNETES_ANYTHING_ELSE",
     ],
 )
 def test_environment_outside_the_allow_list_refused(name):
     assert has(guard.check_environment(good_env(**{name: "x"})), name)
 
 
-@pytest.mark.parametrize("name", ["HOSTNAME", "TZ", "LC_CTYPE", "TERM", "COMPTECH_GW_ANYTHING"])
+@pytest.mark.parametrize("name", ["HOSTNAME", "TZ", "LC_CTYPE", "TERM", "COMPTECH_GW_ANYTHING", "KUBERNETES_SERVICE_HOST", "KUBERNETES_PORT_443_TCP_ADDR"])
 def test_environment_allow_list(name):
     assert guard.check_environment(good_env(**{name: "x"})) == []
 
@@ -272,11 +272,16 @@ def test_own_environment_values_must_not_be_references(value):
     assert has(guard.check_environment(good_env(COMPTECH_GW_MODEL_API_KEY=value)), "holds a reference")
 
 
-def test_model_api_key_must_not_be_the_master_key():
+@pytest.mark.parametrize("value", [GOOD_KEY, "Bearer " + GOOD_KEY, GOOD_KEY + "x"])
+def test_model_api_key_must_not_hold_the_master_key(value):
     settings = good_settings()
     settings["model_list"][0]["litellm_params"]["api_key"] = "os.environ/COMPTECH_GW_MODEL_API_KEY"
-    problems = guard.check_settings(settings, good_env(COMPTECH_GW_MODEL_API_KEY=GOOD_KEY))
+    problems = guard.check_settings(settings, good_env(COMPTECH_GW_MODEL_API_KEY=value))
     assert has(problems, "master key")
+
+
+def test_master_key_must_not_be_a_reference():
+    assert has(guard.check_environment(good_env(LITELLM_MASTER_KEY="oidc/google/" + "x" * 40)), "holds a reference")
 
 
 def test_model_host_names_are_judged_by_what_they_resolve_to():
@@ -322,7 +327,7 @@ def test_environment_references_anywhere_must_be_our_own_names():
     [
         ("timeout", "os.environ/oidc/x"), ("timeout", "30"), ("max_retries", True), ("stream_timeout", -1),
         ("timeout", float("inf")), ("timeout", float("nan")), ("max_retries", 1_000_000_000), ("max_retries", 2.5),
-        ("timeout", 3601),
+        ("timeout", 3601), ("timeout", 10**400), ("max_retries", 10**400), ("stream_timeout", -10**400),
     ],
 )
 def test_timing_settings_must_be_numbers(key, value):

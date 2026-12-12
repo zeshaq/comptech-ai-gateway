@@ -12,7 +12,9 @@ What stays out: ``litellm-enterprise`` (BerriAI's commercial licence), the
 workspace members, LiteLLM itself (the image uses its source), the Postgres
 drivers ``psycopg`` and ``psycopg-binary`` (LGPL-3.0; no database is used yet),
 the profiler ``pyroscope-io`` (it sends data to an outside server when switched
-on), and the rest of the ``extra_proxy`` extra.
+on), ``uvloop`` and ``granian`` (not used: uvicorn runs on Python's own event
+loop so the connection check sees every connection), and the rest of the
+``extra_proxy`` extra.
 
 ``soundfile`` stays, though its wheel bundles libsndfile (LGPL-2.1): LiteLLM
 imports it at start-up (litellm/proxy/pass_through_endpoints/
@@ -37,6 +39,9 @@ COMMON = [
     "--no-emit-package", "psycopg", "--no-emit-package", "psycopg-binary",
     # A profiler that sends data to an outside server when switched on (LITELLM_ENABLE_PYROSCOPE).
     "--no-emit-package", "pyroscope-io",
+    # Faster event loop and server. uvloop opens connections out of sight of the connection check
+    # (egress.py), and granian is not used: the image runs uvicorn on Python's own loop.
+    "--no-emit-package", "uvloop", "--no-emit-package", "granian",
 ]
 
 

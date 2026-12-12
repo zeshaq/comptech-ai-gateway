@@ -247,5 +247,21 @@ Tests: 424 pass. Pushed as `d5250be5b6`.
 | 8 | Tests that could pass with the property broken. | The key test uses a `receive` that fails if called; the nesting limit is tested at 32 and 33; address tests assert the reason; the redirect case is tested. |
 | nits | `http://[10.0.0.1]/` crashed the guard; `.inf`, `.nan` and huge retry counts passed; the plan listed a removed test. | A plain sentence instead; timing settings are bounded (up to 3,600 seconds, up to 10 retries); the test table is corrected. |
 
-Tests: 503 pass.
+Tests: 503 pass. Pushed as `10c7d298a3`.
+
+### Fifth Fable review at `xhigh` (12 December 2026) and what was done
+
+The review found no way for a caller or the model server to make the gateway reach an outside address. It found gaps in the connection check itself and in some tests:
+
+| # | Finding | Fix |
+|---|---|---|
+| 1 | `socket.sendmsg` with an address was not judged (UDP, and TCP fast open). | `sendmsg` is judged; sockets other than internet and unix sockets are refused. |
+| 2 | Five guard image tests passed for the wrong reason: the "good" address could not resolve with no network. | The good address is a literal; each case asserts its own reason and that nothing else was refused. |
+| 3 | Name lookups were not judged; on this server containers ask public name servers for names Docker cannot answer. | `getaddrinfo`, `gethostbyname` and `gethostbyaddr` are refused unless the name is an address or a model host the guard approved. |
+| 4 | With `--lifespan off` the start-up checks never ran and the probes said "healthy". | The request filter answers 503 until the start-up checks have passed. `uvloop` and `granian` are left out of the image. |
+| 5 | The outbound test read the connection check's own log. | The shared test gateway now starts under the test's own audit hook (a witness added before uvicorn loads); the test reads that. |
+| 6 | Redirects: httpx2 and requests were not covered; the redirect test accepted a failed probe and tried only a public target. | Redirects are off in httpx, httpx2 and requests; the test tries a public and a private target, streamed and not, and requires an error answer from the gateway. |
+| nits | A huge timeout crashed the guard; a model key holding the master key with a prefix passed; `LITELLM_MASTER_KEY=oidc/...`; IPv4 with a `%` zone; four callback lists unchecked; trailing dots; Kubernetes' fixed variables. | Bounds checked first; any key containing the master key refused; the master key may not be a reference; zone ids only for IPv6; the lists added; names resolved as LiteLLM asks for them; the eight fixed `KUBERNETES_*` names allowed. |
+
+Tests: 527 pass.
 

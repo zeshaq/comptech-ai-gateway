@@ -34,7 +34,8 @@ ALLOWED_LOADED_GENERAL_SETTINGS: frozenset[str] = frozenset({"master_key"})
 
 CALLBACK_LISTS = (
     "callbacks", "input_callback", "success_callback", "failure_callback", "service_callback",
-    "_async_success_callback", "_async_failure_callback",
+    "_async_success_callback", "_async_failure_callback", "_async_input_callback", "audit_log_callbacks",
+    "pre_call_rules", "post_call_rules",
 )
 
 
@@ -59,7 +60,8 @@ def _api_key_problem(value: object, environ: Mapping[str, str]) -> str | None:
         return None
     if value.lower().startswith(("os.environ/", "oidc/")):
         return "it is another reference, which LiteLLM would resolve again"
-    if value == environ.get(guard.MASTER_KEY_ENV):
+    master = environ.get(guard.MASTER_KEY_ENV)
+    if master and master in value:
         return "it is the master key, which must never leave the gateway"
     return None
 

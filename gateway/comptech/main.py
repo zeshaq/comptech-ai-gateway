@@ -74,6 +74,7 @@ async def _comptech_lifespan(
             flush=True,
         )
         print("comptech-gateway: callbacks=" + json.dumps(sorted(callback_classes(litellm))), flush=True)
+        app.ready = True
         yield state if state is not None else {}
 
 

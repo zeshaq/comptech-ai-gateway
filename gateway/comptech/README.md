@@ -122,7 +122,9 @@ Each platform names its own record keeper in the sign-in file:
 - If the keeper cannot take the record before a call, the call is refused with 503 and its limits are given back (unless `on_keeper_failure: allow`). If final records cannot be written for 60 seconds (or 1,000 or 50 MB wait), that platform's calls are refused until they are written; other platforms and the health probes are not affected.
 - Calls refused after sign-in, and events (limit refusals, calls with no count), go to the same keeper. Each entry has a unique id (`<start-up id>-<number>`), sent to an HTTP keeper as `Idempotency-Key`: the keeper must store an id once. Each start and shutdown is noted.
 - **Fingerprints** are keyed hashes (version 1, defined in `fingerprint.py`): the same text gives the same fingerprint, but the text cannot be read back. To match a text later: `python -m gateway.comptech.fingerprint --key-env COMPTECH_GW_RECORD_KEY_PLATFORM_A --key-id k1 --application report-writer --field prompt --kind chat < body.json`.
-- The file keeper writes one JSON line per entry, flushed to disk, mode 0600, and reopens the file if it was rotated. Mount a `comptech-gw-` volume at `/records`.
+- The file keeper writes one JSON line per entry, flushed to disk, mode 0600, and reopens the file if it was rotated. Mount a `comptech-gw-` volume at `/records`: the gateway refuses to start without one.
+- Stopping: calls still running 20 seconds after a stop get a `gateway_stopped` final record; give the container platform a stop grace period of at least 40 seconds (`docker stop -t 40`, or `terminationGracePeriodSeconds: 40`).
+- LiteLLM's and uvicorn's warnings and errors are logged without their text (it can quote prompts or addresses): only where they happened.
 
 ## Test
 

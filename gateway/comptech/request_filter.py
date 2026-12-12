@@ -265,7 +265,9 @@ class RequestFilter:
         except _Refusal as refusal:
             for caller, second in counted:  # a refused call is not counted as a request
                 self.limiter.forget_request(caller, second)
-            if self.ledger is not None and refusal.identity is not None and refusal.status not in (401, 403, 503):
+            # Every refusal after sign-in is recorded (folded), the keeper's own gate included: its count is
+            # written once the keeper is back.
+            if self.ledger is not None and refusal.identity is not None and refusal.status not in (401, 403):
                 self.ledger.refused(refusal.identity.name, refusal.reason or _REASONS.get(refusal.status, "refused"),
                                     refusal.status)
             # Sign-in refusals log themselves; limit refusals are events (limits.py).

@@ -201,7 +201,7 @@ class Stack:
         self.signin_dir = make_signin_dir(self.signin_mode, limits=self.limits, record_mode=self.record_mode,
                                           keep_text=self.keep_text)
         self.records_dir = Path(tempfile.mkdtemp(prefix="comptech-gw-test-records-"))
-        self.records_dir.chmod(0o777)
+        self.records_dir.chmod(0o733)  # the gateway's user can write; listing is not needed
         self.networks.append(create_internal_network(f"{self.prefix}-net"))
         self.stub = self._run(
             "stub",
@@ -279,7 +279,7 @@ class Stack:
         if self.signin_dir is not None:
             shutil.rmtree(self.signin_dir, ignore_errors=True)
         if self.records_dir is not None:
-            self.records_dir.chmod(0o777)
+            self.records_dir.chmod(0o733)
             shutil.rmtree(self.records_dir, ignore_errors=True)
         if failures:
             raise RuntimeError("clean-up left things behind: " + "; ".join(failures))
@@ -368,7 +368,8 @@ class Stack:
         return json.loads(self.probe("GET", "http://127.0.0.1:8000/seen")["body"])
 
     def stub_control(self, setting: str) -> None:
-        """Change the stub: "hang-jwks"/"serve-jwks" for /jwks; "fail-chat"/"slow-chat"/"serve-chat" for model calls."""
+        """Change the stub: "hang-jwks"/"serve-jwks" for /jwks; "fail-chat"/"slow-chat"/"echo-fail-chat"/"serve-chat" for model calls;
+        "records-flaky"/"records-steady" for the stub's HTTP record keeper."""
         assert self.probe("POST", f"http://127.0.0.1:8000/control/{setting}", {})["status"] == 200
 
     def wait_until_serving(self) -> None:

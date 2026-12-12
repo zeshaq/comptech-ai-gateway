@@ -470,7 +470,42 @@ def check_signin_file(path: str, resolve=None, environ: Mapping[str, str] | None
             except (OSError, ValueError) as e:
                 problems.append(f"The issuer {entry['label']!r}: its key file is refused: {e}")
         problems += _record_environment_problems(entry, environ)
+    problems += _record_values_differ(data["issuers"], environ)
     return problems
+
+
+def _normal_url(url: str) -> str:
+    parts = urllib.parse.urlsplit(url)
+    return f"{parts.scheme.lower()}://{(parts.hostname or '').rstrip('.').lower()}:{parts.port or ''}{parts.path.rstrip('/')}"
+
+
+def _record_values_differ(issuers: list, environ: Mapping[str, str] | None) -> list[str]:
+    """The same key, token, file or keeper on two platforms would let one platform's records meet the other's."""
+    seen: dict[str, dict[str, str]] = {"file": {}, "url": {}, "key": {}, "token": {}}
+    problems = []
+    for entry in issuers:
+        record, label = entry["record"], entry["label"]
+        values = {
+            "file": os.path.normpath(record["file"]) if "file" in record else None,
+            "url": _normal_url(record["url"]) if "url" in record else None,
+            "key": environ.get(record["key_env"]) if environ is not None else None,
+            "token": environ.get(record["token_env"]) if environ is not None and "token_env" in record else None,
+        }
+        for kind, value in values.items():
+            if not value:
+                continue
+            if value in seen[kind]:
+                problems.append(f"The platforms {seen[kind][value]!r} and {label!r} share a record {kind}: each needs its own.")
+            seen[kind][value] = label
+    return problems
+
+
+def _separate_volume(folder: str) -> bool:
+    """True when folder is on its own mounted volume, not the container's own disk."""
+    try:
+        return os.stat(folder).st_dev != os.stat("/").st_dev
+    except OSError:
+        return False
 
 
 def _record_environment_problems(entry: Mapping, environ: Mapping[str, str] | None) -> list[str]:
@@ -493,6 +528,8 @@ def _record_environment_problems(entry: Mapping, environ: Mapping[str, str] | No
         folder = os.path.dirname(record["file"])
         if not os.path.isdir(folder) or not os.access(folder, os.W_OK):
             problems.append(f"The issuer {label!r}: the record folder {folder} is missing or cannot be written. Mount a volume there.")
+        elif not _separate_volume(folder):
+            problems.append(f"The issuer {label!r}: no volume is mounted at {folder}: records would be lost with the container.")
     if "ca_file" in record:
         try:
             ssl.create_default_context(cafile=record["ca_file"])

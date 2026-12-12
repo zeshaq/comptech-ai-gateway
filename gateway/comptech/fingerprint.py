@@ -8,8 +8,9 @@ Definition (docs/comptech/plan-step-4.md):
   separators "," and ":", every non-ASCII character escaped).
 - Prompt content: chat: messages, plus tools, tool_choice, response_format when present;
   completions: prompt and suffix; embeddings: input.
-- Answer content: the choices LiteLLM assembled: for chat each choice's content and tool_calls,
-  for completions each choice's text. Embeddings have no answer fingerprint.
+- Answer content: the choices LiteLLM assembled: for chat each choice's content, reasoning_content
+  and tool_calls; for completions each choice's text (LiteLLM records a streamed completion in chat
+  shape, so its message content is used when there is no text). Embeddings have no answer fingerprint.
 - Written as "hmac-sha256:<key id>:<hex>".
 
 Offline use, to match a text later:
@@ -62,11 +63,13 @@ def answer_content(kind: str, response: object) -> list | None:
     for choice in choices:
         if not isinstance(choice, dict):
             continue
+        message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
         if kind == "completion":
-            out.append({"text": choice.get("text")})
+            text = choice.get("text")
+            out.append({"text": text if text is not None else message.get("content")})
         else:
-            message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
-            out.append({"content": message.get("content"), "tool_calls": message.get("tool_calls")})
+            out.append({"content": message.get("content"), "reasoning_content": message.get("reasoning_content"),
+                        "tool_calls": message.get("tool_calls")})
     return out
 
 

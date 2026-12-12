@@ -29,10 +29,13 @@ class UsageRecorder(CustomLogger):
             self.limiter.report(rid, tokens)
             if self.ledger is not None:
                 record = kwargs.get("standard_logging_object") or {}
-                # Cost from LiteLLM's own value, which is None when unknown (its record turns that into 0.0).
+                # Cost from LiteLLM's own value; 0.0 (any local model) is recorded as unknown (null).
                 self.ledger.note_report(rid, record, kwargs.get("response_cost"))
-        except Exception:
-            pass  # a report that cannot be read leaves the reservation at its estimate
+        except Exception as e:  # a report that cannot be read leaves the reservation at its estimate
+            try:
+                print(f"comptech-gateway: a usage report could not be read ({type(e).__name__})", flush=True)
+            except Exception:
+                pass
 
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
         self._record(kwargs)

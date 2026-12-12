@@ -33,6 +33,7 @@ GATE_MAX_ENTRIES: Final = 1000
 GATE_MAX_BYTES: Final = 50 * 1024 * 1024
 REPORT_WAIT_SECONDS: Final = 30.0
 RETRY_SECONDS: Final = 3.0
+WRITE_AHEAD_SECONDS: Final = 5.0  # one deadline for a write-ahead record, from the moment it is sent
 BATCH: Final = 100
 HTTP_TIMEOUT_SECONDS: Final = 5.0
 SHUTDOWN_DRAIN_SECONDS: Final = 10.0
@@ -44,7 +45,7 @@ CALL_KEYS: Final = frozenset(
         "entry", "id", "phase", "call", "platform", "caller", "model", "model_kind", "kind", "started", "ended",
         "duration_ms", "outcome", "status", "prompt_tokens", "completion_tokens", "total_tokens", "cost",
         "prompt_fingerprint", "answer_fingerprint", "fingerprint_key_id", "litellm_named_caller", "reason",
-        "prompt_text", "answer_text", "folded", "start_up_id",
+        "prompt_text", "answer_text", "folded", "start_up_id", "litellm_prompt_matches",
     }
 )
 
@@ -69,8 +70,11 @@ class FileKeeper:
     """Appends one JSON line per entry, flushed to disk before a write counts. Runs off the event loop."""
 
     def __init__(self, path: str) -> None:
+        import threading
+
         self.path = path
         self._fd: int | None = None
+        self._thread_lock = threading.Lock()  # one write at a time, even if a waiting call gave up
 
     def _open(self) -> int:
         # O_NONBLOCK: opening a FIFO (or other special file) for writing must fail, never wait.
@@ -79,6 +83,7 @@ class FileKeeper:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             os.close(fd)
             raise KeeperError("the record file is not a regular file")
+        os.fchmod(fd, 0o600)  # also for a file that was there before
         return fd
 
     def _fd_current(self) -> int:
@@ -97,12 +102,21 @@ class FileKeeper:
         return self._fd
 
     def _write_sync(self, lines: bytes) -> None:
-        fd = self._fd_current()
-        view = memoryview(lines)
-        while view:
-            written = os.write(fd, view)
-            view = view[written:]
-        os.fsync(fd)
+        with self._thread_lock:
+            fd = self._fd_current()
+            size = os.fstat(fd).st_size
+            try:
+                view = memoryview(lines)
+                while view:
+                    written = os.write(fd, view)
+                    view = view[written:]
+                os.fsync(fd)
+            except OSError:
+                try:  # a write that failed part-way (a full disk) must not leave half a line
+                    os.ftruncate(fd, size)
+                except OSError:
+                    pass
+                raise
 
     async def write(self, entries: list[dict]) -> None:
         lines = b"".join(json.dumps(e, sort_keys=True, ensure_ascii=True).encode() + b"\n" for e in entries)
@@ -128,7 +142,7 @@ class HttpKeeper:
         verify: ssl.SSLContext | bool = ssl.create_default_context(cafile=ca_file) if ca_file else True
         self._client = httpx.AsyncClient(
             timeout=HTTP_TIMEOUT_SECONDS, follow_redirects=False, trust_env=False, verify=verify,
-            limits=httpx.Limits(max_connections=1, max_keepalive_connections=1),
+            limits=httpx.Limits(max_connections=4, max_keepalive_connections=4),
         )
 
     async def write(self, entries: list[dict]) -> None:
@@ -169,31 +183,40 @@ class PlatformRecords:
         self.clock = clock
         self.wall = wall
         self._number = 0
+        self._calls = 0
         self._queue: deque[_Waiting] = deque()
         self._bytes = 0
         self._dropped = 0
-        self._lock = asyncio.Lock()
         self._wake = asyncio.Event()
+        self._write_ahead_failed = False  # set by a failed write-ahead; cleared by any successful write
 
     def new_id(self) -> str:
+        """Unique across platforms and starts: the start-up id, this platform's label, a number per keeper."""
         self._number += 1
-        return f"{self.start_up_id}-{self._number}"
+        return f"{self.start_up_id}-{self.label}-{self._number}"
+
+    def new_call_number(self) -> int:
+        """Calls are numbered per platform, so no keeper learns another platform's volume."""
+        self._calls += 1
+        return self._calls
 
     def make(self, entry_kind: str, /, **values) -> dict:
-        entry = {"entry": entry_kind, "id": self.new_id(), "platform": self.label, "start_up_id": self.start_up_id}
         # Call records use a closed list of keys; notes and events are built by the gateway from known values.
-        entry.update({k: v for k, v in values.items() if entry_kind != "call" or k in CALL_KEYS})
+        entry = {k: v for k, v in values.items() if entry_kind != "call" or k in CALL_KEYS}
+        entry.update({"entry": entry_kind, "id": self.new_id(), "platform": self.label, "start_up_id": self.start_up_id})
         return entry
 
     # writing
-    async def write_now(self, entry: dict) -> bool:
-        """Write one entry before going on (the write-ahead record, notes). False when the keeper cannot take it."""
+    async def write_now(self, entry: dict, deadline: float | None = None) -> bool:
+        """Write one entry before going on (the write-ahead record, notes), within one deadline from now.
+        False when the keeper cannot take it in time; a failed write also closes this platform's gate."""
         try:
-            async with self._lock:
-                await self.keeper.write([entry])
+            await asyncio.wait_for(self.keeper.write([entry]), timeout=deadline or WRITE_AHEAD_SECONDS)
+            self._write_ahead_failed = False
             return True
-        except KeeperError as e:
-            _log(f"{self.label}: {e}")
+        except (KeeperError, TimeoutError) as e:
+            _log(f"{self.label}: {e if isinstance(e, KeeperError) else 'the record keeper did not answer in time'}")
+            self._write_ahead_failed = True
             return False
 
     def enqueue(self, entry: dict) -> None:
@@ -209,7 +232,11 @@ class PlatformRecords:
 
     def gate_closed(self) -> bool:
         """True while this platform's calls must be refused because its entries are not getting written."""
-        if not self.refuse or not self._queue:
+        if not self.refuse:
+            return False
+        if self._write_ahead_failed:
+            return True  # until a write succeeds again (the writer keeps trying)
+        if not self._queue:
             return False
         return (self.clock() - self._queue[0].since > GATE_MAX_AGE_SECONDS or len(self._queue) > GATE_MAX_ENTRIES
                 or self._bytes > GATE_MAX_BYTES)
@@ -217,8 +244,8 @@ class PlatformRecords:
     def waiting(self) -> int:
         return len(self._queue)
 
-    async def drain_once(self) -> bool:
-        """Write up to one batch. True when the queue is empty afterwards."""
+    async def drain_once(self) -> bool | None:
+        """Write up to one batch. True: the queue is empty; False: the keeper failed; None: more is waiting."""
         if self._dropped:
             self._queue.appendleft(_Waiting(self.make("event", type="records_dropped", count=self._dropped,
                                                        at=utc_text(self.wall())), self.clock(), 0))
@@ -227,14 +254,15 @@ class PlatformRecords:
             return True
         batch = [w for _, w in zip(range(BATCH), self._queue)]
         try:
-            async with self._lock:
-                await self.keeper.write([w.entry for w in batch])
-        except KeeperError as e:
-            _log(f"{self.label}: {e}; {len(self._queue)} entries waiting")
+            await asyncio.wait_for(self.keeper.write([w.entry for w in batch]), timeout=WRITE_AHEAD_SECONDS * 4)
+        except (KeeperError, TimeoutError) as e:
+            _log(f"{self.label}: {e if isinstance(e, KeeperError) else 'the record keeper did not answer in time'}; "
+                 f"{len(self._queue)} entries waiting")
             return False
+        self._write_ahead_failed = False  # the keeper takes writes again
         for _ in batch:
             self._bytes -= self._queue.popleft().size
-        return not self._queue
+        return True if not self._queue else None
 
     async def run(self) -> None:
         """Runs until cancelled: writes waiting entries, retrying every RETRY_SECONDS."""
@@ -245,17 +273,27 @@ class PlatformRecords:
                 pass
             self._wake.clear()
             try:
-                while not await self.drain_once():
-                    await asyncio.sleep(RETRY_SECONDS)
+                while True:
+                    result = await self.drain_once()
+                    if result is True:
+                        break
+                    if result is False:  # sleep only after a failure; more waiting is written at once
+                        await asyncio.sleep(RETRY_SECONDS)
+                if self._write_ahead_failed:  # a failed write-ahead with nothing queued: test the keeper
+                    await self._probe_keeper()
             except asyncio.CancelledError:
                 raise
             except Exception as e:
                 _log(f"{self.label}: writer round failed: {type(e).__name__}")
 
+    async def _probe_keeper(self) -> None:
+        """Reopen the gate once the keeper takes a small note again."""
+        await self.write_now(self.make("keeper_check", at=utc_text(self.wall())))
+
     async def drain(self, seconds: float) -> None:
         deadline = self.clock() + seconds
         while self._queue and self.clock() < deadline:
-            if not await self.drain_once():
+            if await self.drain_once() is False:
                 await asyncio.sleep(min(1.0, max(0.0, deadline - self.clock())))
 
 
@@ -270,6 +308,8 @@ class Call:
     started_wall: float
     started: float
     prompt_fingerprint: str
+    number: int = 0
+    messages_fingerprint: str | None = None  # of the chat messages alone, to compare with LiteLLM's record
     prompt_text: object = None
     status: int | None = None
     ended: float | None = None
@@ -281,6 +321,7 @@ class Call:
     answer_fingerprint: str | None = None
     answer_text: object = None
     named_caller: bool | None = None
+    prompt_matches: bool | None = None
     final_written: bool = False
 
 
@@ -327,9 +368,13 @@ class Ledger:
         content = fp.prompt_content(kind, body)
         call = Call(platform, caller, application, model, kind, self.wall(), self.clock(),
                     fp.fingerprint(platform.key, platform.key_id, application, "prompt", content),
-                    content if application in platform.keep_text else None)
+                    number=platform.new_call_number(),
+                    prompt_text=content if application in platform.keep_text else None)
+        if kind == "chat":
+            call.messages_fingerprint = fp.fingerprint(platform.key, platform.key_id, application, "messages",
+                                                       body.get("messages"))
         self._calls[rid] = call
-        entry = platform.make("call", phase="write_ahead", call=rid, caller=caller, model=model, model_kind="own",
+        entry = platform.make("call", phase="write_ahead", call=call.number, caller=caller, model=model, model_kind="own",
                               kind=kind, started=utc_text(call.started_wall), prompt_fingerprint=call.prompt_fingerprint,
                               fingerprint_key_id=platform.key_id)
         if call.prompt_text is not None:
@@ -362,7 +407,8 @@ class Ledger:
             value = record.get(key)
             if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
                 call.tokens[key] = call.tokens.get(key, 0) + value
-        if isinstance(response_cost, (int, float)) and not isinstance(response_cost, bool):
+        # LiteLLM gives 0.0 for a model with no price (every local model): that is "not known", so null.
+        if isinstance(response_cost, (int, float)) and not isinstance(response_cost, bool) and response_cost > 0:
             call.cost = (call.cost or 0.0) + float(response_cost)
         answer = fp.answer_content(call.kind, record.get("response"))
         if answer is not None:
@@ -372,6 +418,10 @@ class Ledger:
         metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
         named = metadata.get("user_api_key_alias")
         call.named_caller = named == call.caller
+        if call.messages_fingerprint is not None and isinstance(record.get("messages"), list):
+            # The messages LiteLLM recorded must be the ones the write-ahead record fingerprinted.
+            theirs = fp.fingerprint(call.platform.key, call.platform.key_id, call.application, "messages", record["messages"])
+            call.prompt_matches = theirs == call.messages_fingerprint
         if not call.named_caller:
             from gateway.comptech.events import emit_event
 
@@ -386,13 +436,13 @@ class Ledger:
         self._calls.pop(rid, None)
         ended = call.ended if call.ended is not None else self.clock()
         entry = call.platform.make(
-            "call", phase="final", call=rid, caller=call.caller, model=call.model, model_kind="own", kind=call.kind,
+            "call", phase="final", call=call.number, caller=call.caller, model=call.model, model_kind="own", kind=call.kind,
             started=utc_text(call.started_wall), duration_ms=int((ended - call.started) * 1000),
             outcome=outcome or outcome_of(call), status=call.status, cost=call.cost,
             prompt_tokens=call.tokens.get("prompt_tokens"), completion_tokens=call.tokens.get("completion_tokens"),
             total_tokens=call.tokens.get("total_tokens"), prompt_fingerprint=call.prompt_fingerprint,
             answer_fingerprint=call.answer_fingerprint, fingerprint_key_id=call.platform.key_id,
-            litellm_named_caller=call.named_caller,
+            litellm_named_caller=call.named_caller, litellm_prompt_matches=call.prompt_matches,
         )
         if reason:
             entry["reason"] = reason

@@ -441,6 +441,7 @@ def test_enforce_passes_with_shipped_settings(monkeypatch, tmp_path: Path):
     real_isdir, real_access = guard.os.path.isdir, guard.os.access
     monkeypatch.setattr(guard.os.path, "isdir", lambda p: p == "/records" or real_isdir(p))
     monkeypatch.setattr(guard.os, "access", lambda p, mode: p == "/records" or real_access(p, mode))
+    monkeypatch.setattr(guard, "_separate_volume", lambda folder: True)
     guard.enforce(good_env(CONFIG_FILE_PATH=str(SHIPPED), COMPTECH_GW_MODEL_API_KEY="none", COMPTECH_GW_SIGNIN_FILE=str(signin_file),
                            COMPTECH_GW_RECORD_KEY_PLATFORM_A="r" * 40))
 
@@ -520,3 +521,22 @@ def test_ca_file_must_hold_a_certificate(tmp_path: Path):
 def test_settings_file_beside_the_real_hook_gets_the_right_advice():
     real_dir = Path(guard.__file__).resolve().parents[2]  # the folder holding gateway/
     assert has(guard.check_hook_not_shadowed(str(real_dir / "config.yaml")), "Move the settings file")
+
+
+def test_record_values_must_differ_between_platforms(tmp_path: Path):
+    a = issuer_entry("platform-a", "https://idp-a.svc/r", str(tmp_path / "a.json"))
+    b = issuer_entry("platform-b", "https://idp-b.svc/r", str(tmp_path / "a.json"))
+    a["record"] = {"url": "https://records.svc/v1/entries", "token_env": "COMPTECH_GW_TOKEN_A", "key_env": "COMPTECH_GW_KEY_A", "key_id": "k1"}
+    b["record"] = {"url": "https://RECORDS.svc/v1/entries/", "token_env": "COMPTECH_GW_TOKEN_B", "key_env": "COMPTECH_GW_KEY_B", "key_id": "k1"}
+    env = {"COMPTECH_GW_TOKEN_A": "t" * 20, "COMPTECH_GW_TOKEN_B": "t" * 20, "COMPTECH_GW_KEY_A": "k" * 40, "COMPTECH_GW_KEY_B": "k" * 40}
+    problems = guard._record_values_differ([a, b], env)
+    assert {p.split("share a record ")[1].split(":")[0] for p in problems} == {"url", "key", "token"}
+
+
+def test_records_need_a_mounted_volume(monkeypatch):
+    entry = issuer_entry("platform-a", "https://idp.svc/r", "x")
+    monkeypatch.setattr(guard.os.path, "isdir", lambda p: True)
+    monkeypatch.setattr(guard.os, "access", lambda p, mode: True)
+    monkeypatch.setattr(guard, "_separate_volume", lambda folder: False)
+    env = {"COMPTECH_GW_RECORD_KEY_PLATFORM_A": "r" * 40}
+    assert has(guard._record_environment_problems(entry, env), "no volume is mounted")

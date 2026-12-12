@@ -72,7 +72,8 @@ def test_text_and_text_parts_differ():
 
 def test_answer_content():
     chat = {"choices": [{"message": {"content": "a", "tool_calls": None, "role": "assistant"}}, {"message": {"content": "b"}}]}
-    assert fp.answer_content("chat", chat) == [{"content": "a", "tool_calls": None}, {"content": "b", "tool_calls": None}]
+    assert fp.answer_content("chat", chat) == [{"content": "a", "reasoning_content": None, "tool_calls": None},
+                                               {"content": "b", "reasoning_content": None, "tool_calls": None}]
     assert fp.answer_content("completion", {"choices": [{"text": "x"}]}) == [{"text": "x"}]
     assert fp.answer_content("embedding", {"data": [{"embedding": [1.0]}]}) is None
     assert fp.answer_content("chat", None) is None
@@ -200,7 +201,7 @@ def test_http_keeper_down_is_a_keeper_error():
 # ----- one platform: ids, queue, gate -----
 def test_unique_ids_per_keeper():
     p = platform()
-    assert [p.new_id() for _ in range(3)] == ["start1-1", "start1-2", "start1-3"]
+    assert [p.new_id() for _ in range(3)] == ["start1-platform-a-1", "start1-platform-a-2", "start1-platform-a-3"]
 
 
 def test_call_entries_use_a_closed_key_list():
@@ -281,7 +282,7 @@ def test_keep_text_for_one_application_only():
     other = [e for e in a.keeper.entries if e.get("caller") == "platform-a/sql-helper"]
     assert all("prompt_text" in e for e in kept) and "answer_text" in kept[-1]
     assert not any("prompt_text" in e or "answer_text" in e for e in other)
-    assert kept[-1]["cost"] == 0.0
+    assert kept[-1]["cost"] is None  # LiteLLM's 0.0 for a model with no price means "not known"
 
 
 def test_final_waits_for_the_report_or_the_wait_time():
@@ -353,3 +354,80 @@ def test_events_go_to_their_platform_only():
     sink({"type": "limit_refused", "caller": "platform-b/report-writer"})
     sink({"type": "something", "caller": None})
     assert a.waiting() == 0 and b.waiting() == 1 and len(logged) == 2
+
+
+class HangingKeeper(MemoryKeeper):
+    async def write(self, entries):
+        await asyncio.sleep(3600)
+
+
+def test_write_ahead_has_a_deadline_and_a_failure_closes_the_gate():
+    p = PlatformRecords("platform-a", HangingKeeper(), KEY, "k1", frozenset(), True, "s", Clock())
+    assert run(p.write_now({"id": "1"}, deadline=0.05)) is False
+    assert p.gate_closed()  # a failed write-ahead closes the gate at once
+    p.keeper = MemoryKeeper()
+    assert run(p.write_now({"id": "2"}))
+    assert not p.gate_closed()
+
+
+def test_more_waiting_is_not_a_failure():
+    p = platform()
+    for i in range(records.BATCH + 1):
+        p.enqueue({"id": str(i)})
+    assert run(p.drain_once()) is None  # more waiting: the writer goes on at once
+    assert run(p.drain_once()) is True
+    p.keeper.down = True
+    p.enqueue({"id": "x"})
+    assert run(p.drain_once()) is False
+
+
+def test_call_numbers_are_per_platform():
+    ledger, a, b, _ = ledger_with()
+    run(ledger.start(1, "platform-a/report-writer", "m", "chat", CHAT))
+    run(ledger.start(2, "platform-b/report-writer", "m", "chat", CHAT))
+    run(ledger.start(3, "platform-a/report-writer", "m", "chat", CHAT))
+    assert [e["call"] for e in a.keeper.entries] == [1, 2] and [e["call"] for e in b.keeper.entries] == [1]
+    assert all("-platform-a-" in e["id"] for e in a.keeper.entries)
+
+
+def test_litellm_prompt_comparison():
+    ledger, a, _, _ = ledger_with()
+    run(ledger.start(1, "platform-a/report-writer", "m", "chat", CHAT))
+    ledger.note_report(1, report(), None)  # LiteLLM recorded the same messages
+    ledger.note_end(1, 200, False)
+    run(ledger.start(2, "platform-a/report-writer", "m", "chat", CHAT))
+    other = report()
+    other["messages"] = [{"role": "user", "content": "something else"}]
+    ledger.note_report(2, other, None)
+    ledger.note_end(2, 200, False)
+    run(a.drain_once())
+    finals = [e for e in a.keeper.entries if e.get("phase") == "final"]
+    assert [f["litellm_prompt_matches"] for f in finals] == [True, False]
+
+
+def test_streamed_completion_answers_use_the_message_content():
+    streamed = {"choices": [{"message": {"content": "abc"}, "text": None}]}
+    other = {"choices": [{"message": {"content": "xyz"}}]}
+    assert fp.answer_content("completion", streamed) == [{"text": "abc"}]
+    assert fp.fingerprint(KEY, "k1", "a", "answer", fp.answer_content("completion", streamed)) != \
+        fp.fingerprint(KEY, "k1", "a", "answer", fp.answer_content("completion", other))
+
+
+def test_a_failed_write_leaves_no_half_line(tmp_path, monkeypatch):
+    path = tmp_path / "a.jsonl"
+    keeper = FileKeeper(str(path))
+    run(keeper.write([{"id": "1"}]))
+    size = path.stat().st_size
+    real_write = os.write
+
+    def half_then_full(fd, data):
+        real_write(fd, bytes(data[: len(data) // 2]))
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(records.os, "write", half_then_full)
+    with pytest.raises(KeeperError):
+        run(keeper.write([{"id": "2", "pad": "x" * 100}]))
+    monkeypatch.setattr(records.os, "write", real_write)
+    assert path.stat().st_size == size
+    run(keeper.write([{"id": "3"}]))
+    assert [json.loads(l)["id"] for l in path.read_text().splitlines()] == ["1", "3"]

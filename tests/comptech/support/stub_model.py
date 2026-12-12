@@ -27,7 +27,9 @@ COUNTS_LOCK = threading.Lock()
 SEEN_AUTHORIZATION: list = []  # every Authorization header received on model calls
 JWKS_STATE = {"hang": False}  # the key set at /jwks is read from /signin/a.json
 RECORDS: dict = {}  # the stub's HTTP record keeper: entries by idempotency key, each stored once
-CHAT_STATE = {"fail": False, "slow": False}  # "fail-chat": model calls answer 500; "slow-chat": they wait 6 s
+RECORD_POSTS: dict = {}  # how many times each idempotency key was posted
+RECORDS_STATE = {"flaky": False}  # "records-flaky": the first POST of each entry answers 500
+CHAT_STATE = {"fail": False, "slow": False, "echo_fail": False}  # "fail-chat": model calls answer 500; "slow-chat": they wait 6 s
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -48,6 +50,9 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/records-api":
             with COUNTS_LOCK:
                 self._send(200, list(RECORDS.values()))
+        elif self.path == "/records-posts":
+            with COUNTS_LOCK:
+                self._send(200, dict(RECORD_POSTS))
         elif self.path == "/seen":
             with COUNTS_LOCK:
                 self._send(200, list(SEEN_AUTHORIZATION))
@@ -71,8 +76,15 @@ class Handler(BaseHTTPRequestHandler):
             if not (self.headers.get("authorization") or "").startswith("Bearer record-token-"):
                 self._send(401, {"error": "no token"})
                 return
+            key = self.headers.get("idempotency-key")
             with COUNTS_LOCK:
-                RECORDS.setdefault(self.headers.get("idempotency-key"), request)
+                RECORD_POSTS[key] = RECORD_POSTS.get(key, 0) + 1
+                first = RECORD_POSTS[key] == 1
+            if RECORDS_STATE["flaky"] and first:
+                self._send(500, {"error": "the stub keeper fails each entry once"})
+                return
+            with COUNTS_LOCK:
+                RECORDS.setdefault(key, request)
             self._send(201, {"ok": True})
             return
         with COUNTS_LOCK:
@@ -82,10 +94,17 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/control/"):
             if self.path in ("/control/hang-jwks", "/control/serve-jwks"):
                 JWKS_STATE["hang"] = self.path == "/control/hang-jwks"
-            if self.path in ("/control/fail-chat", "/control/slow-chat", "/control/serve-chat"):
+            if self.path in ("/control/fail-chat", "/control/slow-chat", "/control/echo-fail-chat", "/control/serve-chat"):
                 CHAT_STATE["fail"] = self.path == "/control/fail-chat"
                 CHAT_STATE["slow"] = self.path == "/control/slow-chat"
+                CHAT_STATE["echo_fail"] = self.path == "/control/echo-fail-chat"
+            if self.path in ("/control/records-flaky", "/control/records-steady"):
+                RECORDS_STATE["flaky"] = self.path == "/control/records-flaky"
             self._send(200, {"ok": True})
+            return
+        if CHAT_STATE["echo_fail"] and self.path.startswith("/v1/"):
+            # A model server whose error echoes the request, as validation errors do.
+            self._send(500, {"error": {"message": "bad request: " + json.dumps(request), "upstream": "http://stub:8000"}})
             return
         if CHAT_STATE["fail"] and self.path.startswith("/v1/"):
             self._send(500, {"error": {"message": "the stub was told to fail"}})
@@ -158,7 +177,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             for i in range(20):
                 chunk = {"id": "stub-c", "object": "text_completion", "created": 0, "model": request.get("model"),
-                         "choices": [{"index": 0, "text": f"part{i} ", "finish_reason": None, "logprobs": None}]}
+                         "choices": [{"index": 0, "text": f"{request.get('prompt')}-part{i} ", "finish_reason": None,
+                                      "logprobs": None}]}
                 self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
                 self.wfile.flush()
                 time.sleep(0.2)

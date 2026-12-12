@@ -68,4 +68,6 @@ USER 65532:65532
 EXPOSE 4000/tcp
 ENTRYPOINT ["/app/.venv/bin/python", "-m", "uvicorn", "gateway.comptech.main:app"]
 # Python's own event loop: uvloop opens connections out of sight of the connection check (egress.py).
-CMD ["--host", "0.0.0.0", "--port", "4000", "--loop", "asyncio"]
+# --timeout-graceful-shutdown: calls still running after 20 seconds of a stop get a "gateway_stopped"
+# final record; give the container platform a stop grace period of at least 40 seconds.
+CMD ["--host", "0.0.0.0", "--port", "4000", "--loop", "asyncio", "--timeout-graceful-shutdown", "20"]

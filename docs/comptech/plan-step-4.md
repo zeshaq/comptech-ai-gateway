@@ -141,3 +141,23 @@ Changes from the plan:
 - A crash leaving a write-ahead record without a final is explained by the next start note (a new start-up id); there is no image test that kills the gateway mid-call.
 - The two-platform separation is tested at unit level (records and events go only to their own platform's keeper); the image tests use one platform.
 
+### Fable review at `xhigh` (12 December 2026) and what was done
+
+The review confirmed the core: no model call ran without a write-ahead record; refused calls gave their limits back; one platform's keeper outage left the other platform and the probes working; no token, key, keeper address or answer text reached a record or log. What it found, and what was done:
+
+| # | Finding | Fix |
+|---|---|---|
+| 1 | Streamed completions all got the same answer fingerprint: LiteLLM records them in chat shape, so `text` was empty. | The answer falls back to the message content; chat answers also include `reasoning_content`. Image test: the gateway's fingerprint equals one computed from the definition, and two streamed completions differ. |
+| 2 | LiteLLM's and uvicorn's error lines can quote a model error that echoes the prompt, and the model's address. | Warnings and errors from those loggers keep only where they happened; no message text, no traceback. Image test: a model error echoing a canary prompt leaves neither the prompt nor the address in the log. |
+| 3 | Call numbers came from one counter shared by both platforms, and ids were the same in both keepers. | Calls are numbered per platform; ids are `<start-up id>-<label>-<number>`. |
+| 4 | A healthy keeper closed the gate under load: the writer slept 3 seconds between batches even with no failure. | It sleeps only after a failure; more waiting is written at once (also at shutdown). |
+| 5 | The write-ahead wait had no limit while calls queued on a lock. | No shared lock (the file keeper serialises in its own thread; the HTTP keeper pools 4 connections); one 5-second deadline per write-ahead; a failed write-ahead closes the gate until a write succeeds again (the writer checks the keeper every few seconds). |
+| 6 | The guard compared setting names, not values. | Keys, tokens, files and keeper addresses (normalised) are compared by value across platforms. |
+| 7 | A full disk left half a line. | A failed write is cut back to the earlier size. |
+| 8 | Shutdown waited without limit for open calls, and drained platforms one after another. | uvicorn's graceful stop is limited to 20 seconds (`gateway_stopped` finals for calls still running); platforms drain together. README: give the container a stop grace period of at least 40 seconds. Image test: a stop during a call writes a `gateway_stopped` final. |
+| 9 | `litellm_named_caller` proved little on its own. | Final records also say whether the messages LiteLLM recorded match the write-ahead's (`litellm_prompt_matches`, chat calls). |
+| 10 | Cost was always 0.0. | 0.0 (a model with no price) is recorded as unknown (`null`). |
+| 11 | Calls refused by the keeper's gate left no record; `/records` passed with no volume mounted. | Gate refusals are recorded (folded) once the keeper is back; the guard requires a separate volume at `/records`. |
+| 12 | Tests that passed with the property broken. | Answer fingerprints checked against the definition; the shutdown test has an open call; the HTTP keeper test forces retries and counts posts; unit tests for the deadline, the gate, pacing, per-platform numbers, the prompt comparison, the half-line cut, value comparisons and the volume check. |
+| nits | Passed values could replace `id`; errors in the usage recorder were silent; an existing file's mode was not corrected. | Fixed keys are set last; a short log line names the error type; the file is set to 0600 on opening. |
+

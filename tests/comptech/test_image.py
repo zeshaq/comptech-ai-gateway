@@ -8,6 +8,7 @@ test_no_outbound_attempts comes last among them: it checks every call made befor
 """
 
 import base64
+import tempfile
 import hashlib
 import json
 import os
@@ -79,7 +80,9 @@ def start_and_expect_refusal(env: dict[str, str | None], extra_args: list[str] |
     """Start the gateway with this environment; it must stop with exit code 2 before any network use."""
     merged = {**GOOD_ENV, "LITELLM_MASTER_KEY": TEST_KEY, "COMPTECH_GW_EGRESS_LOG": "all", **env}
     signin_dir = make_signin_dir()
-    args = ["--network", "none", "-v", f"{signin_dir}:/signin:ro"]
+    records_dir = tempfile.mkdtemp(prefix="comptech-gw-test-records-")
+    os.chmod(records_dir, 0o733)
+    args = ["--network", "none", "-v", f"{signin_dir}:/signin:ro", "-v", f"{records_dir}:/records"]
     passed = {}
     for name, value in merged.items():
         if value is not None:
@@ -89,6 +92,7 @@ def start_and_expect_refusal(env: dict[str, str | None], extra_args: list[str] |
         result = run_once(IMAGE, args + (extra_args or []), [], env=passed, timeout=120)
     finally:
         _shutil.rmtree(signin_dir, ignore_errors=True)
+        _shutil.rmtree(records_dir, ignore_errors=True)
     assert result.returncode == 2, result.stdout[-1000:] + result.stderr[-2000:]
     assert "Comptech AI Gateway will not start" in result.stderr
     assert "comptech-egress:" not in result.stderr  # no connection was even tried
@@ -662,18 +666,21 @@ def test_more_than_one_process_refused_in_image():
     """With --workers 2 the second worker cannot take the one-process socket; it stops the supervisor,
     so the container exits instead of serving with limits counted twice."""
     signin_dir = make_signin_dir()
+    records_dir = tempfile.mkdtemp(prefix="comptech-gw-test-records-")
+    os.chmod(records_dir, 0o733)
     try:
         result = run_once(
             IMAGE,
             ["--network", "none", "-e", "LITELLM_MASTER_KEY", "-e", "COMPTECH_GW_MODEL_API_BASE=http://10.247.0.2:8000/v1",
              "-e", "COMPTECH_GW_MODEL_API_KEY=none", "-e", "COMPTECH_GW_SIGNIN_FILE=/signin/signin.yaml",
-             "-e", "COMPTECH_GW_RECORD_KEY_PLATFORM_A", "-v", f"{signin_dir}:/signin:ro"],
+             "-e", "COMPTECH_GW_RECORD_KEY_PLATFORM_A", "-v", f"{signin_dir}:/signin:ro", "-v", f"{records_dir}:/records"],
             ["--host", "0.0.0.0", "--port", "4000", "--loop", "asyncio", "--workers", "2"],
             env={"LITELLM_MASTER_KEY": TEST_KEY, "COMPTECH_GW_RECORD_KEY_PLATFORM_A": "r" * 40},
             timeout=240,
         )
     finally:
         _shutil.rmtree(signin_dir, ignore_errors=True)
+        _shutil.rmtree(records_dir, ignore_errors=True)
     assert "Another gateway process is already running" in result.stderr, result.stderr[-3000:]
 
 
@@ -741,10 +748,12 @@ def test_a_keeper_that_cannot_be_written_refuses_calls_in_image():
         answer = s.gateway_call("POST", "/v1/chat/completions", CHAT)
         assert answer["status"] == 503 and "record keeper cannot be reached" in answer["body"], answer
         assert s.gateway_call("GET", "/health/readiness")["status"] == 200  # records never fail the probes
-        s.records_dir.chmod(0o777)
-        # The refused call gave its request back: two more calls fit in the limit of 3.
-        statuses = [s.gateway_call("POST", "/v1/chat/completions", CHAT)["status"] for _ in range(2)]
-        assert statuses == [200, 200], statuses
+        assert s.gateway_call("POST", "/v1/chat/completions", CHAT)["status"] == 503  # the gate stays closed
+        s.records_dir.chmod(0o733)
+        # The writer finds the keeper working again within a few seconds and the gate opens by itself.
+        wait_for(lambda: s.gateway_call("POST", "/v1/chat/completions", CHAT)["status"] == 200, 60, "the gate to open")
+        # Refused calls gave their requests back: with a limit of 3, exactly one more call fits.
+        assert [s.gateway_call("POST", "/v1/chat/completions", CHAT)["status"] for _ in range(2)] == [200, 429]
         wait_for(lambda: any(f.get("reason") == "keeper_unavailable" for f in _finals(s.record_entries())), 60,
                  "the refused call's final record")
 
@@ -789,6 +798,70 @@ def test_the_http_keeper_in_image():
         wait_for(lambda: len(_finals(s.record_entries())) >= 1, 60, "a final record at the HTTP keeper")
         kinds = {e.get("entry") for e in s.record_entries()}
         assert {"gateway_started", "call"} <= kinds
+
+
+def test_answer_fingerprints_follow_the_definition_in_image():
+    """The gateway's answer fingerprint equals one computed here from the documented definition, and two
+    streamed completions with different answers get different fingerprints."""
+    from gateway.comptech import fingerprint as fp
+    from tests.comptech.docker_stack import wait_for
+
+    with Stack(IMAGE) as s:
+        assert s.gateway_call("POST", "/v1/chat/completions", CHAT)["status"] == 200
+        for word in ("alpha", "beta"):
+            body = {"model": "local-model", "prompt": word, "max_tokens": 50, "stream": True}
+            assert s.gateway_call("POST", "/v1/completions", body)["status"] == 200
+        wait_for(lambda: len(_finals(s.record_entries())) >= 3, 60, "three final records")
+        chat, first, second = _finals(s.record_entries())
+        expected = fp.fingerprint(s.record_key.encode(), "k1", "report-writer", "answer",
+                                  [{"content": "comptech-stub-reply", "reasoning_content": None, "tool_calls": None}])
+        assert chat["answer_fingerprint"] == expected
+        assert first["answer_fingerprint"] and first["answer_fingerprint"] != second["answer_fingerprint"]
+        assert chat["litellm_prompt_matches"] is True
+
+
+def test_model_error_text_never_reaches_the_log_in_image():
+    with Stack(IMAGE) as s:
+        s.stub_control("echo-fail-chat")
+        body = {**CHAT, "messages": [{"role": "user", "content": CANARY_PROMPT}]}
+        answer = s.gateway_call("POST", "/v1/chat/completions", body)
+        assert answer["status"] >= 500
+        s.stub_control("serve-chat")
+        assert CANARY_PROMPT not in s.logs()
+        assert "http://stub:8000" not in s.logs()
+
+
+def test_a_stop_during_a_call_writes_a_stopped_record_in_image():
+    import subprocess as sp
+
+    from tests.comptech.docker_stack import PYTHON as PY, wait_for
+
+    command = ["--host", "0.0.0.0", "--port", "4000", "--loop", "asyncio", "--timeout-graceful-shutdown", "1"]
+    with Stack(IMAGE, command=command) as s:
+        s.stub_control("slow-chat")
+        request = json.dumps([s.gateway_request("POST", "/v1/chat/completions", CHAT)])
+        caller = sp.Popen(["docker", "exec", "-i", s.stub, PY, "/support/probe.py"], stdin=sp.PIPE, stdout=sp.PIPE, text=True)
+        caller.stdin.write(request)
+        caller.stdin.close()
+        wait_for(lambda: s.stub_counts().get("/v1/chat/completions", 0) >= 1, 30, "the call to reach the model")
+        docker("stop", "-t", "30", s.gateway)
+        caller.wait(timeout=60)
+        entries = s.record_entries()
+        assert any(f.get("outcome") == "gateway_stopped" for f in _finals(entries)), entries[-3:]
+        assert entries[-1]["entry"] == "gateway_stopped"
+
+
+def test_a_retried_entry_is_stored_once_in_image():
+    from tests.comptech.docker_stack import wait_for
+
+    with Stack(IMAGE, record_mode="http") as s:
+        s.stub_control("records-flaky")  # every entry's first POST fails, so the gateway retries it
+        assert s.gateway_call("POST", "/v1/chat/completions", CHAT)["status"] in (200, 503)
+        wait_for(lambda: len(_finals(s.record_entries())) >= 1, 90, "a final record despite the failures")
+        posts = json.loads(s.probe("GET", "http://127.0.0.1:8000/records-posts")["body"])
+        stored = s.record_entries()
+        assert len({e["id"] for e in stored}) == len(stored)  # stored once each
+        assert any(n >= 2 for n in posts.values())  # and some entries were sent more than once
 
 
 def test_nothing_served_without_start_up_checks():

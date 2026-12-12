@@ -114,7 +114,7 @@ PINNED_ENV: Final[Mapping[str, str]] = {
     "PYTHONPATH": "/app",
 }
 REFERENCE_PREFIXES: Final = ("os.environ/", "oidc/")
-TIMING_LIMITS: Final[Mapping[str, float]] = {"timeout": 3600, "stream_timeout": 3600, "max_retries": 10}
+TIMING_LIMITS: Final[Mapping[str, float]] = {"timeout": 3600, "stream_timeout": 3600}
 # The only form a settings value may use to read the environment.
 ENV_REFERENCE: Final = re.compile(r"os\.environ/(COMPTECH_GW_[A-Z0-9_]+)")
 NUMBER_MODEL_PARAMS: Final = frozenset(TIMING_LIMITS)
@@ -125,7 +125,8 @@ ALLOWED_SECTIONS: Final = frozenset({"model_list", "general_settings", "litellm_
 ALLOWED_GENERAL_SETTINGS: Final = frozenset({"master_key", "custom_auth"})
 ALLOWED_LITELLM_SETTINGS: Final = frozenset({"telemetry"})
 ALLOWED_MODEL_KEYS: Final = frozenset({"model_name", "litellm_params"})
-ALLOWED_MODEL_PARAMS: Final = frozenset({"model", "api_base", "api_key", "timeout", "stream_timeout", "max_retries"})
+# max_retries is not allowed: LiteLLM's retries are off (each retry is model work it reports as 0 tokens).
+ALLOWED_MODEL_PARAMS: Final = frozenset({"model", "api_base", "api_key", "timeout", "stream_timeout"})
 # Model servers on our own machines. Hosted providers are a recorded decision (rule 2), not a setting here.
 LOCAL_PROVIDERS: Final[tuple[str, ...]] = ("hosted_vllm/",)
 LOCAL_SUFFIXES: Final[tuple[str, ...]] = (".local", ".internal", ".svc", ".cluster.local", ".lan", ".home.arpa")
@@ -326,16 +327,10 @@ def check_model(entry: object, environ: Mapping[str, str], resolve=None) -> list
     for key in sorted(NUMBER_MODEL_PARAMS & set(params)):
         value = params[key]
         limit = TIMING_LIMITS[key]
-        whole = key == "max_retries"
         # Compare with the bounds before anything else: a huge number must not crash the guard.
-        ok = (
-            not isinstance(value, bool)
-            and isinstance(value, int if whole else (int, float))
-            and (0 <= value <= limit if whole else 0 < value <= limit)
-        )
+        ok = not isinstance(value, bool) and isinstance(value, (int, float)) and 0 < value <= limit
         if not ok:
-            kind = "a whole number from 0" if whole else "a number above 0"
-            problems.append(f"The model {label} setting {key} must be {kind} up to {limit:g}.")
+            problems.append(f"The model {label} setting {key} must be a number above 0 up to {limit:g}.")
     return problems
 
 

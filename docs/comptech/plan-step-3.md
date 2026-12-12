@@ -24,10 +24,10 @@ Words used here:
    - answer: `max_tokens` (or `max_completion_tokens`) times `max(n, best_of)` times the number of prompts; embeddings have no answer;
    - **when a chat or completion call gives no answer limit, the filter writes one into the copy it hands on**: the issuer's `default_max_tokens` (1,024 by default). The model then cannot write more than was reserved.
 2. **During the call:** the reservation counts against both limits.
-3. **Real counts:** a small recorder of ours inside LiteLLM (a LiteLLM callback class, MIT, `gateway/comptech/usage.py`, registered at start-up and part of the pinned callback set) reads each report from LiteLLM's record of the call: the top-level `prompt_tokens`, `completion_tokens` and `total_tokens` of `standard_logging_object`, and the reservation number our sign-in hook put in the identity's metadata, which arrives at `standard_logging_object["metadata"]["user_api_key_auth_metadata"]`. Every report is added, success or failure: LiteLLM retries a failed call (twice by default), so one call can report a failure and then a success, and a dropped stream can report tokens on failure.
+3. **Real counts:** a small recorder of ours inside LiteLLM (a LiteLLM callback class, MIT, `gateway/comptech/usage.py`, registered at start-up and part of the pinned callback set) reads each report from LiteLLM's record of the call: the top-level `prompt_tokens`, `completion_tokens` and `total_tokens` of `standard_logging_object`, and the reservation number our sign-in hook put in the identity's metadata, which arrives at `standard_logging_object["metadata"]["user_api_key_auth_metadata"]`. Every report is added, success or failure; once the sum is above zero it replaces the reservation, and a sum of zero never lowers it. (LiteLLM's own retries are switched off, because it reported each failed attempt as 0 tokens.)
 4. **The end of the call is known by the filter** (`try/finally` around the call into LiteLLM). When it ends:
    - if any report arrived, the reports' sum replaces the reservation, in the minute window (charged to the second the call started) and the day (charged to the day it started);
-   - if none arrived within 30 seconds of the end, the estimate stays in the minute window (the model may have been called), and the day gets it back;
+   - if no count above zero arrived within 30 seconds of the end, the minute keeps the estimate; the day keeps it too, unless the answer shows no model work was possible (a refusal such as 400 or 429, or a model-server failure, 5xx). A timeout (408), a caller who left (499) or an answer with no count keeps it for the day;
    - a report arriving later still counts, the same way.
 5. **The day never goes backwards**, and a correction after midnight changes only the day the call started, never the new day.
 
@@ -136,4 +136,22 @@ Changes from the plan:
 | nits | A launcher that forks after import; an event sink that raises; closing events lost at shutdown; a refusal after `reserve()` would skip `end()`. | The process number is compared at start-up; `emit_event()` never raises; bursts and unreported counts are flushed at shutdown; the reservation is now the last step before the call. A wall clock stepped back over midnight, and the one-second edge of the window, are accepted as they are. |
 
 Tests: 720 pass.
+
+### Verification review at `xhigh` (12 December 2026) and what was done
+
+Seven of the eight rows were confirmed fixed. Row 1 was only partly fixed, and the new "keep the estimate" rule had a side effect:
+
+| Finding | Fix |
+|---|---|
+| A timeout (408) or a caller hanging up before the first chunk (499) gave the day back after the model had worked: every 4xx was treated as "the model refused". | The day is given back only for refusals before any model work (400, 401, 403, 404, 413, 422, 429) and for model-server failures (5xx); 408, 499 and answers with no count keep it. Image tests: a timeout, and a hang-up before the first chunk, both keep the day charged. |
+| A model server that is down drained applications' days: each failed call kept its full estimate. | Model-server failures (5xx) give the day back; the minute keeps the estimate, so retrying still has a cost per minute. Image test: after an outage, the day has room again. |
+| Some normal calls are charged their whole estimate (a cancelled completions stream; a server that leaves out usage). | Accepted and written down: vLLM sends usage on plain answers; callers should set a realistic `max_tokens`. |
+| The router's own retry settings were not checked; `max_retries` was still accepted. | `checks.py` requires the router's `num_retries` 0, no retry policy and no fallbacks; the guard no longer accepts `max_retries`. |
+| If housekeeping failed every round, reservations would never close. | After three failed rounds in a row, it stops and the gateway stops serving. |
+| Refusing both answer limits refused clients for nothing. | Both are accepted; the larger is reserved. |
+| The plan still stated the old rules. | Corrected above. |
+
+Tests: 738 pass. These last fixes were not reviewed again; they are covered by the new tests.
+
+**Step 3 is done.** Open points for the owner remain as listed: a token budget instead of money needs DataMesh's and digidoc's agreement; counts are per process and cleared by a restart.
 

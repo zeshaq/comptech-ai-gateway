@@ -61,7 +61,23 @@ def leave_after_first_chunk(url: str, body: str, token: str) -> int:
     return int(received.split(b"\r\n", 1)[0].split()[1])
 
 
+def leave_at_once(url: str, body: str, token: str) -> int:
+    """POST a call and hang up straight away, before any answer. Returns 0."""
+    parts = urllib.parse.urlsplit(url)
+    data = body.encode()
+    lines = [
+        f"POST {parts.path} HTTP/1.1", f"Host: {parts.hostname}:{parts.port}", "Content-Type: application/json",
+        f"Content-Length: {len(data)}", f"Authorization: Bearer {token}", "Connection: close",
+    ]
+    with socket.create_connection((parts.hostname, parts.port), timeout=30) as conn:
+        conn.sendall(("\r\n".join(lines) + "\r\n\r\n").encode() + data)
+    return 0
+
+
 for item in json.load(sys.stdin):
+    if item.get("leave_at_once"):
+        answers.append({"status": leave_at_once(item["url"], item["body"], item.get("token", "")), "body": "", "headers": {}})
+        continue
     if item.get("leave_after_first_chunk"):
         status = leave_after_first_chunk(item["url"], item["body"], item.get("token", ""))
         answers.append({"status": status, "body": "", "headers": {}})

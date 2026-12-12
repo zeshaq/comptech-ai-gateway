@@ -592,6 +592,60 @@ def test_a_completions_stream_left_early_still_counts_for_the_day():
         assert answer["status"] == 429 and "for today" in answer["body"], answer
 
 
+def _config_with_timeout(tmp_path, seconds: int):
+    config = tmp_path / "config.yaml"
+    shipped = (ROOT / "gateway" / "comptech" / "config.yaml").read_text()
+    config.write_text(shipped.replace("      api_key: os.environ/COMPTECH_GW_MODEL_API_KEY\n",
+                                      f"      api_key: os.environ/COMPTECH_GW_MODEL_API_KEY\n      timeout: {seconds}\n"))
+    config.chmod(0o644)
+    tmp_path.chmod(0o755)
+    return config
+
+
+def test_a_timeout_keeps_the_day_charged(tmp_path):
+    """A call that times out (408) may have made the model work: its estimate stays charged for the day."""
+    from tests.comptech.docker_stack import wait_for
+
+    body = {**CHAT, "max_tokens": 1000}
+    with Stack(IMAGE, config=_config_with_timeout(tmp_path, 2), limits={"tokens_per_day": 1500}) as s:
+        s.stub_control("slow-chat")
+        answer = s.gateway_call("POST", "/v1/chat/completions", body)
+        assert answer["status"] == 408, answer
+        s.stub_control("serve-chat")
+        wait_for(lambda: "usage_unreported" in s.logs(), 90, "the timed-out call to close with no count")
+        later = s.gateway_call("POST", "/v1/chat/completions", body)
+        assert later["status"] == 429 and "for today" in later["body"], later
+
+
+def test_hanging_up_before_the_first_chunk_keeps_the_day_charged():
+    from tests.comptech.docker_stack import wait_for
+
+    body = {"model": "local-model", "prompt": "write", "max_tokens": 1000, "stream": True}
+    with Stack(IMAGE, limits={"tokens_per_day": 1500}) as s:
+        s.stub_control("slow-chat")  # the first chunk comes late, after the caller has gone
+        s.probe_many([{**s.gateway_request("POST", "/v1/completions", body), "leave_at_once": True}])
+        wait_for(lambda: "usage_unreported" in s.logs(), 120, "the abandoned call to close with no count")
+        s.stub_control("serve-chat")
+        later = s.gateway_call("POST", "/v1/completions", {**body, "stream": False})
+        assert later["status"] == 429 and "for today" in later["body"], later
+
+
+def test_a_model_server_outage_gives_the_day_back():
+    """Failures of the model server (5xx) must not use up applications' days."""
+    from tests.comptech.docker_stack import wait_for
+
+    body = {**CHAT, "max_tokens": 1000}
+    with Stack(IMAGE, limits={"tokens_per_day": 2500}) as s:
+        s.stub_control("fail-chat")
+        failed = s.probe_many([s.gateway_request("POST", "/v1/chat/completions", body) for _ in range(2)])
+        assert all(a["status"] >= 500 for a in failed), failed
+        s.stub_control("serve-chat")
+        # Two failed calls reserved about 2,100 of the 2,500; a third call (about 1,050) fits only
+        # once they have closed and given the day back.
+        wait_for(lambda: s.gateway_call("POST", "/v1/chat/completions", body)["status"] == 200, 90,
+                 "the failed calls to give the day back")
+
+
 def test_retries_are_off_in_image():
     """A failing model is called once per call: LiteLLM's retries would be model work counted as 0."""
     with Stack(IMAGE) as s:

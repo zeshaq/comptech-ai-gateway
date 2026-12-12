@@ -98,14 +98,19 @@ def route_paths(app: Starlette) -> list[str]:
 
 
 async def _housekeeping() -> None:
-    """Every few seconds: close finished calls' reservations and send closing events for refusal bursts."""
-    while True:
+    """Every few seconds: close finished calls' reservations and send closing events for refusal bursts.
+    If three rounds in a row fail, it stops: the gateway then stops serving (stop_when_ended), because
+    without it reservations are never closed and limits drift."""
+    failures = 0
+    while failures < 3:
         await asyncio.sleep(5)
         try:
             LIMITER.sweep()
             LIMITER.flush_unreported()
             REFUSAL_EVENTS.flush()
+            failures = 0
         except Exception as e:
+            failures += 1
             print(f"comptech-gateway: housekeeping round failed: {type(e).__name__}", flush=True)
 
 

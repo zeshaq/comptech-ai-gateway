@@ -220,15 +220,14 @@ def test_required_claims_hold_simple_values_only(value):
     assert any("required_claims values" in p for p in signin.settings_problems({"issuers": [entry]}, local))
 
 
-@pytest.mark.parametrize(
-    "token_args",
-    [
-        {"now": time.time() - 4000},  # expired
-        {"claims": {"nbf": int(time.time()) + 600}},  # not valid yet
-        {"claims": {"aud": "someone-else"}},  # wrong audience
-    ],
-)
-def test_claim_refusals_after_a_good_signature_name_the_caller(gateway, token_args):
+@pytest.mark.parametrize("case", ["expired", "not valid yet", "wrong audience"])
+def test_claim_refusals_after_a_good_signature_name_the_caller(gateway, case):
+    now = time.time()  # taken when the test runs, not when the suite is collected
+    token_args = {
+        "expired": {"now": now - 4000},
+        "not valid yet": {"claims": {"nbf": int(now) + 600}},
+        "wrong audience": {"claims": {"aud": "someone-else"}},
+    }[case]
     with pytest.raises(SignInError) as e:
         gateway.check(bearer(make_token(rsa_key("a"), "key-1", ISS_A, **token_args)))
     assert e.value.identity == Identity("platform-a", "report-writer")

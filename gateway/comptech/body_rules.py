@@ -246,7 +246,4 @@ def check_body(kind: str, body: object, model_names: frozenset[str]) -> None:
     for name, value in data.items():
         if name != "model":
             rules[name](value)
-    _require(
-        not ("max_tokens" in data and "max_completion_tokens" in data),
-        "Send max_tokens or max_completion_tokens, not both.",
-    )
+

@@ -9,11 +9,14 @@ The plan is docs/comptech/plan-step-3.md. In short:
   it replaces the estimate. A sum of zero never lowers the charge: LiteLLM
   reports 0 for a failed attempt, and a model server may leave its usage out.
 - When the call ends (``end()``), it is closed REPORT_GRACE_SECONDS later. With
-  no count above zero by then, the estimate stays charged, for the minute and
-  the day, unless the answer was a refusal from the model's side (4xx), when the
-  day gets it back. (LiteLLM sends no report at all when a caller leaves a
-  completions stream early.) A late report still counts; an amount reported
-  after the call's minute has passed is charged to the current second.
+  no count above zero by then, the minute keeps the estimate. The day keeps it
+  too, unless the answer shows no model work could have been done
+  (DAY_BACK_STATUSES: a refusal such as 400 or 429, or a failure of the model
+  server, 5xx, so an outage does not use up the day). A timeout (408), a caller
+  who left (499), or an answer with no count keeps it: the model may have
+  worked. (LiteLLM sends no report at all when a caller leaves a completions
+  stream.) A late report still counts; an amount reported after the call's
+  minute has passed is charged to the current second.
 - Tokens are always charged to the second and the day the call started, so a
   correction after midnight never changes the new day.
 - A refusal raises ``LimitError`` with a plain sentence and, when waiting helps,
@@ -35,6 +38,9 @@ REPORT_GRACE_SECONDS: Final = 30.0
 CLOSED_MEMORY_SECONDS: Final = 600.0  # how long a closed call still accepts a late report
 DEFAULT_MAX_TOKENS: Final = 1024
 LIMIT_NAMES: Final = ("requests_per_minute", "tokens_per_minute", "tokens_per_day")
+# Answers after which a call with no count gives its estimate back to the day: refusals before any
+# model work, and failures of the model server (an outage must not use up applications' days).
+DAY_BACK_STATUSES: Final = frozenset({400, 401, 403, 404, 413, 422, 429, *range(500, 600)})
 
 
 @dataclass(frozen=True)
@@ -115,7 +121,8 @@ def estimate(kind: str, data: dict, body_bytes: int, default_max_tokens: int = D
         return math.ceil(body_bytes / 2), data
     prompt = math.ceil(body_bytes / 2)
     out = dict(data)
-    answer = data.get("max_completion_tokens", data.get("max_tokens"))
+    given = [data[k] for k in ("max_completion_tokens", "max_tokens") if k in data]
+    answer = max(given) if given else None  # both given: reserve the larger, whichever the model reads
     if answer is None:
         answer = default_max_tokens
         out["max_tokens"] = answer
@@ -237,8 +244,8 @@ class Limiter:
         for rid, r in list(self._open.items()):
             if r.ended_at is not None and now - r.ended_at >= REPORT_GRACE_SECONDS:
                 if r.reported == 0:
-                    if r.status is not None and 400 <= r.status < 500:
-                        self._set(r, r.minute_charged, 0)  # the model refused the call: the day gets it back
+                    if r.status in DAY_BACK_STATUSES:
+                        self._set(r, r.minute_charged, 0)  # no model work was possible: the day gets it back
                     else:
                         self.unreported[r.caller] = self.unreported.get(r.caller, 0) + 1
                 del self._open[rid]

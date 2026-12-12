@@ -148,5 +148,5 @@ def test_answer_limits_have_a_top(field):
     refused("chat", {**CHAT, field: int("1" + "0" * 4299)})
 
 
-def test_both_answer_limits_together_refused():
-    assert "not both" in refused("chat", {**CHAT, "max_tokens": 100000, "max_completion_tokens": 1})
+def test_both_answer_limits_together_accepted():
+    ok("chat", {**CHAT, "max_tokens": 100000, "max_completion_tokens": 1})  # the larger is reserved (limits.py)

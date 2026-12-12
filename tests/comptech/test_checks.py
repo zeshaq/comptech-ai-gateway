@@ -169,3 +169,14 @@ def test_our_usage_recorder_must_be_in_both_async_lists(monkeypatch):
 def test_retries_must_be_off():
     problems = checks.after_start_up_problems(proxy(), ENV, MODELS, litellm_stub(num_retries=None))
     assert any("retries must be off" in p for p in problems)
+
+
+@pytest.mark.parametrize(
+    ("router_changes", "text"),
+    [({"num_retries": 2}, "router's retries"), ({"retry_policy": object()}, "retry policy"), ({"fallbacks": [{"a": ["b"]}]}, "fallbacks")],
+)
+def test_router_retries_and_fallbacks_must_be_off(router_changes, text):
+    deployment = {"model_name": "local-model", "litellm_params": {"model": "hosted_vllm/local-model", "api_base": "http://stub:8000/v1"}}
+    router = SimpleNamespace(**{"model_list": [deployment], "num_retries": 0, "retry_policy": None, "fallbacks": [], **router_changes})
+    problems = checks.after_start_up_problems(proxy(llm_router=router), ENV, MODELS, litellm_stub())
+    assert any(text in p for p in problems)

@@ -99,6 +99,14 @@ def after_start_up_problems(
                 problems.append(f"The gateway's own callbacks are missing from {list_name}: {', '.join(missing)}.")
         if getattr(litellm_module, "num_retries", None) != 0:
             problems.append("LiteLLM's retries must be off (num_retries 0): a retry is model work it reports as 0 tokens.")
+    router_for_retries = getattr(proxy_server, "llm_router", None)
+    if router_for_retries is not None:
+        if getattr(router_for_retries, "num_retries", 0) != 0:
+            problems.append("The router's retries must be off (num_retries 0).")
+        if getattr(router_for_retries, "retry_policy", None) is not None:
+            problems.append("The router must have no retry policy.")
+        if getattr(router_for_retries, "fallbacks", None):
+            problems.append("The router must have no fallbacks: a fallback is another model call.")
         unknown = sorted(callback_classes(litellm_module) - ALLOWED_CALLBACK_CLASSES)
         if unknown:
             problems.append(f"Callbacks beyond the clean start-up set are present: {', '.join(unknown)}.")

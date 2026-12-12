@@ -121,14 +121,29 @@ def test_no_report_keeps_the_estimate_for_minute_and_day_and_raises_an_event(sen
     assert sent[-1]["type"] == "usage_unreported" and sent[-1]["calls"] == 1 and sent[-1]["caller"] == A
 
 
-def test_a_model_refusal_with_no_report_gives_the_day_back(sent):
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 413, 422, 429, 500, 502, 503])
+def test_no_model_work_possible_gives_the_day_back(sent, status):
+    """Refusals before any model work, and failures of the model server (an outage must not use up the day)."""
     lim, clock, _ = make(tpm=1000, tpd=1000)
     rid = lim.reserve(A, 800)
-    lim.end(rid, 400)
+    lim.end(rid, status)
+    clock.now += limits.REPORT_GRACE_SECONDS
+    lim.sweep()
+    refused(lim.reserve, A, 300)  # the minute still holds 800
+    clock.now += 60
+    lim.reserve(A, 1000)  # the day got the 800 back
+
+
+@pytest.mark.parametrize("status", [408, 499, 200, None])
+def test_model_work_possible_keeps_the_day(sent, status):
+    """A timeout (408), a caller who left (499), or an answer with no count: the model may have worked."""
+    lim, clock, _ = make(tpm=1000, tpd=1000)
+    rid = lim.reserve(A, 800)
+    lim.end(rid, status)
     clock.now += limits.REPORT_GRACE_SECONDS
     lim.sweep()
     clock.now += 60
-    lim.reserve(A, 1000)  # the day got the 800 back
+    assert refused(lim.reserve, A, 300).limit == "tokens_per_day"
 
 
 @pytest.mark.parametrize("reports", [[0], [0, 0, 0], []])
@@ -216,6 +231,8 @@ def test_estimates():
     assert tokens == 50 + 30 and out["max_tokens"] == 10
     tokens, _ = estimate("chat", {**chat, "max_completion_tokens": 7}, 10)
     assert tokens == 5 + 7
+    tokens, _ = estimate("chat", {**chat, "max_completion_tokens": 7, "max_tokens": 900}, 10)
+    assert tokens == 5 + 900  # both given: the larger is reserved
     tokens, _ = estimate("completion", {"model": "m", "prompt": ["a", "b", "c"], "max_tokens": 5, "best_of": 4}, 20)
     assert tokens == 10 + 5 * 4 * 3
     assert estimate("embedding", {"model": "m", "input": "hello"}, 41)[0] == 21
@@ -264,3 +281,12 @@ def test_event_sink_failure_does_not_stop_a_refusal(monkeypatch):
     lim, _, _ = make(rpm=1)
     lim.check_request(A)
     refused(lim.check_request, A)  # the refusal still happens
+
+
+def test_shutdown_flushes_every_burst(sent):
+    lim, clock, _ = make(rpm=1)
+    lim.check_request(A)
+    for _ in range(3):
+        refused(lim.check_request, A)
+    lim.events.flush(everything=True)  # at shutdown, even a burst that is not quiet yet
+    assert sent[-1]["type"] == "limit_refused_burst_ended" and sent[-1]["folded"] == 2

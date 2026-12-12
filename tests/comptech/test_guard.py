@@ -327,9 +327,9 @@ def test_environment_references_anywhere_must_be_our_own_names():
 @pytest.mark.parametrize(
     ("key", "value"),
     [
-        ("timeout", "os.environ/oidc/x"), ("timeout", "30"), ("max_retries", True), ("stream_timeout", -1),
-        ("timeout", float("inf")), ("timeout", float("nan")), ("max_retries", 1_000_000_000), ("max_retries", 2.5),
-        ("timeout", 3601), ("timeout", 10**400), ("max_retries", 10**400), ("stream_timeout", -10**400),
+        ("timeout", "os.environ/oidc/x"), ("timeout", "30"), ("timeout", True), ("stream_timeout", -1),
+        ("timeout", float("inf")), ("timeout", float("nan")), ("max_retries", 2),
+        ("timeout", 3601), ("timeout", 10**400), ("stream_timeout", -10**400),
     ],
 )
 def test_timing_settings_must_be_numbers(key, value):
@@ -340,7 +340,7 @@ def test_timing_settings_must_be_numbers(key, value):
 
 def test_timing_settings_accepted():
     settings = good_settings()
-    settings["model_list"][0]["litellm_params"].update({"timeout": 30, "stream_timeout": 60.5, "max_retries": 2})
+    settings["model_list"][0]["litellm_params"].update({"timeout": 30, "stream_timeout": 60.5})
     assert guard.check_settings(settings, good_env()) == []
 
 

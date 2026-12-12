@@ -26,7 +26,7 @@ COUNTS: Counter = Counter()
 COUNTS_LOCK = threading.Lock()
 SEEN_AUTHORIZATION: list = []  # every Authorization header received on model calls
 JWKS_STATE = {"hang": False}  # the key set at /jwks is read from /signin/a.json
-CHAT_STATE = {"fail": False}  # "fail-chat": model calls answer 500
+CHAT_STATE = {"fail": False, "slow": False}  # "fail-chat": model calls answer 500; "slow-chat": they wait 6 s
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -70,13 +70,17 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/control/"):
             if self.path in ("/control/hang-jwks", "/control/serve-jwks"):
                 JWKS_STATE["hang"] = self.path == "/control/hang-jwks"
-            if self.path in ("/control/fail-chat", "/control/serve-chat"):
+            if self.path in ("/control/fail-chat", "/control/slow-chat", "/control/serve-chat"):
                 CHAT_STATE["fail"] = self.path == "/control/fail-chat"
+                CHAT_STATE["slow"] = self.path == "/control/slow-chat"
             self._send(200, {"ok": True})
             return
         if CHAT_STATE["fail"] and self.path.startswith("/v1/"):
             self._send(500, {"error": {"message": "the stub was told to fail"}})
             return
+        if CHAT_STATE["slow"] and self.path.startswith("/v1/"):
+            import time
+            time.sleep(6)  # longer than the test's model timeout
         target = next((t for word, t in REDIRECTS.items() if word in json.dumps(request.get("messages"))), None)
         if self.path == "/v1/followed":
             self._send(200, {"id": "x", "object": "chat.completion", "created": 0, "model": "local-model",

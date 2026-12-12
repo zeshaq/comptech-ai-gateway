@@ -98,7 +98,8 @@ def wait_for(condition: Callable[[], bool], deadline_seconds: float, what: str) 
     raise TimeoutError(f"timed out waiting for {what}")
 
 
-def make_signin_dir(mode: str = "file", applications=("report-writer", "sql-helper"), limits: dict | None = None) -> Path:
+def make_signin_dir(mode: str = "file", applications=("report-writer", "sql-helper"), limits: dict | None = None,
+                    record_mode: str = "file", keep_text: tuple = ()) -> Path:
     """A temporary folder holding the stack's key set and sign-in file, to mount at /signin.
 
     mode "file": keys from /signin/a.json. mode "url": keys from the stub at http://stub:8000/jwks."""
@@ -108,6 +109,12 @@ def make_signin_dir(mode: str = "file", applications=("report-writer", "sql-help
     entry = issuer_entry("platform-a", ISSUER, "/signin/a.json", applications=list(applications))
     if limits:
         entry["default_limits"] = {**entry["default_limits"], **limits}
+    if record_mode == "http":
+        entry["record"] = {"url": "http://stub:8000/records-api", "allow_plain_http": True,
+                           "token_env": "COMPTECH_GW_RECORD_TOKEN_PLATFORM_A",
+                           "key_env": entry["record"]["key_env"], "key_id": "k1"}
+    if keep_text:
+        entry["application_settings"] = {app: {"keep_text": True} for app in keep_text}
     if mode == "url":
         entry.pop("jwks_file")
         entry.update(jwks_url="http://stub:8000/jwks", allow_plain_http=True)
@@ -148,6 +155,8 @@ class Stack:
         expect_ready: bool = True,
         signin_mode: str = "file",
         limits: dict | None = None,
+        record_mode: str = "file",
+        keep_text: tuple = (),
     ) -> None:
         """command: uvicorn arguments in place of the image's CMD.
         witness: start the gateway under the test's own audit hook (WITNESS).
@@ -159,6 +168,10 @@ class Stack:
         self.expect_ready = expect_ready
         self.signin_mode = signin_mode
         self.limits = limits
+        self.record_mode = record_mode
+        self.keep_text = keep_text
+        self.record_key = secrets.token_urlsafe(32)
+        self.records_dir: Path | None = None  # mounted at /records, writable
         self.signin_dir: Path | None = None  # made when the stack starts, removed when it closes
         self.user = user
         self.config = config
@@ -185,7 +198,10 @@ class Stack:
         self.close()
 
     def _start(self) -> None:
-        self.signin_dir = make_signin_dir(self.signin_mode, limits=self.limits)
+        self.signin_dir = make_signin_dir(self.signin_mode, limits=self.limits, record_mode=self.record_mode,
+                                          keep_text=self.keep_text)
+        self.records_dir = Path(tempfile.mkdtemp(prefix="comptech-gw-test-records-"))
+        self.records_dir.chmod(0o777)
         self.networks.append(create_internal_network(f"{self.prefix}-net"))
         self.stub = self._run(
             "stub",
@@ -209,6 +225,9 @@ class Stack:
             "-e", "COMPTECH_GW_EGRESS_LOG=all",
             "-e", "COMPTECH_GW_SIGNIN_FILE=/signin/signin.yaml",
             "-v", f"{self.signin_dir}:/signin:ro",
+            "-e", "COMPTECH_GW_RECORD_KEY_PLATFORM_A",
+            "-e", "COMPTECH_GW_RECORD_TOKEN_PLATFORM_A",
+            "-v", f"{self.records_dir}:/records",
         ]
         if self.user:
             args += ["--user", self.user]
@@ -220,7 +239,11 @@ class Stack:
         if self.witness:
             args += ["--entrypoint", PYTHON]
             command = ["-c", WITNESS, *(command or ["--host", "0.0.0.0", "--port", "4000", "--loop", "asyncio"])]
-        self.gateway = self._run("gw", args, command, env={"LITELLM_MASTER_KEY": self.master_key})
+        self.gateway = self._run("gw", args, command, env={
+            "LITELLM_MASTER_KEY": self.master_key,
+            "COMPTECH_GW_RECORD_KEY_PLATFORM_A": self.record_key,
+            "COMPTECH_GW_RECORD_TOKEN_PLATFORM_A": "record-token-" + self.run_id + "x" * 8,
+        })
         if not self.expect_ready:
             wait_for(lambda: self.gateway_call("GET", "/health/readiness")["status"] != -1, 240, "the gateway to answer")
             return
@@ -255,6 +278,9 @@ class Stack:
                 failures.append(f"network {net}: {result.stderr.strip()}")
         if self.signin_dir is not None:
             shutil.rmtree(self.signin_dir, ignore_errors=True)
+        if self.records_dir is not None:
+            self.records_dir.chmod(0o777)
+            shutil.rmtree(self.records_dir, ignore_errors=True)
         if failures:
             raise RuntimeError("clean-up left things behind: " + "; ".join(failures))
 
@@ -320,6 +346,22 @@ class Stack:
     def stub_counts(self) -> dict[str, int]:
         """How many requests each path of the stub model server has received."""
         return json.loads(self.probe("GET", "http://127.0.0.1:8000/counts")["body"])
+
+    def record_entries(self) -> list[dict]:
+        """Every entry the file keeper wrote for platform-a, or the stub's HTTP keeper stored."""
+        if self.record_mode == "http":
+            return json.loads(self.probe("GET", "http://127.0.0.1:8000/records-api")["body"])
+        # The file is private to the gateway's user (mode 0600): read it as that user, through the running
+        # gateway, or through a short-lived container once the gateway has stopped.
+        running = docker("inspect", "-f", "{{.State.Running}}", self.gateway, check=False).stdout.strip() == "true"
+        if running:
+            result = docker("exec", self.gateway, "cat", "/records/platform-a.jsonl", check=False)
+        else:
+            result = run_once(self.image, ["--network", "none", "--user", "65532", "-v", f"{self.records_dir}:/records:ro",
+                                           "--entrypoint", "cat"], ["/records/platform-a.jsonl"], timeout=60)
+        if result.returncode != 0:
+            return []
+        return [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
 
     def stub_seen_authorization(self) -> list[str]:
         """Every Authorization header the stub model server has received."""

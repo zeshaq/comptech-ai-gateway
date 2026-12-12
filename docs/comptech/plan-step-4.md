@@ -126,3 +126,18 @@ Guard rules: `record` required; exactly one of `file` or `url`; `file` under `/r
 ## Not in step 4
 
 Model kinds per model and the model rules (step 5).
+
+## Results (12 December 2026)
+
+Built as planned.
+
+- `gateway/comptech/records.py`: file and HTTP keepers; per-platform queues, gates and unique ids; the call ledger (write-ahead, final, refusals folded, outcomes, shutdown finals); events routed to each platform's keeper.
+- `gateway/comptech/fingerprint.py`: fingerprints version 1, with keys per application and field, and the offline tool.
+- The request filter writes the write-ahead record (refusing with 503 and giving limits back if the keeper cannot take it), records refusals after sign-in, and notices callers who leave; the usage recorder feeds counts, cost (`kwargs["response_cost"]`), the answer's fingerprint and LiteLLM's caller name; `main.py` writes start and stop notes and drains queues at shutdown; `/records` is in the image.
+- Guard: `record` required and checked (keys, tokens, files and addresses different per platform; secrets at least 32 or 16 characters and not the master key; the folder writable); `checks.py` requires LiteLLM's message logging to stay on.
+
+Changes from the plan:
+
+- A crash leaving a write-ahead record without a final is explained by the next start note (a new start-up id); there is no image test that kills the gateway mid-call.
+- The two-platform separation is tested at unit level (records and events go only to their own platform's keeper); the image tests use one platform.
+

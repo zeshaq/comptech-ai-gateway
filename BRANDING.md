@@ -101,6 +101,8 @@ Plan: `docs/comptech/plan-step-1.md`. Licence findings: `docs/comptech/feature-l
 | `gateway/comptech/limits.py` | Limits per application: one-second windows, token reservations replaced by real counts, refusals |
 | `gateway/comptech/events.py` | Events (one JSON line each) through `emit_event()`, and folded refusal bursts |
 | `gateway/comptech/usage.py` | The usage recorder: a LiteLLM callback reading real token counts from LiteLLM's record of each call |
+| `gateway/comptech/records.py` | The record of every call: file and HTTP keepers, per-platform queues and gates, the call ledger |
+| `gateway/comptech/fingerprint.py` | Fingerprints of prompts and answers (version 1), and an offline tool to compute them |
 | `gateway/comptech/egress.py` | Connection check: an audit hook judging every connection, datagram and name lookup (private addresses and approved model hosts only; reverse lookups refused), and no redirects in httpx, httpx2 or requests |
 | `gateway/comptech/config.yaml` | Default settings, no hosted model |
 | `gateway/comptech/Dockerfile` | Image built without `enterprise/`, pinned base, packages and hashes |

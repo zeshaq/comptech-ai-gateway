@@ -1,0 +1,355 @@
+"""Unit tests for gateway/comptech/records.py and fingerprint.py (step 4)."""
+
+import asyncio
+import io
+import json
+import os
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from gateway.comptech import fingerprint as fp
+from gateway.comptech import records
+from gateway.comptech.records import FileKeeper, HttpKeeper, KeeperError, Ledger, PlatformRecords, outcome_of
+
+KEY = b"k" * 40
+CHAT = {"model": "local-model", "messages": [{"role": "user", "content": "hello"}], "temperature": 0.2, "user": "u1"}
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class MemoryKeeper:
+    def __init__(self) -> None:
+        self.entries: list[dict] = []
+        self.down = False
+
+    async def write(self, entries):
+        if self.down:
+            raise KeeperError("down")
+        self.entries.extend(entries)
+
+    async def close(self):
+        pass
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def platform(label="platform-a", refuse=True, keep_text=frozenset(), clock=None):
+    return PlatformRecords(label, MemoryKeeper(), KEY, "k1", keep_text, refuse, "start1", clock or Clock())
+
+
+# ----- fingerprints -----
+def test_fingerprint_definition():
+    content = fp.prompt_content("chat", CHAT)
+    assert content == {"messages": CHAT["messages"]}  # settings such as temperature and user are left out
+    one = fp.fingerprint(KEY, "k1", "report-writer", "prompt", content)
+    assert one.startswith("hmac-sha256:k1:") and len(one.split(":")[2]) == 64
+    assert one == fp.fingerprint(KEY, "k1", "report-writer", "prompt", json.loads(json.dumps(content)))
+    assert one != fp.fingerprint(KEY, "k1", "sql-helper", "prompt", content)  # another application
+    assert one != fp.fingerprint(KEY, "k1", "report-writer", "answer", content)  # another field
+    assert one != fp.fingerprint(b"x" * 40, "k1", "report-writer", "prompt", content)  # another key
+    assert one != fp.fingerprint(KEY, "k1", "report-writer", "prompt", {"messages": [{"role": "user", "content": "hellO"}]})
+
+
+def test_canonical_form_handles_odd_characters():
+    assert fp.canonical({"b": "\udc80", "a": "é"}) == b'{"a":"\\u00e9","b":"\\udc80"}'
+
+
+def test_text_and_text_parts_differ():
+    plain = fp.fingerprint(KEY, "k1", "a", "prompt", {"messages": [{"role": "user", "content": "hi"}]})
+    parts = fp.fingerprint(KEY, "k1", "a", "prompt", {"messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]})
+    assert plain != parts
+
+
+def test_answer_content():
+    chat = {"choices": [{"message": {"content": "a", "tool_calls": None, "role": "assistant"}}, {"message": {"content": "b"}}]}
+    assert fp.answer_content("chat", chat) == [{"content": "a", "tool_calls": None}, {"content": "b", "tool_calls": None}]
+    assert fp.answer_content("completion", {"choices": [{"text": "x"}]}) == [{"text": "x"}]
+    assert fp.answer_content("embedding", {"data": [{"embedding": [1.0]}]}) is None
+    assert fp.answer_content("chat", None) is None
+
+
+def test_offline_tool(monkeypatch, capsys):
+    monkeypatch.setenv("COMPTECH_GW_RECORD_KEY_X", KEY.decode())
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(CHAT)))
+    assert fp.main(["--key-env", "COMPTECH_GW_RECORD_KEY_X", "--key-id", "k1", "--application", "report-writer",
+                    "--field", "prompt", "--kind", "chat"]) == 0
+    assert capsys.readouterr().out.strip() == fp.fingerprint(KEY, "k1", "report-writer", "prompt", fp.prompt_content("chat", CHAT))
+
+
+# ----- the file keeper -----
+def test_file_keeper_appends_flushes_and_is_private(tmp_path):
+    path = tmp_path / "a.jsonl"
+    keeper = FileKeeper(str(path))
+    run(keeper.write([{"id": "1"}, {"id": "2"}]))
+    run(keeper.write([{"id": "3"}]))
+    assert [json.loads(l)["id"] for l in path.read_text().splitlines()] == ["1", "2", "3"]
+    assert oct(path.stat().st_mode & 0o777) == "0o600"
+    run(keeper.close())
+
+
+def test_file_keeper_reopens_after_rotation(tmp_path):
+    path = tmp_path / "a.jsonl"
+    keeper = FileKeeper(str(path))
+    run(keeper.write([{"id": "1"}]))
+    path.rename(tmp_path / "a.jsonl.1")
+    run(keeper.write([{"id": "2"}]))
+    assert [json.loads(l)["id"] for l in path.read_text().splitlines()] == ["2"]
+
+
+def test_file_keeper_refuses_links_and_odd_files(tmp_path):
+    target = tmp_path / "elsewhere.jsonl"
+    target.write_text("")
+    (tmp_path / "link.jsonl").symlink_to(target)
+    with pytest.raises(KeeperError):
+        run(FileKeeper(str(tmp_path / "link.jsonl")).write([{"id": "1"}]))
+    os.mkfifo(tmp_path / "fifo.jsonl")
+    with pytest.raises(KeeperError):
+        run(FileKeeper(str(tmp_path / "fifo.jsonl")).write([{"id": "1"}]))
+
+
+def test_file_keeper_failure_is_a_keeper_error(tmp_path):
+    folder = tmp_path / "ro"
+    folder.mkdir()
+    folder.chmod(0o500)
+    try:
+        with pytest.raises(KeeperError):
+            run(FileKeeper(str(folder / "a.jsonl")).write([{"id": "1"}]))
+    finally:
+        folder.chmod(0o700)
+
+
+# ----- the HTTP keeper -----
+@pytest.fixture()
+def keeper_server():
+    seen: list[dict] = []
+    state = {"status": 200}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers.get("content-length", 0)))
+            seen.append({"auth": self.headers.get("authorization"), "key": self.headers.get("idempotency-key"),
+                         "body": json.loads(body), "path": self.path})
+            if state["status"] == 302:
+                self.send_response(302)
+                self.send_header("location", "/elsewhere")
+            else:
+                self.send_response(state["status"])
+            self.send_header("content-length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_address[1]}/v1/entries", seen, state
+    server.shutdown()
+
+
+def test_http_keeper_posts_with_token_and_idempotency_key(keeper_server):
+    url, seen, state = keeper_server
+
+    async def go():
+        keeper = HttpKeeper(url, "t" * 20)
+        await keeper.write([{"id": "s-1", "entry": "call"}])
+        await keeper.close()
+
+    run(go())
+    assert seen == [{"auth": "Bearer " + "t" * 20, "key": "s-1", "body": {"id": "s-1", "entry": "call"}, "path": "/v1/entries"}]
+
+
+@pytest.mark.parametrize("status", [500, 401, 400, 302])
+def test_http_keeper_counts_only_2xx(keeper_server, status):
+    url, seen, state = keeper_server
+    state["status"] = status
+
+    async def go():
+        keeper = HttpKeeper(url, "t" * 20)
+        try:
+            await keeper.write([{"id": "s-1"}])
+        finally:
+            await keeper.close()
+
+    with pytest.raises(KeeperError):
+        run(go())
+    assert all(s["path"] == "/v1/entries" for s in seen)  # a redirect is not followed
+
+
+def test_http_keeper_down_is_a_keeper_error():
+    async def go():
+        keeper = HttpKeeper("http://127.0.0.1:9/v1/entries", "t" * 20)
+        try:
+            await keeper.write([{"id": "s-1"}])
+        finally:
+            await keeper.close()
+
+    with pytest.raises(KeeperError):
+        run(go())
+
+
+# ----- one platform: ids, queue, gate -----
+def test_unique_ids_per_keeper():
+    p = platform()
+    assert [p.new_id() for _ in range(3)] == ["start1-1", "start1-2", "start1-3"]
+
+
+def test_call_entries_use_a_closed_key_list():
+    p = platform()
+    entry = p.make("call", caller="platform-a/x", api_base="http://secret", error_str="boom", headers={"a": 1})
+    assert "api_base" not in entry and "error_str" not in entry and "headers" not in entry
+
+
+def test_gate_closes_on_age_count_and_size_then_recovers():
+    clock = Clock()
+    p = platform(clock=clock)
+    p.keeper.down = True
+    p.enqueue({"id": "1"})
+    assert not p.gate_closed()
+    clock.now += records.GATE_MAX_AGE_SECONDS + 1
+    assert p.gate_closed()
+    p.keeper.down = False
+    assert run(p.drain_once())
+    assert not p.gate_closed()
+    p.keeper.down = True
+    for i in range(records.GATE_MAX_ENTRIES + 1):
+        p.enqueue({"id": str(i)})
+    assert p.gate_closed()
+
+
+def test_allow_drops_the_oldest_and_counts():
+    p = platform(refuse=False)
+    p.keeper.down = True
+    for i in range(records.GATE_MAX_ENTRIES + 5):
+        p.enqueue({"id": str(i)})
+    assert p.waiting() == records.GATE_MAX_ENTRIES and not p.gate_closed()
+    p.keeper.down = False
+    while not run(p.drain_once()):
+        pass
+    assert p.keeper.entries[0]["type"] == "records_dropped" and p.keeper.entries[0]["count"] == 5
+
+
+# ----- the ledger -----
+def ledger_with(**kwargs):
+    clock = Clock()
+    a, b = platform("platform-a", clock=clock, **kwargs), platform("platform-b", clock=clock)
+    return Ledger({"platform-a": a, "platform-b": b}, clock), a, b, clock
+
+
+def report(tokens=33, status="success", alias="platform-a/report-writer", answer="hi there"):
+    return {"status": status, "prompt_tokens": tokens - 3, "completion_tokens": 3, "total_tokens": tokens,
+            "response": {"choices": [{"message": {"content": answer}}]}, "metadata": {"user_api_key_alias": alias},
+            "messages": CHAT["messages"], "error_str": "secret error", "api_base": "http://secret"}
+
+
+def test_write_ahead_then_final_with_the_contract_fields():
+    ledger, a, b, clock = ledger_with()
+    assert run(ledger.start(7, "platform-a/report-writer", "local-model", "chat", CHAT))
+    ledger.note_report(7, report(), None)
+    clock.now += 0.5
+    ledger.note_end(7, 200, False)
+    run(a.drain_once())
+    write_ahead, final = a.keeper.entries
+    assert write_ahead["phase"] == "write_ahead" and write_ahead["prompt_fingerprint"].startswith("hmac-sha256:k1:")
+    assert final["phase"] == "final" and final["outcome"] == "answered" and final["total_tokens"] == 33
+    assert final["cost"] is None and final["model_kind"] == "own" and final["litellm_named_caller"] is True
+    assert final["answer_fingerprint"].startswith("hmac-sha256:k1:") and final["duration_ms"] == 500
+    text = json.dumps(a.keeper.entries)
+    assert "hello" not in text and "hi there" not in text and "secret" not in text and "u1" not in text
+    assert b.keeper.entries == []  # the other platform's keeper gets nothing
+
+
+def test_keep_text_for_one_application_only():
+    ledger, a, _, _ = ledger_with(keep_text=frozenset({"report-writer"}))
+    run(ledger.start(1, "platform-a/report-writer", "m", "chat", CHAT))
+    ledger.note_report(1, report(), 0.0)
+    ledger.note_end(1, 200, False)
+    run(ledger.start(2, "platform-a/sql-helper", "m", "chat", CHAT))
+    ledger.note_report(2, report(alias="platform-a/sql-helper"), None)
+    ledger.note_end(2, 200, False)
+    run(a.drain_once())
+    kept = [e for e in a.keeper.entries if e.get("caller") == "platform-a/report-writer"]
+    other = [e for e in a.keeper.entries if e.get("caller") == "platform-a/sql-helper"]
+    assert all("prompt_text" in e for e in kept) and "answer_text" in kept[-1]
+    assert not any("prompt_text" in e or "answer_text" in e for e in other)
+    assert kept[-1]["cost"] == 0.0
+
+
+def test_final_waits_for_the_report_or_the_wait_time():
+    ledger, a, _, clock = ledger_with()
+    run(ledger.start(1, "platform-a/report-writer", "m", "chat", CHAT))
+    ledger.note_end(1, 200, False)
+    assert len(a.keeper.entries) == 1 and a.waiting() == 0  # no final yet: LiteLLM has not reported
+    clock.now += records.REPORT_WAIT_SECONDS
+    ledger.sweep()
+    run(a.drain_once())
+    final = a.keeper.entries[-1]
+    assert final["outcome"] == "unknown" and final["litellm_named_caller"] is None and final["total_tokens"] is None
+
+
+def test_another_caller_named_raises_an_event(monkeypatch):
+    from gateway.comptech import events
+
+    sent = []
+    monkeypatch.setattr(events, "_sink", sent.append)
+    ledger, a, _, _ = ledger_with()
+    run(ledger.start(1, "platform-a/report-writer", "m", "chat", CHAT))
+    ledger.note_report(1, report(alias="platform-a/sql-helper"), None)
+    assert sent and sent[0]["type"] == "litellm_named_another_caller"
+
+
+def test_keeper_refused_and_shutdown_finals():
+    ledger, a, _, _ = ledger_with()
+    a.keeper.down = True
+    assert not run(ledger.start(1, "platform-a/report-writer", "m", "chat", CHAT))
+    ledger.keeper_refused(1)
+    a.keeper.down = False
+    run(ledger.start(2, "platform-a/report-writer", "m", "chat", CHAT))
+    ledger.stop_all()
+    run(a.drain_once())
+    outcomes = [(e.get("outcome"), e.get("reason")) for e in a.keeper.entries if e.get("phase") == "final"]
+    assert ("refused", "keeper_unavailable") in outcomes and ("gateway_stopped", None) in outcomes
+    assert ledger.open_calls() == 0
+
+
+def test_refusals_are_folded():
+    ledger, a, _, clock = ledger_with()
+    for _ in range(5):
+        ledger.refused("platform-a/report-writer", "requests_per_minute", 429)
+    clock.now += records.FOLD_SECONDS
+    ledger.flush_folds()
+    run(a.drain_once())
+    assert [e["phase"] for e in a.keeper.entries] == ["final", "refusals_folded"]
+    assert a.keeper.entries[1]["folded"] == 4
+
+
+@pytest.mark.parametrize(
+    ("status", "left", "reports", "failed", "outcome"),
+    [
+        (200, False, 1, False, "answered"), (200, False, 1, True, "stream_failed"), (200, True, 1, False, "caller_left"),
+        (408, False, 0, False, "timed_out"), (404, False, 1, True, "model_refused"), (503, False, 1, True, "model_failed"),
+        (None, False, 0, False, "unknown"), (200, False, 0, False, "unknown"),
+    ],
+)
+def test_outcomes(status, left, reports, failed, outcome):
+    call = records.Call(platform(), "platform-a/x", "x", "m", "chat", 0.0, 0.0, "fp")
+    call.status, call.caller_left, call.reports, call.failed_report = status, left, reports, failed
+    assert outcome_of(call) == outcome
+
+
+def test_events_go_to_their_platform_only():
+    ledger, a, b, _ = ledger_with()
+    logged = []
+    sink = records.event_sink_for(ledger, logged.append)
+    sink({"type": "limit_refused", "caller": "platform-b/report-writer"})
+    sink({"type": "something", "caller": None})
+    assert a.waiting() == 0 and b.waiting() == 1 and len(logged) == 2

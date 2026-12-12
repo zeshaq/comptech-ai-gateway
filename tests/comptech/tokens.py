@@ -32,6 +32,10 @@ def jwks(*keys: dict) -> dict:
     return {"keys": list(keys)}
 
 
+def record_key_env(label: str) -> str:
+    return "COMPTECH_GW_RECORD_KEY_" + label.upper().replace("-", "_")
+
+
 def issuer_entry(label: str, issuer: str, jwks_file: str, applications=("report-writer",), **extra) -> dict:
     entry = {
         "label": label,
@@ -42,6 +46,7 @@ def issuer_entry(label: str, issuer: str, jwks_file: str, applications=("report-
         "max_token_lifetime_seconds": 3600,
         "applications": list(applications),
         "default_limits": {"requests_per_minute": 1000, "tokens_per_minute": 1_000_000, "tokens_per_day": 100_000_000},
+        "record": {"file": f"/records/{label}.jsonl", "key_env": record_key_env(label), "key_id": "k1"},
     }
     entry.update(extra)
     return entry

@@ -61,6 +61,7 @@ GOOD_ENV = {
     "COMPTECH_GW_MODEL_API_BASE": "http://10.247.0.2:8000/v1",
     "COMPTECH_GW_MODEL_API_KEY": "none",
     "COMPTECH_GW_SIGNIN_FILE": "/signin/signin.yaml",
+    "COMPTECH_GW_RECORD_KEY_PLATFORM_A": "r" * 40,
 }
 TEST_KEY = "k" * 40
 
@@ -666,14 +667,128 @@ def test_more_than_one_process_refused_in_image():
             IMAGE,
             ["--network", "none", "-e", "LITELLM_MASTER_KEY", "-e", "COMPTECH_GW_MODEL_API_BASE=http://10.247.0.2:8000/v1",
              "-e", "COMPTECH_GW_MODEL_API_KEY=none", "-e", "COMPTECH_GW_SIGNIN_FILE=/signin/signin.yaml",
-             "-v", f"{signin_dir}:/signin:ro"],
+             "-e", "COMPTECH_GW_RECORD_KEY_PLATFORM_A", "-v", f"{signin_dir}:/signin:ro"],
             ["--host", "0.0.0.0", "--port", "4000", "--loop", "asyncio", "--workers", "2"],
-            env={"LITELLM_MASTER_KEY": TEST_KEY},
+            env={"LITELLM_MASTER_KEY": TEST_KEY, "COMPTECH_GW_RECORD_KEY_PLATFORM_A": "r" * 40},
             timeout=240,
         )
     finally:
         _shutil.rmtree(signin_dir, ignore_errors=True)
     assert "Another gateway process is already running" in result.stderr, result.stderr[-3000:]
+
+
+# ----- step 4: the record of every call -----
+CANARY_PROMPT = "canary-prompt-7d1c"
+CANARY_USER = "canary-user-31f9"
+
+
+def _finals(entries: list[dict]) -> list[dict]:
+    return [e for e in entries if e.get("entry") == "call" and e.get("phase") == "final"]
+
+
+def test_every_call_is_recorded_without_text_in_image():
+    from tests.comptech.docker_stack import wait_for
+
+    with Stack(IMAGE) as s:
+        token = s.token()
+        calls = [
+            ("/v1/chat/completions", {**CHAT, "user": CANARY_USER, "messages": [{"role": "user", "content": CANARY_PROMPT}]}),
+            ("/v1/chat/completions", {**CHAT, "stream": True}),
+            ("/v1/completions", {"model": "local-model", "prompt": CANARY_PROMPT, "max_tokens": 5}),
+            ("/v1/embeddings", {"model": "local-model", "input": CANARY_PROMPT}),
+        ]
+        answers = s.probe_many([s.gateway_request("POST", p, b, token=token) for p, b in calls])
+        assert [a["status"] for a in answers] == [200, 200, 200, 200], answers
+        wait_for(lambda: len(_finals(s.record_entries())) >= 4, 60, "four final records")
+        entries = s.record_entries()
+        assert entries[0]["entry"] == "gateway_started" and entries[0]["on_keeper_failure"] == "refuse"
+        write_aheads = [e for e in entries if e.get("phase") == "write_ahead"]
+        finals = _finals(entries)
+        assert len(write_aheads) == 4 and len(finals) == 4
+        assert len({e["id"] for e in entries}) == len(entries)  # every entry has its own id
+        for final in finals:
+            assert final["caller"] == "platform-a/report-writer" and final["model"] == "local-model"
+            assert final["model_kind"] == "own" and final["outcome"] == "answered" and final["status"] == 200
+            assert isinstance(final["total_tokens"], int) and isinstance(final["duration_ms"], int)
+            assert final["prompt_fingerprint"].startswith("hmac-sha256:k1:")
+            assert final["litellm_named_caller"] is True  # step 2's last check
+        text = json.dumps(entries) + s.logs()
+        for secret in (CANARY_PROMPT, CANARY_USER, token, s.master_key, s.record_key, "comptech-stub-reply"):
+            assert secret not in text, secret
+
+
+def test_keep_text_adds_text_for_that_application_only_in_image():
+    from tests.comptech.docker_stack import wait_for
+
+    with Stack(IMAGE, keep_text=("sql-helper",)) as s:
+        body = {**CHAT, "messages": [{"role": "user", "content": CANARY_PROMPT}]}
+        s.probe_many([s.gateway_request("POST", "/v1/chat/completions", body, token=s.token(app=a))
+                      for a in ("sql-helper", "report-writer")])
+        wait_for(lambda: len(_finals(s.record_entries())) >= 2, 60, "two final records")
+        by_caller = {f["caller"]: f for f in _finals(s.record_entries())}
+        assert CANARY_PROMPT in json.dumps(by_caller["platform-a/sql-helper"]["prompt_text"])
+        assert "comptech-stub-reply" in json.dumps(by_caller["platform-a/sql-helper"]["answer_text"])
+        assert "prompt_text" not in by_caller["platform-a/report-writer"]
+
+
+def test_a_keeper_that_cannot_be_written_refuses_calls_in_image():
+    from tests.comptech.docker_stack import wait_for
+
+    with Stack(IMAGE, limits={"requests_per_minute": 3}) as s:
+        assert s.gateway_call("POST", "/v1/chat/completions", CHAT)["status"] == 200
+        (s.records_dir / "platform-a.jsonl").unlink()  # the keeper must reopen the file, and cannot
+        s.records_dir.chmod(0o555)
+        answer = s.gateway_call("POST", "/v1/chat/completions", CHAT)
+        assert answer["status"] == 503 and "record keeper cannot be reached" in answer["body"], answer
+        assert s.gateway_call("GET", "/health/readiness")["status"] == 200  # records never fail the probes
+        s.records_dir.chmod(0o777)
+        # The refused call gave its request back: two more calls fit in the limit of 3.
+        statuses = [s.gateway_call("POST", "/v1/chat/completions", CHAT)["status"] for _ in range(2)]
+        assert statuses == [200, 200], statuses
+        wait_for(lambda: any(f.get("reason") == "keeper_unavailable" for f in _finals(s.record_entries())), 60,
+                 "the refused call's final record")
+
+
+def test_refusals_and_events_reach_the_keeper_in_image():
+    from tests.comptech.docker_stack import wait_for
+
+    with Stack(IMAGE, limits={"requests_per_minute": 1}) as s:
+        s.probe_many([s.gateway_request("POST", "/v1/chat/completions", CHAT) for _ in range(4)])
+        wait_for(lambda: any(e.get("entry") == "event" and e.get("type") == "limit_refused" for e in s.record_entries()),
+                 60, "the limit event in the keeper")
+        refused = [f for f in _finals(s.record_entries()) if f.get("outcome") == "refused"]
+        assert len(refused) == 1 and refused[0]["reason"] == "requests_per_minute"  # the rest are folded
+
+
+def test_a_caller_leaving_a_stream_is_recorded_in_image():
+    from tests.comptech.docker_stack import wait_for
+
+    body = {"model": "local-model", "prompt": "write", "max_tokens": 50, "stream": True}
+    with Stack(IMAGE) as s:
+        s.probe_many([{**s.gateway_request("POST", "/v1/completions", body), "leave_after_first_chunk": True}])
+        wait_for(lambda: any(f.get("outcome") == "caller_left" for f in _finals(s.record_entries())), 90,
+                 "a caller_left final record")
+
+
+def test_shutdown_writes_finals_and_a_stop_note_in_image():
+    from tests.comptech.docker_stack import wait_for
+
+    with Stack(IMAGE) as s:
+        assert s.gateway_call("POST", "/v1/chat/completions", CHAT)["status"] == 200
+        docker("stop", "-t", "30", s.gateway)
+        entries = s.record_entries()
+        assert entries[-1]["entry"] == "gateway_stopped" and entries[-1]["waiting_left"] == 0
+        assert len(_finals(entries)) == 1
+
+
+def test_the_http_keeper_in_image():
+    from tests.comptech.docker_stack import wait_for
+
+    with Stack(IMAGE, record_mode="http") as s:
+        assert s.gateway_call("POST", "/v1/chat/completions", CHAT)["status"] == 200
+        wait_for(lambda: len(_finals(s.record_entries())) >= 1, 60, "a final record at the HTTP keeper")
+        kinds = {e.get("entry") for e in s.record_entries()}
+        assert {"gateway_started", "call"} <= kinds
 
 
 def test_nothing_served_without_start_up_checks():

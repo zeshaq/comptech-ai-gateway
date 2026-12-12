@@ -72,15 +72,21 @@ assert BODY_KINDS.keys() <= COMPTECH_EXACT_PATHS
 
 
 class _Refusal(Exception):
-    def __init__(self, status: int, message: str, identity=None, retry_after: int | None = None) -> None:
+    def __init__(self, status: int, message: str, identity=None, retry_after: int | None = None,
+                 reason: str | None = None) -> None:
         self.status = status
         self.message = message
         self.identity = identity
         self.retry_after = retry_after
+        self.reason = reason  # a short category for the record of a refusal
 
 
 def _limit_refusal(error: LimitError, identity) -> "_Refusal":
-    return _Refusal(429, error.message, identity, error.retry_after)
+    return _Refusal(429, error.message, identity, error.retry_after, reason=error.limit)
+
+
+_REASONS: Final[Mapping[int, str]] = {400: "body", 405: "method", 413: "body_too_large", 415: "body_form", 429: "limit"}
+KEEPER_DOWN: Final = "This platform's record keeper cannot be reached, so calls cannot be recorded. Try again shortly."
 
 
 # What the log says for a refusal after sign-in. Fixed words only: the caller's own message
@@ -204,11 +210,13 @@ class RequestFilter:
     def __init__(
         self, inner: ASGIApp, model_names: frozenset[str], signin: SignIn, max_body_bytes: int | None = None,
         limiter: Limiter | None = None,
+        ledger=None,
     ) -> None:
         self.inner = inner
         self.model_names = model_names
         self.signin = signin
         self.limiter = limiter
+        self.ledger = ledger  # records.Ledger (step 4)
         # Nothing is served until main.py's start-up checks have passed (set there).
         # With uvicorn's lifespan switched off they never run, so every answer stays 503.
         self.ready = False
@@ -247,14 +255,19 @@ class RequestFilter:
                     tokens, data = estimate(BODY_KINDS[scope["path"]], data, body_bytes,
                                             self.signin.default_max_tokens_for(identity.name))
                 body = serialise(data)
-                if self.limiter is not None:  # last: nothing after a reservation can refuse the call
+                if self.limiter is not None:
                     try:
                         reservation = self.limiter.reserve(identity.name, tokens)
                     except LimitError as e:
                         raise _limit_refusal(e, identity) from None
+                if self.ledger is not None and reservation is not None:
+                    await self._write_ahead(reservation, identity, scope["path"], data)
         except _Refusal as refusal:
             for caller, second in counted:  # a refused call is not counted as a request
                 self.limiter.forget_request(caller, second)
+            if self.ledger is not None and refusal.identity is not None and refusal.status not in (401, 403, 503):
+                self.ledger.refused(refusal.identity.name, refusal.reason or _REASONS.get(refusal.status, "refused"),
+                                    refusal.status)
             # Sign-in refusals log themselves; limit refusals are events (limits.py).
             if refusal.identity is not None and refusal.status not in (401, 403, 429):
                 _log_refusal(refusal.status, _LOGGED_REASONS.get(refusal.status, "refused"), refusal.identity)
@@ -270,17 +283,31 @@ class RequestFilter:
         if reservation is not None:
             state[RESERVATION_SCOPE_KEY] = reservation
         answer_status: list[int] = []
+        caller_left: list[bool] = []
+        answer_done: list[bool] = []
 
         async def send_and_note(message: Message) -> None:
             if message["type"] == "http.response.start":
                 answer_status.append(message.get("status", 0))
+            elif message["type"] == "http.response.body" and not message.get("more_body", False):
+                answer_done.append(True)
             await send(message)
 
+        async def receive_and_note() -> Message:
+            message = await receive()
+            if message["type"] == "http.disconnect" and not answer_done:
+                caller_left.append(True)  # the caller went away before the answer was complete
+            return message
+
         try:
-            await self.inner({**scope, "headers": headers, "state": state}, receive, _filter_answer_headers(send_and_note))
+            await self.inner({**scope, "headers": headers, "state": state}, receive_and_note,
+                             _filter_answer_headers(send_and_note))
         finally:
+            status = answer_status[0] if answer_status else None
             if reservation is not None:
-                self.limiter.end(reservation, answer_status[0] if answer_status else None)
+                self.limiter.end(reservation, status)
+                if self.ledger is not None:
+                    self.ledger.note_end(reservation, status, bool(caller_left))
 
     async def _check(self, scope: Scope, receive: Receive, counted: list):
         """Raise _Refusal, or return (identity, checked body data, body size); data is None for a GET,
@@ -292,6 +319,8 @@ class RequestFilter:
         if scope.get("query_string"):
             raise _Refusal(400, "Query strings are not accepted by this gateway.")
         identity = None if path in PROBE_PATHS else self._sign_in(scope)
+        if identity is not None and self.ledger is not None and self.ledger.gate_closed(identity.name):
+            raise _Refusal(503, KEEPER_DOWN, identity, reason="keeper_unavailable")  # before counting or reading
         if identity is not None and self.limiter is not None:
             try:
                 counted.append((identity.name, self.limiter.check_request(identity.name)))  # before the body is read
@@ -324,6 +353,22 @@ class RequestFilter:
         body = await self._read_body(receive)
         # Parsing a large body takes time; keep it off the event loop that serves other calls.
         return identity, await run_in_threadpool(check_and_parse, path, body, self.model_names), len(body)
+
+    async def _write_ahead(self, reservation: int, identity, path: str, data: dict) -> None:
+        """Write the record before the call. If the keeper cannot take it and the platform refuses in that
+        case (the default), give the call's limits back and refuse it."""
+        model = data.get("model", "")
+        if await self.ledger.start(reservation, identity.name, model, BODY_KINDS[path], data):
+            return
+        platform = self.ledger.platform_of(identity.name)
+        if platform.refuse:
+            self.limiter.cancel(reservation)
+            self.ledger.keeper_refused(reservation)
+            raise _Refusal(503, KEEPER_DOWN, identity, reason="keeper_unavailable")
+        from gateway.comptech.events import emit_event, utc_now_text
+        import time as _time
+
+        emit_event({"type": "call_not_recorded_in_advance", "caller": identity.name, "at": utc_now_text(_time.time())})
 
     def _sign_in(self, scope: Scope):
         """Refuse before reading or parsing anything a caller has not signed for."""

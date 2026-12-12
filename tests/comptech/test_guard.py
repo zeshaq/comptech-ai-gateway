@@ -438,7 +438,11 @@ def test_enforce_passes_with_shipped_settings(monkeypatch, tmp_path: Path):
     monkeypatch.chdir(tmp_path)
     signin_file = write_signin(tmp_path / "signin", [issuer_entry("platform-a", "https://idp.svc/r", str(tmp_path / "signin" / "a.json"))],
                                {"a.json": jwks(public_jwk(rsa_key("a"), "k"))})
-    guard.enforce(good_env(CONFIG_FILE_PATH=str(SHIPPED), COMPTECH_GW_MODEL_API_KEY="none", COMPTECH_GW_SIGNIN_FILE=str(signin_file)))
+    real_isdir, real_access = guard.os.path.isdir, guard.os.access
+    monkeypatch.setattr(guard.os.path, "isdir", lambda p: p == "/records" or real_isdir(p))
+    monkeypatch.setattr(guard.os, "access", lambda p, mode: p == "/records" or real_access(p, mode))
+    guard.enforce(good_env(CONFIG_FILE_PATH=str(SHIPPED), COMPTECH_GW_MODEL_API_KEY="none", COMPTECH_GW_SIGNIN_FILE=str(signin_file),
+                           COMPTECH_GW_RECORD_KEY_PLATFORM_A="r" * 40))
 
 
 def test_hook_path_matches_the_hook():

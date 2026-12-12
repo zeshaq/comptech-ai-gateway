@@ -97,6 +97,8 @@ def after_start_up_problems(
             missing = sorted(REQUIRED_CALLBACK_CLASSES - in_list)
             if missing:
                 problems.append(f"The gateway's own callbacks are missing from {list_name}: {', '.join(missing)}.")
+        if getattr(litellm_module, "turn_off_message_logging", False):
+            problems.append("LiteLLM's message logging must stay on: without it every fingerprint would be of redacted text.")
         if getattr(litellm_module, "num_retries", None) != 0:
             problems.append("LiteLLM's retries must be off (num_retries 0): a retry is model work it reports as 0 tokens.")
     router_for_retries = getattr(proxy_server, "llm_router", None)

@@ -103,6 +103,27 @@ Every registered application has three limits, set per issuer in the sign-in fil
 - Each refusal is an event line, `comptech-event: {...}`: the first of a burst at once, later ones folded and counted in a closing event. Step 4 sends events to the record keeper.
 - **One process.** Counts live in the gateway's memory: a container started with `--workers` stops. Run one copy per platform; several copies, or a restart, do not share or keep counts (open points in `docs/comptech/plan-step-3.md`).
 
+## The record of every call (step 4)
+
+Each platform names its own record keeper in the sign-in file:
+
+```yaml
+    record:
+      file: /records/platform-a.jsonl            # a file on a volume mounted at /records; or:
+      # url: https://records.platform-a.svc/v1/entries, with token_env (and ca_file, or allow_plain_http: true)
+      key_env: COMPTECH_GW_RECORD_KEY_PLATFORM_A  # the fingerprint secret, at least 32 characters
+      key_id: k1
+      on_keeper_failure: refuse                   # or allow: a recorded choice
+    application_settings:
+      report-writer: {keep_text: false}           # true only where a bank turns text keeping on
+```
+
+- Every model call gets a record before it runs (the call waits until the keeper has it) and a final record once it has ended: the time, the application, the model and its kind, the outcome, the status, token counts, cost if known, how long it took, fingerprints of the prompt and the answer, and whether LiteLLM named the same application.
+- If the keeper cannot take the record before a call, the call is refused with 503 and its limits are given back (unless `on_keeper_failure: allow`). If final records cannot be written for 60 seconds (or 1,000 or 50 MB wait), that platform's calls are refused until they are written; other platforms and the health probes are not affected.
+- Calls refused after sign-in, and events (limit refusals, calls with no count), go to the same keeper. Each entry has a unique id (`<start-up id>-<number>`), sent to an HTTP keeper as `Idempotency-Key`: the keeper must store an id once. Each start and shutdown is noted.
+- **Fingerprints** are keyed hashes (version 1, defined in `fingerprint.py`): the same text gives the same fingerprint, but the text cannot be read back. To match a text later: `python -m gateway.comptech.fingerprint --key-env COMPTECH_GW_RECORD_KEY_PLATFORM_A --key-id k1 --application report-writer --field prompt --kind chat < body.json`.
+- The file keeper writes one JSON line per entry, flushed to disk, mode 0600, and reopens the file if it was rotated. Mount a `comptech-gw-` volume at `/records`.
+
 ## Test
 
 Tests live in `tests/comptech/`. Unit and repository tests need only Python with `pytest`, `starlette`, `httpx` and `pyyaml`:

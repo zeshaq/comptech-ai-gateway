@@ -47,9 +47,12 @@ ISSUER_KEYS: Final = frozenset(
     {
         "label", "issuer", "audience", "jwks_file", "jwks_url", "jwks_ca_file", "allow_plain_http",
         "application_claim", "required_claims", "max_token_lifetime_seconds", "applications",
-        "default_limits", "application_limits", "default_max_tokens",
+        "default_limits", "application_limits", "default_max_tokens", "record", "application_settings",
     }
 )
+RECORD_KEYS: Final = frozenset({"file", "url", "ca_file", "allow_plain_http", "token_env", "key_env", "key_id", "on_keeper_failure"})
+OWN_ENV: Final = re.compile(r"COMPTECH_GW_[A-Z0-9_]{1,60}")
+KEY_ID: Final = re.compile(r"[A-Za-z0-9._-]{1,16}")
 LIMIT_KEYS: Final = ("requests_per_minute", "tokens_per_minute", "tokens_per_day")
 LABEL: Final = re.compile(r"[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?")
 APPLICATION_ID: Final = re.compile(r"[A-Za-z0-9._-]{1,64}")
@@ -261,6 +264,8 @@ class Issuer:
     default_limits: Mapping[str, int] = field(default_factory=dict)
     application_limits: Mapping[str, Mapping[str, int]] = field(default_factory=dict)
     default_max_tokens: int = 1024
+    record: Mapping[str, object] = field(default_factory=dict)
+    keep_text: frozenset[str] = frozenset()
 
 
 def _scheme(url: object) -> str:
@@ -327,6 +332,63 @@ def issuer_problems(entry: object, address_problem: Callable[[str], str | None])
     elif len(set(apps)) != len(apps):
         problems.append(f"{where} lists an application twice.")
     problems += _limit_problems(entry, where, apps if isinstance(apps, list) else [])
+    problems += _record_problems(entry, where, apps if isinstance(apps, list) else [], address_problem)
+    return problems
+
+
+def _record_problems(entry: Mapping, where: str, apps: list, address_problem: Callable[[str], str | None]) -> list[str]:
+    """The record keeper's settings (step 4). The environment settings they name are checked by the guard."""
+    record = entry.get("record")
+    if not isinstance(record, Mapping):
+        return [f"{where}: record is required: every platform's calls are recorded."]
+    problems = []
+    extra = sorted(str(k) for k in record if k not in RECORD_KEYS)
+    if extra:
+        problems.append(f"{where}: record has settings this gateway does not accept: {', '.join(extra)}.")
+    has_file, has_url = "file" in record, "url" in record
+    if has_file == has_url:
+        problems.append(f"{where}: record needs exactly one of file or url.")
+    if has_file:
+        path = record["file"]
+        if not isinstance(path, str) or not re.fullmatch(r"/records/[A-Za-z0-9._-]{1,100}", path) or ".." in path:
+            problems.append(f"{where}: record file must be a plain file name under /records/.")
+    plain_http = record.get("allow_plain_http") is True
+    if "allow_plain_http" in record and not isinstance(record["allow_plain_http"], bool):
+        problems.append(f"{where}: record allow_plain_http must be true or false.")
+    if has_url:
+        url = record["url"]
+        scheme = _scheme(url)
+        if scheme != "https" and not (scheme == "http" and plain_http):
+            problems.append(f"{where}: record url must be an https address (http only with allow_plain_http: true).")
+        elif "?" in url or "#" in url:
+            problems.append(f"{where}: record url may not have a query string.")
+        else:
+            reason = address_problem(url)
+            if reason:
+                problems.append(f"{where}: record url is not on the local network: {reason}.")
+        if not (isinstance(record.get("token_env"), str) and OWN_ENV.fullmatch(record["token_env"])):
+            problems.append(f"{where}: record token_env must name a COMPTECH_GW_ setting holding the keeper's token.")
+    else:
+        for key in ("token_env", "ca_file", "allow_plain_http"):
+            if key in record:
+                problems.append(f"{where}: record {key} only goes with url.")
+    if "ca_file" in record and not isinstance(record["ca_file"], str):
+        problems.append(f"{where}: record ca_file must be a path.")
+    if not (isinstance(record.get("key_env"), str) and OWN_ENV.fullmatch(record["key_env"])):
+        problems.append(f"{where}: record key_env must name a COMPTECH_GW_ setting holding the fingerprint key.")
+    if not (isinstance(record.get("key_id"), str) and KEY_ID.fullmatch(record["key_id"])):
+        problems.append(f"{where}: record key_id must be 1 to 16 letters, digits, dots, underscores or hyphens.")
+    if record.get("on_keeper_failure", "refuse") not in ("refuse", "allow"):
+        problems.append(f"{where}: record on_keeper_failure must be refuse or allow.")
+    settings = entry.get("application_settings", {})
+    if not isinstance(settings, Mapping):
+        problems.append(f"{where}: application_settings must map applications to settings.")
+    else:
+        for app, values in settings.items():
+            if app not in apps:
+                problems.append(f"{where}: application_settings names {app!r}, which is not a registered application.")
+            elif not isinstance(values, Mapping) or set(values) != {"keep_text"} or not isinstance(values["keep_text"], bool):
+                problems.append(f"{where}: the settings for {app!r} may give only keep_text, true or false.")
     return problems
 
 
@@ -366,6 +428,11 @@ def settings_problems(settings: object, address_problem: Callable[[str], str | N
     problems = []
     for entry in issuers:
         problems += issuer_problems(entry, address_problem)
+    records = [e.get("record") for e in issuers if isinstance(e, Mapping) and isinstance(e.get("record"), Mapping)]
+    for key in ("file", "url", "token_env", "key_env"):
+        values = [r[key] for r in records if key in r]
+        if len(set(map(str, values))) != len(values):
+            problems.append(f"Each platform needs its own record {key}: records of one platform must never reach another's.")
     labels = [e.get("label") for e in issuers if isinstance(e, Mapping)]
     values = [e.get("issuer") for e in issuers if isinstance(e, Mapping)]
     if len(set(map(str, labels))) != len(labels):
@@ -395,6 +462,8 @@ def build_issuers(settings: Mapping, clock: Callable[[], float] = time.monotonic
             default_limits=dict(entry["default_limits"]),
             application_limits={k: dict(v) for k, v in (entry.get("application_limits") or {}).items()},
             default_max_tokens=entry.get("default_max_tokens", 1024),
+            record=dict(entry["record"]),
+            keep_text=frozenset(a for a, v in (entry.get("application_settings") or {}).items() if v.get("keep_text")),
         )
         if url:
             issuer.fetcher = KeyFetcher(issuer.label, url, store, getter_factory(entry.get("jwks_ca_file")), clock, early_gap)

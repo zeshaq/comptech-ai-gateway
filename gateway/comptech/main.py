@@ -19,6 +19,7 @@ Order matters:
 import asyncio
 import json
 import os
+import time
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
 from typing import Final
@@ -63,6 +64,8 @@ from starlette.types import Lifespan  # noqa: E402
 
 from gateway.comptech.allowlist import is_allowed  # noqa: E402
 from gateway.comptech.checks import after_start_up_problems, callback_classes, loop_problem  # noqa: E402
+from gateway.comptech import events as _events  # noqa: E402
+from gateway.comptech import records as _records  # noqa: E402
 from gateway.comptech.events import RefusalEvents  # noqa: E402
 from gateway.comptech.limits import Limiter  # noqa: E402
 from gateway.comptech.request_filter import RequestFilter, stop_when_ended  # noqa: E402
@@ -82,11 +85,34 @@ SIGNIN: Final = SignIn(
 )
 REFUSAL_EVENTS: Final = RefusalEvents()
 LIMITER: Final = Limiter(SIGNIN.limits_for, REFUSAL_EVENTS)
+
+
+def _keeper(record: dict):
+    if "file" in record:
+        return _records.FileKeeper(record["file"])
+    return _records.HttpKeeper(record["url"], os.environ[record["token_env"]], record.get("ca_file"))
+
+
+START_UP_ID: Final = _records.new_start_up_id()
+PLATFORMS: Final = {
+    issuer.label: _records.PlatformRecords(
+        issuer.label,
+        _keeper(issuer.record),
+        os.environ[issuer.record["key_env"]].encode(),
+        issuer.record["key_id"],
+        issuer.keep_text,
+        issuer.record.get("on_keeper_failure", "refuse") == "refuse",
+        START_UP_ID,
+    )
+    for issuer in SIGNIN.issuers.values()
+}
+LEDGER: Final = _records.Ledger(PLATFORMS)
+_events.set_sink(_records.event_sink_for(LEDGER, _events._log_sink))  # events go to each platform's keeper
 # The usage recorder reads real token counts from LiteLLM's record of each call (usage.py).
 # Registered before start-up, so LiteLLM puts it in every callback list; checks.py requires it.
 import litellm as _litellm  # noqa: E402
 
-_litellm.callbacks.append(UsageRecorder(LIMITER))
+_litellm.callbacks.append(UsageRecorder(LIMITER, LEDGER))
 # No retries by LiteLLM's router: each retry is model work that LiteLLM reports as 0 tokens.
 # A caller that wants a retry sends the call again, and it is counted again.
 _litellm.num_retries = 0
@@ -108,6 +134,7 @@ async def _housekeeping() -> None:
             LIMITER.sweep()
             LIMITER.flush_unreported()
             REFUSAL_EVENTS.flush()
+            LEDGER.sweep()
             failures = 0
         except Exception as e:
             failures += 1
@@ -132,6 +159,14 @@ async def _comptech_lifespan(
             problems.append(loop_reason)
         if os.getpid() != ONE_PROCESS_PID:  # a launcher that imported the gateway and then forked
             problems.append("The gateway was started in a forked process. Run one process: limits are counted in its memory.")
+        # Each platform's record keeper must take a start note, or nothing could be recorded.
+        if not problems:
+            for platform in PLATFORMS.values():
+                note = platform.make("gateway_started", start_up_id=START_UP_ID, on_keeper_failure=(
+                    "refuse" if platform.refuse else "allow"), keep_text=sorted(platform.keep_text),
+                    at=_records.utc_text(time.time()))
+                if not await platform.write_now(note):
+                    problems.append(f"The record keeper of the platform {platform.label!r} cannot be written.")
         # Keys from issuers' addresses: the first fetch must work, then they refresh in the background.
         if not problems:
             for fetcher in SIGNIN.fetchers():
@@ -146,6 +181,7 @@ async def _comptech_lifespan(
         print("comptech-gateway: callbacks=" + json.dumps(sorted(callback_classes(litellm))), flush=True)
         refreshers = [asyncio.create_task(f.run(), name=f"keys-{f.label}") for f in SIGNIN.fetchers()]
         refreshers.append(asyncio.create_task(_housekeeping(), name="housekeeping"))
+        refreshers += [asyncio.create_task(p.run(), name=f"records-{p.label}") for p in PLATFORMS.values()]
         app.ready = True
         for task in refreshers:
             # These tasks must run for the life of the gateway; if one ever ends, stop serving.
@@ -159,8 +195,15 @@ async def _comptech_lifespan(
             await asyncio.gather(*refreshers, return_exceptions=True)
             REFUSAL_EVENTS.flush(everything=True)  # do not lose folded refusals at shutdown
             LIMITER.flush_unreported()
+            LEDGER.stop_all()  # a final record for every open call
+            LEDGER.flush_folds(everything=True)
+            for platform in PLATFORMS.values():
+                await platform.drain(_records.SHUTDOWN_DRAIN_SECONDS)
+                await platform.write_now(platform.make("gateway_stopped", start_up_id=START_UP_ID,
+                                                       waiting_left=platform.waiting(), at=_records.utc_text(time.time())))
+                await platform.keeper.close()
 
 
 litellm_app.router.lifespan_context = _comptech_lifespan
 
-app: Final = RequestFilter(litellm_app, model_names=MODEL_NAMES, signin=SIGNIN, limiter=LIMITER)
+app: Final = RequestFilter(litellm_app, model_names=MODEL_NAMES, signin=SIGNIN, limiter=LIMITER, ledger=LEDGER)

@@ -232,6 +232,12 @@ class Limiter:
         if r.reported > 0:  # a sum of zero never lowers the charge
             self._set(r, r.reported, r.reported)
 
+    def cancel(self, rid: int) -> None:
+        """A reserved call that never ran (refused afterwards): give back its minute and day."""
+        r = self._open.pop(rid, None)
+        if r is not None:
+            self._set(r, 0, 0)
+
     def end(self, rid: int, status: int | None = None) -> None:
         r = self._open.get(rid)
         if r is not None and r.ended_at is None:

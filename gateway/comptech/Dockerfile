@@ -41,7 +41,9 @@ COPY gateway/comptech/apk-packages.txt /tmp/apk-packages.txt
 RUN apk add --no-cache $(cat /tmp/apk-packages.txt) && rm /tmp/apk-packages.txt
 COPY --from=builder /app /app
 # Readable by any user: OpenShift runs images as an arbitrary user ID in group 0.
-RUN chmod -R a+rX /app
+# /records: where the file record keeper writes (mount a volume there); writable by the
+# gateway's user and by group 0, for an arbitrary user ID.
+RUN chmod -R a+rX /app && mkdir -p /records && chown 65532:0 /records && chmod 0770 /records
 
 # Offline settings from BRANDING.md, lazy routes registered at start-up, and
 # LITELLM_MODE=PRODUCTION so LiteLLM never reads a .env file.

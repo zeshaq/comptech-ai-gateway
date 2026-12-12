@@ -436,7 +436,7 @@ def load_settings(path: str) -> tuple[object, list[str]]:
         return None, [f"The settings file {path} is not valid YAML."]
 
 
-def check_signin_file(path: str, resolve=None) -> list[str]:
+def check_signin_file(path: str, resolve=None, environ: Mapping[str, str] | None = None) -> list[str]:
     """The sign-in file (COMPTECH_GW_SIGNIN_FILE): its rules, its key files, and its key addresses."""
     try:
         data = signin.load_settings_file(path)
@@ -469,6 +469,35 @@ def check_signin_file(path: str, resolve=None) -> list[str]:
                     signin.load_jwks(f.read())
             except (OSError, ValueError) as e:
                 problems.append(f"The issuer {entry['label']!r}: its key file is refused: {e}")
+        problems += _record_environment_problems(entry, environ)
+    return problems
+
+
+def _record_environment_problems(entry: Mapping, environ: Mapping[str, str] | None) -> list[str]:
+    """The record keeper's secrets, folder and certificate file, for one issuer (step 4)."""
+    record, label = entry["record"], entry["label"]
+    problems = []
+    if environ is not None:
+        key = environ.get(record["key_env"], "")
+        if len(key) < MIN_MASTER_KEY_LENGTH:
+            problems.append(f"The issuer {label!r}: {record['key_env']} must hold a fingerprint key of at least {MIN_MASTER_KEY_LENGTH} characters.")
+        elif key == environ.get(MASTER_KEY_ENV):
+            problems.append(f"The issuer {label!r}: the fingerprint key must not be the master key.")
+        if "token_env" in record:
+            token = environ.get(record["token_env"], "")
+            if len(token) < 16:
+                problems.append(f"The issuer {label!r}: {record['token_env']} must hold the record keeper's token.")
+            elif token == environ.get(MASTER_KEY_ENV) or token == key:
+                problems.append(f"The issuer {label!r}: the record keeper's token must be a secret of its own.")
+    if "file" in record and environ is not None:  # a run-time check, like the secrets above
+        folder = os.path.dirname(record["file"])
+        if not os.path.isdir(folder) or not os.access(folder, os.W_OK):
+            problems.append(f"The issuer {label!r}: the record folder {folder} is missing or cannot be written. Mount a volume there.")
+    if "ca_file" in record:
+        try:
+            ssl.create_default_context(cafile=record["ca_file"])
+        except (ssl.SSLError, OSError, ValueError):
+            problems.append(f"The issuer {label!r}: record ca_file holds no usable certificate.")
     return problems
 
 
@@ -498,7 +527,7 @@ def collect_problems(environ: Mapping[str, str]) -> list[str]:
         problems += check_hook_not_shadowed(path)
     signin_path = environ.get(SIGNIN_FILE_ENV)
     if signin_path:
-        problems += check_signin_file(signin_path, resolve_host)
+        problems += check_signin_file(signin_path, resolve_host, environ)
     return problems
 
 

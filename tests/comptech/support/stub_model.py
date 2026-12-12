@@ -26,6 +26,7 @@ COUNTS: Counter = Counter()
 COUNTS_LOCK = threading.Lock()
 SEEN_AUTHORIZATION: list = []  # every Authorization header received on model calls
 JWKS_STATE = {"hang": False}  # the key set at /jwks is read from /signin/a.json
+RECORDS: dict = {}  # the stub's HTTP record keeper: entries by idempotency key, each stored once
 CHAT_STATE = {"fail": False, "slow": False}  # "fail-chat": model calls answer 500; "slow-chat": they wait 6 s
 
 
@@ -44,6 +45,9 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/counts":
             with COUNTS_LOCK:
                 self._send(200, dict(COUNTS))
+        elif self.path == "/records-api":
+            with COUNTS_LOCK:
+                self._send(200, list(RECORDS.values()))
         elif self.path == "/seen":
             with COUNTS_LOCK:
                 self._send(200, list(SEEN_AUTHORIZATION))
@@ -63,6 +67,14 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         length = int(self.headers.get("content-length", 0))
         request = json.loads(self.rfile.read(length) or b"{}")
+        if self.path == "/records-api":
+            if not (self.headers.get("authorization") or "").startswith("Bearer record-token-"):
+                self._send(401, {"error": "no token"})
+                return
+            with COUNTS_LOCK:
+                RECORDS.setdefault(self.headers.get("idempotency-key"), request)
+            self._send(201, {"ok": True})
+            return
         with COUNTS_LOCK:
             COUNTS[self.path] += 1
             if self.path.startswith("/v1/"):

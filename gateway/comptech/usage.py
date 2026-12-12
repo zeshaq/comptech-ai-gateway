@@ -8,7 +8,9 @@ the reservation number our sign-in hook put in the identity's metadata:
 - ``standard_logging_object["total_tokens"]``
 - ``standard_logging_object["metadata"]["user_api_key_auth_metadata"]["comptech_reservation"]``
 
-It reads numbers only: no prompt or answer text.
+For the record of the call (step 4) it also hands the ledger LiteLLM's record: token counts, the
+status, the assembled answer (fingerprinted there, kept as text only where a bank turned that on)
+and the caller's name LiteLLM used.
 """
 
 from litellm.integrations.custom_logger import CustomLogger
@@ -16,14 +18,19 @@ from litellm.integrations.custom_logger import CustomLogger
 from gateway.comptech.limits import Limiter, reservation_and_tokens
 
 class UsageRecorder(CustomLogger):
-    def __init__(self, limiter: Limiter) -> None:
+    def __init__(self, limiter: Limiter, ledger=None) -> None:
         super().__init__()
         self.limiter = limiter
+        self.ledger = ledger  # records.Ledger (step 4)
 
     def _record(self, kwargs: object) -> None:
         try:
             rid, tokens = reservation_and_tokens(kwargs)
             self.limiter.report(rid, tokens)
+            if self.ledger is not None:
+                record = kwargs.get("standard_logging_object") or {}
+                # Cost from LiteLLM's own value, which is None when unknown (its record turns that into 0.0).
+                self.ledger.note_report(rid, record, kwargs.get("response_cost"))
         except Exception:
             pass  # a report that cannot be read leaves the reservation at its estimate
 

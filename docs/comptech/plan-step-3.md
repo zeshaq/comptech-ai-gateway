@@ -1,101 +1,108 @@
 # Plan: step 3, limits per application
 
-Written on 12 December 2026, after step 2 was finished (`78d8bb9bae`). Status: **draft; the recommended choices are taken under the owner's standing rule; to be reviewed by Fable, then built.**
+Written on 12 December 2026, after step 2 was finished (`78d8bb9bae`). Revised the same day after a Fable review (high effort). Status: **approved under the owner's standing rule to take the recommended choices; being built.**
 
-The contract is `datamesh-integration.md`, section "3. Limits per application": requests per minute, tokens per minute and a budget per day, per application; a refusal is HTTP 429 with a plain sentence; each refusal emits an **event** that DataMesh will turn into alerts (the call record, step 4, carries events out of the gateway).
+The contract is `datamesh-integration.md`, section "3. Limits per application": requests per minute, tokens per minute and a budget per day, per application; a refusal is HTTP 429 with a plain sentence; each refusal emits an **event** that DataMesh turns into alerts. The events leave the gateway with the call record in step 4; until then they are written to the gateway's log through one function that step 4 re-points.
 
 Words used here:
 
-- **Application:** the identity from step 2, `label/application` (for example `platform-a/report-writer`).
-- **Window:** the last 60 seconds for "per minute" limits; the current day (UTC, 00:00 to 24:00) for the daily budget.
-- **Reservation:** tokens set aside for a call before it runs, because the real count is only known afterwards; replaced by the real count when it arrives.
-- **Event:** one line in the gateway's log, in JSON, describing something DataMesh must know about (here: a refusal for a limit).
+- **Application:** the identity from step 2, `label/application`.
+- **Window:** the last 60 seconds, kept as 60 one-second counters, for "per minute" limits; the UTC day for the daily budget.
+- **Reservation:** tokens set aside for a call before it runs, because the real count is known only afterwards.
+- **Event:** one JSON line describing something DataMesh must know about.
 
 ## The approach (recommended, taken)
 
-**Limits live in our own layer, not in LiteLLM's.** LiteLLM's per-key limiter and budgets are MIT, but its budgets need its database and skip models with no price (`feature-licences.md`, section 2), and its limits are tied to its key table. Ours sit in the request filter beside sign-in, with the same identity, and need no database.
+**Limits live in our own layer**, beside sign-in, with the same identity and no database. (LiteLLM's budgets need its database and skip models with no price, `feature-licences.md`, section 2.)
 
-**What is counted:**
+**Requests per minute** are counted at sign-in, before the body is read. A call past the limit is refused at once. Refused calls are not counted, so a caller that retries recovers when the window moves on.
 
-1. **Requests per minute:** counted at sign-in, before the body is read. A call past the limit is refused at once, without reading or parsing the body.
-2. **Tokens per minute** and **tokens per day:** each call reserves an estimate before it runs:
-   - the prompt estimate: the body's size in bytes divided by 3, rounded up (deliberately generous for Bangla and other scripts, and needing no tokenizer);
-   - plus the answer allowance: the call's `max_tokens` or `max_completion_tokens`, or 1,024 when it gives neither;
-   - times `n` for chat and completions.
+**Tokens per minute and per day** use reservations:
 
-   If the reservation would take the application past either limit, the call is refused before it reaches the model.
-3. **The real count replaces the reservation.** A small recorder of ours inside LiteLLM (a LiteLLM callback class, MIT, `gateway/comptech/usage.py`) receives each call's real token count from LiteLLM's own record of the call (`standard_logging_object`: prompt, completion and total tokens) and swaps it for the reservation. To match the two, the filter gives each call a reservation number; our sign-in hook puts it in the identity's metadata, which LiteLLM copies into that record (`litellm/proxy/litellm_pre_call_utils.py:2794`).
-4. **A call that fails** before the model answers gives back its reservation (LiteLLM reports zero tokens). A reservation with no report after 10 minutes is kept at its estimate and closed; the estimate is never less than the truth for a call that never reported.
+1. **Before the call:** the filter estimates the call and checks both limits:
+   - prompt: the body's size in bytes divided by 2, rounded up (a rough, generous figure needing no tokenizer); for embeddings given as token numbers, the count of numbers;
+   - answer: `max_tokens` (or `max_completion_tokens`) times `max(n, best_of)` times the number of prompts; embeddings have no answer;
+   - **when a chat or completion call gives no answer limit, the filter writes one into the copy it hands on**: the issuer's `default_max_tokens` (1,024 by default). The model then cannot write more than was reserved.
+2. **During the call:** the reservation counts against both limits.
+3. **Real counts:** a small recorder of ours inside LiteLLM (a LiteLLM callback class, MIT, `gateway/comptech/usage.py`, registered at start-up and part of the pinned callback set) reads each report from LiteLLM's record of the call: the top-level `prompt_tokens`, `completion_tokens` and `total_tokens` of `standard_logging_object`, and the reservation number our sign-in hook put in the identity's metadata, which arrives at `standard_logging_object["metadata"]["user_api_key_auth_metadata"]`. Every report is added, success or failure: LiteLLM retries a failed call (twice by default), so one call can report a failure and then a success, and a dropped stream can report tokens on failure.
+4. **The end of the call is known by the filter** (`try/finally` around the call into LiteLLM). When it ends:
+   - if any report arrived, the reports' sum replaces the reservation, in the minute window (charged to the second the call started) and the day (charged to the day it started);
+   - if none arrived within 30 seconds of the end, the estimate stays in the minute window (the model may have been called), and the day gets it back;
+   - a report arriving later still counts, the same way.
+5. **The day never goes backwards**, and a correction after midnight changes only the day the call started, never the new day.
 
-**The daily budget is in tokens.** Local models have no money price, and the contract says "budget". A money budget comes with hosted models, which are off and are a recorded decision per sensitivity of data (rule 2).
+**The daily budget is in tokens.** Local models have no price. A money budget comes with hosted models, a recorded decision (rule 2). Using tokens for "budget" needs DataMesh's and digidoc's agreement; it is listed as an open point for the owner.
 
-**Refusals:** HTTP 429, a plain sentence naming the limit ("This application has used its 60 requests for this minute."), a `Retry-After` header with the seconds until the window has room, and an event line:
+**Refusals:** HTTP 429, error type `rate_limit_error`, a plain sentence naming the limit ("This application has used its 60 requests for this minute."), and `Retry-After` in whole seconds (at least 1) until the window has room. A call whose estimate alone is more than the whole limit gets its own sentence ("This call alone needs more tokens than this application's limit per minute.") and no `Retry-After`.
+
+**Events** go through one function, `emit_event()` in `gateway/comptech/events.py`, which step 4 re-points to the record keeper:
 
 ```
-comptech-event: {"type": "limit_refused", "caller": "platform-a/report-writer", "limit": "requests_per_minute", "limit_value": 60, "retry_after_seconds": 12, "at": "2026-12-12T10:15:03Z"}
+comptech-event: {"type": "limit_refused", "caller": "platform-a/report-writer", "limit": "requests_per_minute", "limit_value": 60, "retry_after_seconds": 12, "at": "2026-12-12T10:15:03Z", "folded": 0}
 ```
 
-Events are rate-limited per application and limit to one per 10 seconds, so a caller hammering a closed limit cannot flood the log; the count of refusals folded into the next event is included (`"folded": 37`).
+The first refusal of a burst is sent at once; further refusals for the same application and limit within 10 seconds are folded; a background task sends a closing event with the folded count when a burst has been quiet for 10 seconds. No prompt, token or key text is ever in an event.
 
-**One process.** Counts are kept in the gateway's memory. More than one process (uvicorn workers, or several copies of the container) would each keep their own counts and multiply the limits. So the gateway refuses to start as a worker process, and the README says to run one copy per platform until a shared store is chosen (a later, recorded decision, for example when joining DataMesh).
+**One process.** Counts live in the gateway's memory. At start-up the gateway binds an abstract unix socket (a name that exists only inside the container's network space). A second process in the same container (uvicorn workers, gunicorn) cannot bind it: it logs a plain sentence, asks its parent process to stop, and exits, so the container stops. Several containers cannot be detected from inside; the README says to run one copy per platform until a shared store is chosen. A restart clears the counts; keeping the day's count in a small file on a `comptech-gw-` volume is an open point for the owner.
 
 ## Settings
 
-In the sign-in file, beside each issuer's applications (so every registered application has limits, and none is unlimited):
+In the sign-in file, beside each issuer's applications:
 
 ```yaml
-issuers:
-  - label: platform-a
-    # ... step 2 settings ...
-    applications: [report-writer, sql-helper]
     default_limits:                 # required
       requests_per_minute: 60
       tokens_per_minute: 20000
       tokens_per_day: 500000
-    application_limits:             # optional, per application, any of the three
+    default_max_tokens: 1024        # optional; written into calls that give no answer limit
+    application_limits:             # optional, per registered application
       sql-helper: {tokens_per_day: 2000000}
 ```
 
-Guard rules: `default_limits` required with all three; each value a whole number from 1 to 1,000,000,000; `application_limits` may name only registered applications and only these three keys.
+Guard rules: `default_limits` with all three; each a whole number from 1 to 1,000,000,000; `default_max_tokens` from 1 to 1,000,000; `application_limits` naming only registered applications and only the three keys.
 
 ## "Done when" points
 
-1. **Requests per minute:** the call past the limit gets 429 with a plain sentence and `Retry-After`, before its body is read; after the window moves on, calls pass again.
-2. **Tokens per minute and per day:** a call whose reservation would pass either limit gets 429; real counts replace reservations; a failed call gives its reservation back; an unreported reservation is closed at its estimate.
-3. **Applications are kept apart:** one application's use never counts against another, including the same application id under two issuers.
-4. **Events:** every refusal emits an event line (rate-limited, with the folded count); the line holds no prompt, token or key text.
-5. **One process:** the gateway refuses to start as a worker of a multi-worker server.
-6. **Written down and reviewed:** README, BRANDING.md, this plan's results; a Fable review at `xhigh` (limits decide what reaches a model).
+1. **Requests per minute:** the call past the limit gets 429, `Retry-After` and a plain sentence, before its body is read; refused calls do not count; after the window moves on, calls pass again.
+2. **Tokens:** a call whose reservation would pass the minute or day limit gets 429; a call bigger than a whole limit gets its own sentence; an answer limit is written into calls without one; reports replace reservations by the rules above (retries, failures, late reports, no report, midnight).
+3. **Applications kept apart**, including the same id under two issuers.
+4. **Events** for refusals, folded and closed as above, through `emit_event()`, with no secret text.
+5. **One process:** a container started with more than one worker stops, or never serves.
+6. **Written down and reviewed:** README, BRANDING.md, `feature-licences.md` section 2, this plan's results; a Fable review at `xhigh`.
 
 ## Tests
 
-Times are injected (a clock the test controls), never waited for.
+Times are injected (a clock the test controls); image tests wait for conditions.
 
 | Point | Test |
 |---|---|
-| 1 | Unit: the limiter with an injected clock (edges at 59 and 60 seconds); the filter refuses before reading the body (a `receive` that fails if called). Image: a limit of 2 per minute; the third call gets 429 and `Retry-After`. |
-| 2 | Unit: reservation sizes (bytes/3, `max_tokens`, `n`); swap for the real count; give-back on failure; closing after 10 minutes; daily reset at 00:00 UTC. Image: with the stub reporting usage, a tokens-per-minute limit refuses the call that would pass it; the recorder swaps real counts (checked through the next refusal's arithmetic). |
-| 3 | Unit: two applications, and the same id under two issuers, count apart. |
-| 4 | Unit: event lines, their rate limit and folded count, no secret text. Image: an event line appears for a refusal. |
-| 5 | Image: starting with `--workers 2` stops start-up with a plain sentence. |
+| 1 | Unit: buckets at 59/60 seconds; refused calls not counted; the filter refuses before reading the body. Image: limit 2 per minute; the third call gets 429 with `Retry-After`. |
+| 2 | Unit: estimates (bytes/2, `max_tokens`, `n`, `best_of`, prompt lists, embeddings by text and by token numbers); written answer limit; too-big call; reports summed (failure then success on one reservation); no report within 30 seconds; late report; midnight. Image: the stub reports usage; a tokens-per-minute limit refuses the next call once real counts arrive (polled until refused, not timed); timeout; a caller leaving mid-stream; a completions stream; embeddings. |
+| 3 | Unit: two applications and the same id under two issuers count apart. |
+| 4 | Unit: first event at once, folding, closing event, no secret text. Image: an event line for a refusal. |
+| 5 | Image: `--workers 2` never serves and the container stops. |
 
 ## Tasks
 
-1. Unit tests first (`tests/comptech/test_limits.py`).
-2. `gateway/comptech/limits.py`: windows, reservations, refusals, events.
-3. `gateway/comptech/usage.py`: the recorder (a LiteLLM callback), registered at start-up; added to the pinned callback set in `checks.py`.
-4. The sign-in hook puts the reservation number in the identity's metadata; the filter checks requests per minute at sign-in and tokens after the body is checked.
-5. Guard rules for the limit settings; the one-process check at start-up.
-6. Image tests; README, BRANDING.md.
-7. Fable review at `xhigh`; fix; commit and push.
+1. Unit tests first (`tests/comptech/test_limits.py`, `test_usage.py`, `test_events.py`).
+2. `gateway/comptech/limits.py` (buckets, reservations, refusals), `events.py`, `usage.py`.
+3. The sign-in hook adds the reservation number to the identity's metadata; the filter checks requests at sign-in, tokens after the body is checked, writes the answer limit, and closes the call in `try/finally`; 429 is labelled `rate_limit_error` and not logged as a body refusal.
+4. Guard rules; the one-process socket; the recorder in the pinned callback set, and start-up stops if it is missing.
+5. Image tests; README, BRANDING.md, `feature-licences.md`.
+6. Fable review at `xhigh`; fix; commit and push.
 
 ## Risks
 
-- **The estimate is rough.** bytes/3 over-counts English and may under-count some scripts; it bounds calls in flight, and the real count replaces it within moments. If real counts run far above estimates, the per-minute limit can be passed by the calls already in flight; their real counts still count, so the next calls are refused.
-- **The recorder depends on LiteLLM's record of the call.** If an upstream merge changes where tokens or metadata sit, the reservations would close at their estimates (safe, but less precise); the image test catches it.
-- **Restarting the gateway clears the counts.** Accepted for now; a shared store is a later decision.
-- **Clock jumps:** windows use the monotonic clock; the daily budget uses the wall clock (UTC day).
+- **Estimates are rough.** They bound calls in flight; real counts follow within moments. Calls already in flight can carry a caller past the per-minute limit; their real counts then block the next calls.
+- **LiteLLM's own count on some streams is a guess.** For completions streams and callers who leave mid-stream, LiteLLM counts the tokens itself; that count is what we charge.
+- **Upstream changes** to LiteLLM's record of the call would leave reservations unreported (minute window keeps the estimate, the day gets it back); the image tests catch it.
+- **Counts are per process and cleared by a restart** (open points above).
+
+## Open points for the owner
+
+- A daily budget in tokens, not money: needs DataMesh's and digidoc's agreement.
+- Keeping the day's count across restarts (a small file on a `comptech-gw-` volume), and a shared store for several copies.
 
 ## Not in step 3
 
-The call record and sending events out (step 4); model rules per application (step 5); money budgets (with hosted models, a recorded decision); a shared store across processes.
+The call record and sending events out (step 4); model rules per application (step 5); money budgets.

@@ -31,12 +31,42 @@ from gateway.comptech import guard  # noqa: E402
 
 guard.enforce()
 
+import os as _os  # noqa: E402
+import signal as _signal  # noqa: E402
+import socket as _socket  # noqa: E402
+import sys as _sys  # noqa: E402
+
+# One process only: limits are counted in this process's memory (plan-step-3.md). The first
+# process binds an abstract unix socket (a name that exists only inside the container's network
+# space); any second process, such as a uvicorn or gunicorn worker, cannot, and stops everything.
+_ONE_PROCESS = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+try:
+    _ONE_PROCESS.bind("\0comptech-gw-one-process")
+except OSError:
+    print(
+        "Comptech AI Gateway will not start:\n- Another gateway process is already running in this container. "
+        "Run one process (no --workers): limits are counted in its memory.",
+        file=_sys.stderr,
+        flush=True,
+    )
+    # Stop the supervisor that started several workers. In a container it is often process 1;
+    # a signal we may not send (outside a container) is simply ignored.
+    try:
+        if _os.getppid() not in (0, _os.getpid()):
+            _os.kill(_os.getppid(), _signal.SIGTERM)
+    except OSError:
+        pass
+    raise SystemExit(2)
+
 from starlette.applications import Starlette  # noqa: E402
 from starlette.types import Lifespan  # noqa: E402
 
 from gateway.comptech.allowlist import is_allowed  # noqa: E402
 from gateway.comptech.checks import after_start_up_problems, callback_classes, loop_problem  # noqa: E402
+from gateway.comptech.events import RefusalEvents  # noqa: E402
+from gateway.comptech.limits import Limiter  # noqa: E402
 from gateway.comptech.request_filter import RequestFilter, stop_when_ended  # noqa: E402
+from gateway.comptech.usage import UsageRecorder  # noqa: E402
 from gateway.comptech.signin import SignIn, build_issuers, load_settings_file  # noqa: E402
 from gateway.main import app as litellm_app  # noqa: E402
 
@@ -50,10 +80,28 @@ SIGNIN: Final = SignIn(
     ),
     master_key=os.environ[guard.MASTER_KEY_ENV],
 )
+REFUSAL_EVENTS: Final = RefusalEvents()
+LIMITER: Final = Limiter(SIGNIN.limits_for, REFUSAL_EVENTS)
+# The usage recorder reads real token counts from LiteLLM's record of each call (usage.py).
+# Registered before start-up, so LiteLLM puts it in every callback list; checks.py requires it.
+import litellm as _litellm  # noqa: E402
+
+_litellm.callbacks.append(UsageRecorder(LIMITER))
 
 
 def route_paths(app: Starlette) -> list[str]:
     return sorted({getattr(r, "path", "?") for r in app.router.routes})
+
+
+async def _housekeeping() -> None:
+    """Every few seconds: close finished calls' reservations and send closing events for refusal bursts."""
+    while True:
+        await asyncio.sleep(5)
+        try:
+            LIMITER.sweep()
+            REFUSAL_EVENTS.flush()
+        except Exception as e:
+            print(f"comptech-gateway: housekeeping round failed: {type(e).__name__}", flush=True)
 
 
 _inner_lifespan: Final = litellm_app.router.lifespan_context
@@ -85,10 +133,11 @@ async def _comptech_lifespan(
         )
         print("comptech-gateway: callbacks=" + json.dumps(sorted(callback_classes(litellm))), flush=True)
         refreshers = [asyncio.create_task(f.run(), name=f"keys-{f.label}") for f in SIGNIN.fetchers()]
+        refreshers.append(asyncio.create_task(_housekeeping(), name="housekeeping"))
         app.ready = True
         for task in refreshers:
-            # A key-refresh task must run for the life of the gateway; if one ever ends, stop serving.
-            stop_when_ended(task, app, f"the key refresh for {task.get_name()[5:]!r}")
+            # These tasks must run for the life of the gateway; if one ever ends, stop serving.
+            stop_when_ended(task, app, f"the background task {task.get_name()!r}")
         try:
             yield state if state is not None else {}
         finally:
@@ -100,4 +149,4 @@ async def _comptech_lifespan(
 
 litellm_app.router.lifespan_context = _comptech_lifespan
 
-app: Final = RequestFilter(litellm_app, model_names=MODEL_NAMES, signin=SIGNIN)
+app: Final = RequestFilter(litellm_app, model_names=MODEL_NAMES, signin=SIGNIN, limiter=LIMITER)

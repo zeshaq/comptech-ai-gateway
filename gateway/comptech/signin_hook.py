@@ -18,6 +18,7 @@ from fastapi import HTTPException, Request
 from gateway.comptech.signin import Identity
 
 SCOPE_KEY: Final = "comptech_identity"
+RESERVATION_SCOPE_KEY: Final = "comptech_reservation"  # the limiter's number for this call (step 3)
 HOOK_PATH: Final = "gateway.comptech.signin_hook.user_api_key_auth"
 
 
@@ -40,5 +41,10 @@ async def user_api_key_auth(request: Request, api_key: str) -> object:
         key_name=identity.name,
         user_id=identity.name,
         user_role=LitellmUserRoles.INTERNAL_USER,
-        metadata={"comptech_issuer": identity.issuer_label, "comptech_application": identity.application},
+        metadata={
+            "comptech_issuer": identity.issuer_label,
+            "comptech_application": identity.application,
+            # LiteLLM copies this into its record of the call, where the usage recorder reads it.
+            "comptech_reservation": (request.scope.get("state") or {}).get(RESERVATION_SCOPE_KEY),
+        },
     )

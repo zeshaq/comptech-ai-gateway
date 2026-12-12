@@ -82,6 +82,26 @@ issuers:
 
 Any other environment setting stops the gateway: only the names the image sets (with their image values for `PATH`, `HOME`, `SSL_CERT_FILE` and `PYTHONPATH`), `LITELLM_MASTER_KEY` and `COMPTECH_GW_*` are allowed. `COMPTECH_GW_*` values must not be references such as `os.environ/...` or `oidc/...`, and the model's key must not be the master key. The model server's host name must resolve, at start-up, to private addresses only, so start the model server first. On Kubernetes, set `enableServiceLinks: false`, or the service variables it adds will stop the gateway; the fixed `KUBERNETES_*` names Kubernetes always adds are allowed. `.env` here is a file on the host that Docker reads; it is never copied into the image, and the guard refuses to start if one is found inside. It must set `LITELLM_MASTER_KEY` to a random secret of at least 32 characters. To use other settings, mount a file ending in `.yaml` and set `CONFIG_FILE_PATH`; the guard checks it. `COMPTECH_GW_MAX_BODY_BYTES` sets the largest request body (10 MB by default).
 
+## Limits (step 3)
+
+Every registered application has three limits, set per issuer in the sign-in file, with optional settings per application:
+
+```yaml
+    default_limits:                 # required: no application is unlimited
+      requests_per_minute: 60
+      tokens_per_minute: 20000
+      tokens_per_day: 500000        # the UTC day
+    default_max_tokens: 1024        # written into calls that give no answer limit
+    application_limits:
+      sql-helper: {tokens_per_day: 2000000}
+```
+
+- Requests are counted at sign-in, before the request is read. Refused calls are not counted.
+- Each call reserves an estimate of its tokens (its size in bytes divided by 2, plus its answer limit times `n` or `best_of`, times the number of prompts). A call that gives no answer limit gets `default_max_tokens` written in. The real count, from LiteLLM's own record of the call, replaces the estimate as soon as it arrives; LiteLLM retries failed calls, so every report is added.
+- A refusal is HTTP 429, type `rate_limit_error`, with a plain sentence and `Retry-After` in seconds. A call bigger than a whole limit is told so, without `Retry-After`.
+- Each refusal is an event line, `comptech-event: {...}`: the first of a burst at once, later ones folded and counted in a closing event. Step 4 sends events to the record keeper.
+- **One process.** Counts live in the gateway's memory: a container started with `--workers` stops. Run one copy per platform; several copies, or a restart, do not share or keep counts (open points in `docs/comptech/plan-step-3.md`).
+
 ## Test
 
 Tests live in `tests/comptech/`. Unit and repository tests need only Python with `pytest`, `starlette`, `httpx` and `pyyaml`:

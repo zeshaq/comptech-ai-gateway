@@ -6,6 +6,14 @@ from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 REPLY = "comptech-stub-reply"
+USAGE_WORD = "usage:"  # a message holding "usage:1000" makes the stub report 1000 total tokens
+
+
+def reported_usage(request: dict) -> dict:
+    import re
+    found = re.search(r"usage:(\d+)", json.dumps(request.get("messages") or request.get("prompt") or request.get("input")))
+    total = int(found.group(1)) if found else 5
+    return {"prompt_tokens": total - 2 if total >= 2 else 0, "completion_tokens": min(2, total), "total_tokens": total}
 # Redirect to a public address, or to another path on this private server (which would
 # answer, so a followed redirect would show in the reply).
 REDIRECTS = {
@@ -85,9 +93,19 @@ class Handler(BaseHTTPRequestHandler):
                     "choices": [
                         {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": REPLY}}
                     ],
-                    "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+                    "usage": reported_usage(request),
                 },
             )
+        elif self.path == "/v1/completions":
+            self._send(200, {"id": "stub-c", "object": "text_completion", "created": 0, "model": request.get("model"),
+                             "choices": [{"index": 0, "text": REPLY, "finish_reason": "stop", "logprobs": None}],
+                             "usage": reported_usage(request)})
+        elif self.path == "/v1/embeddings":
+            inputs = request.get("input")
+            count = len(inputs) if isinstance(inputs, list) and inputs and not isinstance(inputs[0], int) else 1
+            self._send(200, {"object": "list", "model": request.get("model"),
+                             "data": [{"object": "embedding", "index": i, "embedding": [0.1, 0.2, 0.3]} for i in range(count)],
+                             "usage": {"prompt_tokens": reported_usage(request)["total_tokens"], "total_tokens": reported_usage(request)["total_tokens"]}})
         else:
             self._send(404, {"error": "not found"})
 

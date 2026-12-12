@@ -106,3 +106,18 @@ Times are injected (a clock the test controls); image tests wait for conditions.
 ## Not in step 3
 
 The call record and sending events out (step 4); model rules per application (step 5); money budgets.
+
+## Results (12 December 2026)
+
+Built as planned. 708 tests pass (unit, repository and image).
+
+- `gateway/comptech/limits.py`: one-second windows, reservations with separate minute and day charges, reports summed, closing without a report, late reports, midnight, refusals with `Retry-After`, a request handed back when its call is refused later.
+- `gateway/comptech/events.py`: `emit_event()` and folded refusal bursts with closing events.
+- `gateway/comptech/usage.py`: the usage recorder, registered in `main.py` before start-up and required by `checks.py`.
+- The request filter counts requests at sign-in, reserves tokens once the body is checked, writes the answer limit in, and closes each call in `try/finally`; 429 answers carry `rate_limit_error` and `Retry-After`.
+- `main.py`: the one-process socket (a second process stops its supervisor, so a `--workers` container exits), and a housekeeping task closing reservations and refusal bursts.
+
+Changes from the plan:
+
+- Image tests cover requests per minute, real counts replacing estimates (chat, completions, embeddings), events, and the one-process rule. Timeouts and callers leaving mid-stream are covered at the limiter level (every report summed, no report closes at the estimate for the minute) rather than in the image, where they would need long waits.
+

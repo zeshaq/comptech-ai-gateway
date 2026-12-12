@@ -662,3 +662,38 @@ def test_getter_refuses_compressed_key_sets():
         assert "compressed" in str(e.value)
     finally:
         server.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("changes", "text"),
+    [
+        ({"default_limits": None}, "default_limits"),
+        ({"default_limits": {"requests_per_minute": 1, "tokens_per_minute": 1}}, "default_limits"),
+        ({"default_limits": {"requests_per_minute": 0, "tokens_per_minute": 1, "tokens_per_day": 1}}, "whole number"),
+        ({"default_limits": {"requests_per_minute": True, "tokens_per_minute": 1, "tokens_per_day": 1}}, "whole number"),
+        ({"application_limits": {"stranger": {"tokens_per_day": 5}}}, "not a registered application"),
+        ({"application_limits": {"report-writer": {"other": 5}}}, "may give only"),
+        ({"application_limits": {"report-writer": {"tokens_per_day": 10**10}}}, "whole number"),
+        ({"default_max_tokens": 0}, "default_max_tokens"),
+    ],
+)
+def test_limit_settings_rules(changes, text):
+    entry = good_issuer(**changes)
+    if changes.get("default_limits", "x") is None:
+        entry.pop("default_limits")
+    problems = signin.settings_problems({"issuers": [entry]}, local)
+    assert any(text in p for p in problems), problems
+
+
+def test_limits_for_a_caller(tmp_path):
+    path = write_signin(
+        tmp_path,
+        [issuer_entry("platform-a", ISS_A, str(tmp_path / "a.json"), applications=["report-writer", "sql-helper"],
+                      application_limits={"sql-helper": {"tokens_per_day": 7}}, default_max_tokens=99)],
+        {"a.json": jwks(public_jwk(rsa_key("a"), "key-1"))},
+    )
+    gw = SignIn(signin.build_issuers(signin.load_settings_file(str(path))), master_key=MASTER)
+    assert gw.limits_for("platform-a/report-writer").tokens_per_day == 100_000_000
+    assert gw.limits_for("platform-a/sql-helper").tokens_per_day == 7
+    assert gw.limits_for("platform-a/sql-helper").requests_per_minute == 1000
+    assert gw.default_max_tokens_for("platform-a/sql-helper") == 99

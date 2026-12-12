@@ -98,6 +98,9 @@ Plan: `docs/comptech/plan-step-1.md`. Licence findings: `docs/comptech/feature-l
 | `gateway/comptech/checks.py` | Checks run after start-up on what LiteLLM actually loaded |
 | `gateway/comptech/signin.py` | Sign-in per application: issuers, key sets (file or local address, with its own fetcher), token checks, identity |
 | `gateway/comptech/signin_hook.py` | LiteLLM's `custom_auth` hook: passes the checked identity to LiteLLM as a non-admin identity named `label/application` |
+| `gateway/comptech/limits.py` | Limits per application: one-second windows, token reservations replaced by real counts, refusals |
+| `gateway/comptech/events.py` | Events (one JSON line each) through `emit_event()`, and folded refusal bursts |
+| `gateway/comptech/usage.py` | The usage recorder: a LiteLLM callback reading real token counts from LiteLLM's record of each call |
 | `gateway/comptech/egress.py` | Connection check: an audit hook judging every connection, datagram and name lookup (private addresses and approved model hosts only; reverse lookups refused), and no redirects in httpx, httpx2 or requests |
 | `gateway/comptech/config.yaml` | Default settings, no hosted model |
 | `gateway/comptech/Dockerfile` | Image built without `enterprise/`, pinned base, packages and hashes |

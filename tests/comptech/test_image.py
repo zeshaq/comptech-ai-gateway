@@ -524,6 +524,72 @@ def test_public_key_address_stops_start_up(tmp_path):
     assert "jwks_url is not on the local network" in stderr
 
 
+# ----- step 3: limits -----
+def test_request_limit_in_image():
+    with Stack(IMAGE, limits={"requests_per_minute": 2}) as s:
+        answers = s.probe_many([s.gateway_request("POST", "/v1/chat/completions", CHAT) for _ in range(3)])
+        assert [a["status"] for a in answers] == [200, 200, 429], answers
+        assert int(answers[2]["headers"]["retry-after"]) >= 1
+        assert "rate_limit_error" in answers[2]["body"] and "2 requests for this minute" in answers[2]["body"]
+        event = next(l for l in s.logs().splitlines() if "comptech-event:" in l)
+        found = json.loads(event.split("comptech-event: ", 1)[1])
+        assert found["type"] == "limit_refused" and found["caller"] == "platform-a/report-writer"
+        assert found["limit"] == "requests_per_minute"
+
+
+def test_real_token_counts_replace_estimates_in_image():
+    """Each call reserves only about 70 tokens but reports 1,000. With 3,000 a minute, the real counts must
+    close the limit within a few calls; on estimates alone it would take about 40."""
+    from tests.comptech.docker_stack import wait_for
+
+    with Stack(IMAGE, limits={"tokens_per_minute": 3000}) as s:
+        body = {**CHAT, "max_tokens": 10, "messages": [{"role": "user", "content": "usage:1000"}]}
+        calls = []
+
+        def refused() -> bool:
+            calls.append(s.gateway_call("POST", "/v1/chat/completions", body)["status"])
+            return calls[-1] == 429
+
+        wait_for(refused, 60, "the token limit to close on real counts")
+        assert len(calls) <= 6, calls
+        assert set(calls[:-1]) == {200}
+
+
+def test_completions_and_embeddings_are_counted_in_image():
+    with Stack(IMAGE, limits={"tokens_per_minute": 2500}) as s:
+        completion = {"model": "local-model", "prompt": "usage:1000", "max_tokens": 10}
+        embedding = {"model": "local-model", "input": "usage:1000"}
+        statuses = []
+        from tests.comptech.docker_stack import wait_for
+
+        def refused() -> bool:
+            path, body = (("/v1/completions", completion), ("/v1/embeddings", embedding))[len(statuses) % 2]
+            statuses.append(s.gateway_call("POST", path, body)["status"])
+            return statuses[-1] == 429
+
+        wait_for(refused, 60, "the token limit to close on completion and embedding counts")
+        assert len(statuses) <= 6 and set(statuses[:-1]) == {200}, statuses
+
+
+def test_more_than_one_process_refused_in_image():
+    """With --workers 2 the second worker cannot take the one-process socket; it stops the supervisor,
+    so the container exits instead of serving with limits counted twice."""
+    signin_dir = make_signin_dir()
+    try:
+        result = run_once(
+            IMAGE,
+            ["--network", "none", "-e", "LITELLM_MASTER_KEY", "-e", "COMPTECH_GW_MODEL_API_BASE=http://10.247.0.2:8000/v1",
+             "-e", "COMPTECH_GW_MODEL_API_KEY=none", "-e", "COMPTECH_GW_SIGNIN_FILE=/signin/signin.yaml",
+             "-v", f"{signin_dir}:/signin:ro"],
+            ["--host", "0.0.0.0", "--port", "4000", "--loop", "asyncio", "--workers", "2"],
+            env={"LITELLM_MASTER_KEY": TEST_KEY},
+            timeout=240,
+        )
+    finally:
+        _shutil.rmtree(signin_dir, ignore_errors=True)
+    assert "Another gateway process is already running" in result.stderr, result.stderr[-3000:]
+
+
 def test_nothing_served_without_start_up_checks():
     """With uvicorn's lifespan off, the start-up checks never run, so nothing may be served."""
     with Stack(IMAGE, command=["--host", "0.0.0.0", "--port", "4000", "--loop", "asyncio", "--lifespan", "off"],

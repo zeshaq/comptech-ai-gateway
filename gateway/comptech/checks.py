@@ -26,8 +26,11 @@ ALLOWED_CALLBACK_CLASSES: frozenset[str] = frozenset(
         "litellm.router.Router.deployment_callback_on_failure",
         "litellm.router.Router.deployment_callback_on_success",
         "litellm.router.Router.sync_deployment_callback_on_success",
+        # Our own usage recorder (step 3), registered in main.py; required below.
+        "gateway.comptech.usage.UsageRecorder",
     }
 )
+REQUIRED_CALLBACK_CLASSES: frozenset[str] = frozenset({"gateway.comptech.usage.UsageRecorder"})
 # general_settings as LiteLLM holds them after loading ours (it adds some of its own).
 ALLOWED_LOADED_GENERAL_SETTINGS: frozenset[str] = frozenset({"master_key", "custom_auth"})
 
@@ -87,6 +90,9 @@ def after_start_up_problems(
             problems.append("A response cache is set up. Step 1 runs without one.")
         if getattr(litellm_module, "secret_manager_client", None) is not None:
             problems.append("A secret manager is set up. Step 1 reads secrets from its environment only.")
+        missing = sorted(REQUIRED_CALLBACK_CLASSES - callback_classes(litellm_module))
+        if missing:
+            problems.append(f"The gateway's own callbacks are missing: {', '.join(missing)}.")
         unknown = sorted(callback_classes(litellm_module) - ALLOWED_CALLBACK_CLASSES)
         if unknown:
             problems.append(f"Callbacks beyond the clean start-up set are present: {', '.join(unknown)}.")

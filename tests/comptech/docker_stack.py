@@ -98,7 +98,7 @@ def wait_for(condition: Callable[[], bool], deadline_seconds: float, what: str) 
     raise TimeoutError(f"timed out waiting for {what}")
 
 
-def make_signin_dir(mode: str = "file", applications=("report-writer", "sql-helper")) -> Path:
+def make_signin_dir(mode: str = "file", applications=("report-writer", "sql-helper"), limits: dict | None = None) -> Path:
     """A temporary folder holding the stack's key set and sign-in file, to mount at /signin.
 
     mode "file": keys from /signin/a.json. mode "url": keys from the stub at http://stub:8000/jwks."""
@@ -106,6 +106,8 @@ def make_signin_dir(mode: str = "file", applications=("report-writer", "sql-help
 
     directory = Path(tempfile.mkdtemp(prefix="comptech-gw-test-signin-"))
     entry = issuer_entry("platform-a", ISSUER, "/signin/a.json", applications=list(applications))
+    if limits:
+        entry["default_limits"] = {**entry["default_limits"], **limits}
     if mode == "url":
         entry.pop("jwks_file")
         entry.update(jwks_url="http://stub:8000/jwks", allow_plain_http=True)
@@ -145,6 +147,7 @@ class Stack:
         witness: bool = False,
         expect_ready: bool = True,
         signin_mode: str = "file",
+        limits: dict | None = None,
     ) -> None:
         """command: uvicorn arguments in place of the image's CMD.
         witness: start the gateway under the test's own audit hook (WITNESS).
@@ -155,6 +158,7 @@ class Stack:
         self.witness = witness
         self.expect_ready = expect_ready
         self.signin_mode = signin_mode
+        self.limits = limits
         self.signin_dir: Path | None = None  # made when the stack starts, removed when it closes
         self.user = user
         self.config = config
@@ -181,7 +185,7 @@ class Stack:
         self.close()
 
     def _start(self) -> None:
-        self.signin_dir = make_signin_dir(self.signin_mode)
+        self.signin_dir = make_signin_dir(self.signin_mode, limits=self.limits)
         self.networks.append(create_internal_network(f"{self.prefix}-net"))
         self.stub = self._run(
             "stub",

@@ -38,8 +38,9 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from gateway.comptech.allowlist import COMPTECH_EXACT_PATHS
 from gateway.comptech.body_rules import BodyError, check_body
+from gateway.comptech.limits import Limiter, LimitError, estimate
 from gateway.comptech.signin import SignIn, SignInError
-from gateway.comptech.signin_hook import SCOPE_KEY
+from gateway.comptech.signin_hook import RESERVATION_SCOPE_KEY, SCOPE_KEY
 
 DEFAULT_MAX_BODY_BYTES: Final = 10_000_000
 MAX_NESTING: Final = 32
@@ -71,10 +72,15 @@ assert BODY_KINDS.keys() <= COMPTECH_EXACT_PATHS
 
 
 class _Refusal(Exception):
-    def __init__(self, status: int, message: str, identity=None) -> None:
+    def __init__(self, status: int, message: str, identity=None, retry_after: int | None = None) -> None:
         self.status = status
         self.message = message
         self.identity = identity
+        self.retry_after = retry_after
+
+
+def _limit_refusal(error: LimitError, identity) -> "_Refusal":
+    return _Refusal(429, error.message, identity, error.retry_after)
 
 
 # What the log says for a refusal after sign-in. Fixed words only: the caller's own message
@@ -133,6 +139,18 @@ def _nesting_depth(data: object) -> int:
 
 def check_and_copy(path: str, body: bytes, model_names: frozenset[str]) -> bytes:
     """Raise _Refusal unless the body is acceptable; return a fresh JSON copy of what was checked."""
+    return serialise(check_and_parse(path, body, model_names))
+
+
+def serialise(data: dict) -> bytes:
+    try:
+        return json.dumps(data, allow_nan=False).encode()
+    except (ValueError, OverflowError):
+        raise _Refusal(400, "The request body holds a number this gateway cannot pass on.") from None
+
+
+def check_and_parse(path: str, body: bytes, model_names: frozenset[str]) -> dict:
+    """Raise _Refusal unless the body is acceptable; return what was checked."""
     try:
         data = json.loads(body, parse_constant=_no_constants, parse_float=_finite_float)
     except (ValueError, UnicodeDecodeError, RecursionError):
@@ -143,10 +161,8 @@ def check_and_copy(path: str, body: bytes, model_names: frozenset[str]) -> bytes
         check_body(BODY_KINDS[path], data, model_names)
     except BodyError as e:
         raise _Refusal(400, str(e)) from None
-    try:
-        return json.dumps(data, allow_nan=False).encode()
-    except (ValueError, OverflowError):
-        raise _Refusal(400, "The request body holds a number this gateway cannot pass on.") from None
+    serialise(data)  # refuse now anything that cannot be passed on
+    return data
 
 
 async def _send_json(send: Send, status: int, payload: object, extra_headers: list | None = None) -> None:
@@ -168,22 +184,31 @@ async def _send_refusal(send: Send, refusal: _Refusal) -> None:
     elif refusal.status == 405:
         await _send_json(send, 405, {"detail": "Method Not Allowed"})
     else:
-        kind = {401: "auth_error", 403: "permission_error", 503: "service_unavailable"}.get(refusal.status, "invalid_request_error")
+        kind = {401: "auth_error", 403: "permission_error", 429: "rate_limit_error", 503: "service_unavailable"}.get(
+            refusal.status, "invalid_request_error"
+        )
+        extra = []
+        if refusal.status == 401:
+            extra.append((b"www-authenticate", b"Bearer"))
+        if refusal.retry_after is not None:
+            extra.append((b"retry-after", str(int(refusal.retry_after)).encode()))
         await _send_json(
             send,
             refusal.status,
             {"error": {"message": refusal.message, "type": kind, "code": str(refusal.status)}},
-            [(b"www-authenticate", b"Bearer")] if refusal.status == 401 else None,
+            extra or None,
         )
 
 
 class RequestFilter:
     def __init__(
-        self, inner: ASGIApp, model_names: frozenset[str], signin: SignIn, max_body_bytes: int | None = None
+        self, inner: ASGIApp, model_names: frozenset[str], signin: SignIn, max_body_bytes: int | None = None,
+        limiter: Limiter | None = None,
     ) -> None:
         self.inner = inner
         self.model_names = model_names
         self.signin = signin
+        self.limiter = limiter
         # Nothing is served until main.py's start-up checks have passed (set there).
         # With uvicorn's lifespan switched off they never run, so every answer stays 503.
         self.ready = False
@@ -211,10 +236,25 @@ class RequestFilter:
             reason = self.stop_reason or "The gateway has not finished its start-up checks."
             await _send_json(send, 503, {"detail": reason})
             return
+        reservation = None
+        counted: list = []  # (caller, second) of a counted request, handed back if the call is refused
         try:
-            identity, body = await self._check(scope, receive)
+            identity, data, body_bytes = await self._check(scope, receive, counted)
+            body = None
+            if data is not None:
+                if self.limiter is not None:
+                    tokens, data = estimate(BODY_KINDS[scope["path"]], data, body_bytes,
+                                            self.signin.default_max_tokens_for(identity.name))
+                    try:
+                        reservation = self.limiter.reserve(identity.name, tokens)
+                    except LimitError as e:
+                        raise _limit_refusal(e, identity) from None
+                body = serialise(data)
         except _Refusal as refusal:
-            if refusal.identity is not None and refusal.status not in (401, 403):  # sign-in refusals log themselves
+            for caller, second in counted:  # a refused call is not counted as a request
+                self.limiter.forget_request(caller, second)
+            # Sign-in refusals log themselves; limit refusals are events (limits.py).
+            if refusal.identity is not None and refusal.status not in (401, 403, 429):
                 _log_refusal(refusal.status, _LOGGED_REASONS.get(refusal.status, "refused"), refusal.identity)
             await _send_refusal(send, refusal)
             return
@@ -222,13 +262,19 @@ class RequestFilter:
         if body is not None:
             headers.append((b"content-length", str(len(body)).encode()))
             receive = _replay(body, receive)
-        state = {k: v for k, v in (scope.get("state") or {}).items() if k != SCOPE_KEY}
+        state = {k: v for k, v in (scope.get("state") or {}).items() if k not in (SCOPE_KEY, RESERVATION_SCOPE_KEY)}
         if identity is not None:
             state[SCOPE_KEY] = identity
-        await self.inner({**scope, "headers": headers, "state": state}, receive, _filter_answer_headers(send))
+        if reservation is not None:
+            state[RESERVATION_SCOPE_KEY] = reservation
+        try:
+            await self.inner({**scope, "headers": headers, "state": state}, receive, _filter_answer_headers(send))
+        finally:
+            if reservation is not None:
+                self.limiter.end(reservation)
 
-    async def _check(self, scope: Scope, receive: Receive):
-        """Raise _Refusal, or return (identity, checked body to hand on); body is None for a GET,
+    async def _check(self, scope: Scope, receive: Receive, counted: list):
+        """Raise _Refusal, or return (identity, checked body data, body size); data is None for a GET,
         identity is None for the probes."""
         path = scope.get("path", "")
         method = scope.get("method", "")
@@ -237,6 +283,11 @@ class RequestFilter:
         if scope.get("query_string"):
             raise _Refusal(400, "Query strings are not accepted by this gateway.")
         identity = None if path in PROBE_PATHS else self._sign_in(scope)
+        if identity is not None and self.limiter is not None:
+            try:
+                counted.append((identity.name, self.limiter.check_request(identity.name)))  # before the body is read
+            except LimitError as e:
+                raise _limit_refusal(e, identity) from None
         try:
             return await self._check_request(scope, receive, path, method, identity)
         except _Refusal as refusal:
@@ -249,7 +300,7 @@ class RequestFilter:
                 raise _Refusal(405, "Method Not Allowed")
             if _header(scope, b"transfer-encoding") or (_header(scope, b"content-length") or "0") != "0":
                 raise _Refusal(400, "A GET request must not have a body.")
-            return identity, None
+            return identity, None, 0
         if method != "POST":
             raise _Refusal(405, "Method Not Allowed")
         content_type = (_header(scope, b"content-type") or "").split(";")[0].strip().lower()
@@ -263,7 +314,7 @@ class RequestFilter:
             raise _Refusal(413, "The request body is too large.")
         body = await self._read_body(receive)
         # Parsing a large body takes time; keep it off the event loop that serves other calls.
-        return identity, await run_in_threadpool(check_and_copy, path, body, self.model_names)
+        return identity, await run_in_threadpool(check_and_parse, path, body, self.model_names), len(body)
 
     def _sign_in(self, scope: Scope):
         """Refuse before reading or parsing anything a caller has not signed for."""

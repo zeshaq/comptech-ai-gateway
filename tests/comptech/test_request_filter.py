@@ -415,3 +415,63 @@ def test_watcher_is_quiet_on_shutdown():
 
     asyncio.run(scenario())
     assert app.stop_reason is None
+
+
+def limited_client(rpm=2, tpm=10_000, tpd=100_000):
+    from gateway.comptech.events import RefusalEvents
+    from gateway.comptech.limits import Limiter, Limits
+
+    class SignInWithLimits(FakeSignIn):
+        def default_max_tokens_for(self, caller):
+            return 100
+
+    inner, _ = make_client()
+    limiter = Limiter(lambda caller: Limits(rpm, tpm, tpd), RefusalEvents())
+    app = RequestFilter(inner, model_names=frozenset({"local-model"}), signin=SignInWithLimits(), limiter=limiter)
+    app.ready = True
+    return TestClient(app, headers={"authorization": "Bearer test-key", "content-type": "application/json"}), limiter
+
+
+def test_request_limit_refuses_before_the_body_is_read():
+    import asyncio
+
+    client, limiter = limited_client(rpm=1)
+    assert client.post("/v1/chat/completions", content=json.dumps(CHAT)).status_code == 200
+
+    async def must_not_receive():
+        raise AssertionError("the body was read before the request limit was checked")
+
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {"type": "http", "method": "POST", "path": "/v1/chat/completions", "query_string": b"",
+             "headers": [(b"authorization", b"Bearer test-key"), (b"content-type", b"application/json")]}
+    asyncio.run(client.app(scope, must_not_receive, send))
+    assert sent[0]["status"] == 429
+    headers = dict(sent[0]["headers"])
+    assert int(headers[b"retry-after"]) >= 1
+    body = json.loads(sent[1]["body"])
+    assert body["error"]["type"] == "rate_limit_error" and "1 requests" in body["error"]["message"]
+
+
+def test_answer_limit_written_and_reservation_closed():
+    client, limiter = limited_client()
+    answer = client.post("/v1/chat/completions", content=json.dumps(CHAT)).json()
+    assert json.loads(answer["body"])["max_tokens"] == 100
+    assert limiter.open_count() == 1 and limiter._open[next(iter(limiter._open))].ended_at is not None
+
+
+def test_token_limit_refusal_hands_back_the_request():
+    client, limiter = limited_client(rpm=1, tpm=10)  # any chat call needs more than 10 tokens
+    answer = client.post("/v1/chat/completions", content=json.dumps(CHAT))
+    assert answer.status_code == 429 and "This call alone" in answer.json()["error"]["message"]
+    assert "retry-after" not in answer.headers
+    assert limiter._apps["platform-a/report-writer"].requests.total(int(limiter.clock())) == 0
+
+
+def test_bad_body_refusal_hands_back_the_request():
+    client, limiter = limited_client(rpm=1)
+    assert client.post("/v1/chat/completions", content=b"not json").status_code == 400
+    assert client.post("/v1/chat/completions", content=json.dumps(CHAT)).status_code == 200

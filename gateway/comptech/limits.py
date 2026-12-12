@@ -1,0 +1,264 @@
+"""Limits per application: requests per minute, tokens per minute and tokens per day.
+
+The plan is docs/comptech/plan-step-3.md. In short:
+
+- Windows are 60 one-second counters ("the last 60 seconds"); the day is the UTC day.
+- Requests are counted at sign-in; refused calls are not counted.
+- Each call reserves an estimate of its tokens before it runs (``estimate()``).
+  Reports from LiteLLM (``report()``) replace it: every report is added, because
+  LiteLLM retries failed calls. When the call ends (``end()``) and no report has
+  come within REPORT_GRACE_SECONDS, the estimate stays in the minute window and
+  the day gets it back. A late report still counts.
+- Tokens are always charged to the second and the day the call started, so a
+  correction after midnight never changes the new day.
+- A refusal raises ``LimitError`` with a plain sentence and, when waiting helps,
+  the whole seconds to wait (at least 1).
+"""
+
+import math
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from itertools import count
+from typing import Final
+
+from gateway.comptech.events import RefusalEvents
+
+WINDOW_SECONDS: Final = 60
+REPORT_GRACE_SECONDS: Final = 30.0
+CLOSED_MEMORY_SECONDS: Final = 600.0  # how long a closed call still accepts a late report
+DEFAULT_MAX_TOKENS: Final = 1024
+LIMIT_NAMES: Final = ("requests_per_minute", "tokens_per_minute", "tokens_per_day")
+
+
+@dataclass(frozen=True)
+class Limits:
+    requests_per_minute: int
+    tokens_per_minute: int
+    tokens_per_day: int
+
+
+class LimitError(Exception):
+    def __init__(self, message: str, limit: str, limit_value: int, retry_after: int | None) -> None:
+        super().__init__(message)
+        self.message = message
+        self.limit = limit
+        self.limit_value = limit_value
+        self.retry_after = retry_after
+
+
+class Window:
+    """Amounts in one-second counters; ``total`` sums the last 60 seconds."""
+
+    def __init__(self) -> None:
+        self.buckets: dict[int, int] = {}
+
+    def _purge(self, second: int) -> None:
+        for s in [s for s in self.buckets if s <= second - WINDOW_SECONDS]:
+            del self.buckets[s]
+
+    def total(self, second: int) -> int:
+        self._purge(second)
+        return sum(self.buckets.values())
+
+    def add(self, second: int, amount: int, now_second: int) -> None:
+        if second > now_second - WINDOW_SECONDS:  # an amount for a second already gone no longer matters
+            self.buckets[second] = self.buckets.get(second, 0) + amount
+            if self.buckets[second] <= 0:
+                del self.buckets[second]
+
+    def seconds_until_room(self, need: int, limit: int, second: int) -> int:
+        """Whole seconds (at least 1) until total + need fits under limit, as old seconds drop out."""
+        total = self.total(second)
+        for s in sorted(self.buckets):
+            total -= self.buckets[s]
+            if total + need <= limit:
+                return max(1, s + WINDOW_SECONDS - second)
+        return WINDOW_SECONDS
+
+
+@dataclass
+class Reservation:
+    caller: str
+    estimate: int
+    start_second: int
+    start_day: str
+    minute_charged: int  # what this call currently counts in the minute window
+    day_charged: int  # what this call currently counts in its day
+    reported: int | None = None  # the sum of reports so far; None until the first
+    ended_at: float | None = None
+
+
+@dataclass
+class _AppState:
+    requests: Window = field(default_factory=Window)
+    tokens: Window = field(default_factory=Window)
+    days: dict[str, int] = field(default_factory=dict)
+
+
+def estimate(kind: str, data: dict, body_bytes: int, default_max_tokens: int = DEFAULT_MAX_TOKENS) -> tuple[int, dict]:
+    """The token reservation for one call, and the body to hand on (with an answer limit written in
+    when a chat or completion call gives none, so the model cannot write more than was reserved)."""
+    if kind == "embedding":
+        value = data.get("input")
+        if isinstance(value, list) and value and all(isinstance(v, list) for v in value):
+            return sum(len(v) for v in value), data
+        if isinstance(value, list) and value and all(isinstance(v, int) for v in value):
+            return len(value), data
+        return math.ceil(body_bytes / 2), data
+    prompt = math.ceil(body_bytes / 2)
+    out = dict(data)
+    answer = data.get("max_completion_tokens", data.get("max_tokens"))
+    if answer is None:
+        answer = default_max_tokens
+        out["max_tokens"] = answer
+    copies = max(int(data.get("n", 1) or 1), int(data.get("best_of", 1) or 1))
+    prompts = len(data["prompt"]) if kind == "completion" and isinstance(data.get("prompt"), list) else 1
+    return prompt + answer * copies * prompts, out
+
+
+class Limiter:
+    def __init__(
+        self,
+        limits_for: Callable[[str], Limits],
+        events: RefusalEvents | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        wall: Callable[[], float] = time.time,
+    ) -> None:
+        self.limits_for = limits_for
+        self.events = events or RefusalEvents(clock, wall)
+        self.clock = clock
+        self.wall = wall
+        self._apps: dict[str, _AppState] = {}
+        self._open: dict[int, Reservation] = {}
+        self._closed: dict[int, tuple[Reservation, float]] = {}
+        self._ids = count(1)
+
+    # ----- helpers -----
+    def _second(self) -> int:
+        return int(self.clock())
+
+    def _today(self) -> str:
+        return datetime.fromtimestamp(self.wall(), timezone.utc).strftime("%Y-%m-%d")
+
+    def _seconds_to_midnight(self) -> int:
+        now = self.wall()
+        return max(1, math.ceil(86400 - (now % 86400)))
+
+    def _state(self, caller: str) -> _AppState:
+        return self._apps.setdefault(caller, _AppState())
+
+    def _refuse(self, caller: str, message: str, limit: str, value: int, retry: int | None) -> None:
+        self.events.refused(caller, limit, value, retry)
+        raise LimitError(message, limit, value, retry)
+
+    # ----- before a call -----
+    def check_request(self, caller: str) -> int:
+        """Count one request, or refuse it (a refused request is not counted). Returns the second it was
+        counted in, so a call refused later (for tokens, or its body) can be handed back."""
+        self.sweep()
+        limits = self.limits_for(caller)
+        state, second = self._state(caller), self._second()
+        if state.requests.total(second) + 1 > limits.requests_per_minute:
+            retry = state.requests.seconds_until_room(1, limits.requests_per_minute, second)
+            self._refuse(caller, f"This application has used its {limits.requests_per_minute} requests for this minute. "
+                         f"Try again in {retry} seconds.", "requests_per_minute", limits.requests_per_minute, retry)
+        state.requests.add(second, 1, second)
+        return second
+
+    def forget_request(self, caller: str, second: int) -> None:
+        """Hand back a request counted by check_request, for a call refused afterwards."""
+        self._state(caller).requests.add(second, -1, self._second())
+
+    def reserve(self, caller: str, tokens: int) -> int:
+        """Set tokens aside for a call, or refuse it. Returns the reservation number."""
+        self.sweep()
+        limits = self.limits_for(caller)
+        state, second, today = self._state(caller), self._second(), self._today()
+        if tokens > limits.tokens_per_minute:
+            self._refuse(caller, f"This call alone needs about {tokens} tokens, more than this application's "
+                         f"{limits.tokens_per_minute} per minute. Send a smaller call or a lower max_tokens.",
+                         "tokens_per_minute", limits.tokens_per_minute, None)
+        if tokens > limits.tokens_per_day:
+            self._refuse(caller, f"This call alone needs about {tokens} tokens, more than this application's "
+                         f"{limits.tokens_per_day} per day.", "tokens_per_day", limits.tokens_per_day, None)
+        if state.tokens.total(second) + tokens > limits.tokens_per_minute:
+            retry = state.tokens.seconds_until_room(tokens, limits.tokens_per_minute, second)
+            self._refuse(caller, f"This application has used its {limits.tokens_per_minute} tokens for this minute. "
+                         f"Try again in {retry} seconds.", "tokens_per_minute", limits.tokens_per_minute, retry)
+        if state.days.get(today, 0) + tokens > limits.tokens_per_day:
+            retry = self._seconds_to_midnight()
+            self._refuse(caller, f"This application has used its {limits.tokens_per_day} tokens for today (UTC). "
+                         "It can call again after midnight UTC.", "tokens_per_day", limits.tokens_per_day, retry)
+        rid = next(self._ids)
+        self._open[rid] = Reservation(caller, tokens, second, today, tokens, tokens)
+        state.tokens.add(second, tokens, second)
+        state.days[today] = state.days.get(today, 0) + tokens
+        return rid
+
+    # ----- reports and the end of a call -----
+    def _set(self, r: Reservation, minute: int, day: int) -> None:
+        state = self._state(r.caller)
+        state.tokens.add(r.start_second, minute - r.minute_charged, self._second())
+        state.days[r.start_day] = max(0, state.days.get(r.start_day, 0) + day - r.day_charged)
+        r.minute_charged, r.day_charged = minute, day
+
+    def report(self, rid: object, tokens: object) -> None:
+        """A count from LiteLLM's record of the call. Every report is added (retries report more than once);
+        their sum replaces the estimate, in the call's own second and day."""
+        if not isinstance(rid, int) or isinstance(tokens, bool) or not isinstance(tokens, int) or tokens < 0:
+            return
+        r = self._open.get(rid) or (self._closed.get(rid, (None, 0.0))[0])
+        if r is None:
+            return
+        r.reported = (r.reported or 0) + tokens
+        self._set(r, r.reported, r.reported)
+
+    def end(self, rid: int) -> None:
+        r = self._open.get(rid)
+        if r is not None and r.ended_at is None:
+            r.ended_at = self.clock()
+        self.sweep()
+
+    def sweep(self) -> None:
+        """Close calls that ended more than REPORT_GRACE_SECONDS ago; forget closed calls after a while."""
+        now = self.clock()
+        for rid, r in list(self._open.items()):
+            if r.ended_at is not None and now - r.ended_at >= REPORT_GRACE_SECONDS:
+                if r.reported is None:  # no report: the minute keeps the estimate, the day gets it back
+                    self._set(r, r.minute_charged, 0)
+                del self._open[rid]
+                self._closed[rid] = (r, now)
+        for rid, (_, closed_at) in list(self._closed.items()):
+            if now - closed_at >= CLOSED_MEMORY_SECONDS:
+                del self._closed[rid]
+        today = self._today()
+        for state in self._apps.values():
+            for day in [d for d in state.days if d < today]:
+                if not any(r.start_day == day for r in self._open.values()):
+                    del state.days[day]
+
+    def open_count(self) -> int:
+        return len(self._open)
+
+
+RESERVATION_KEY: Final = "comptech_reservation"
+
+
+def reservation_and_tokens(kwargs: object) -> tuple[object, object]:
+    """From LiteLLM's record of a call: our reservation number and the call's total tokens (numbers only)."""
+    record = kwargs.get("standard_logging_object") if isinstance(kwargs, dict) else None
+    if not isinstance(record, dict):
+        return None, None
+    metadata = record.get("metadata")
+    auth = metadata.get("user_api_key_auth_metadata") if isinstance(metadata, dict) else None
+    rid = auth.get(RESERVATION_KEY) if isinstance(auth, dict) else None
+    return rid, record.get("total_tokens")
+
+
+def limits_from_settings(default: Mapping, override: Mapping | None) -> Limits:
+    values = {name: int(default[name]) for name in LIMIT_NAMES}
+    for name, value in (override or {}).items():
+        values[name] = int(value)
+    return Limits(**values)

@@ -47,8 +47,10 @@ ISSUER_KEYS: Final = frozenset(
     {
         "label", "issuer", "audience", "jwks_file", "jwks_url", "jwks_ca_file", "allow_plain_http",
         "application_claim", "required_claims", "max_token_lifetime_seconds", "applications",
+        "default_limits", "application_limits", "default_max_tokens",
     }
 )
+LIMIT_KEYS: Final = ("requests_per_minute", "tokens_per_minute", "tokens_per_day")
 LABEL: Final = re.compile(r"[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?")
 APPLICATION_ID: Final = re.compile(r"[A-Za-z0-9._-]{1,64}")
 
@@ -256,6 +258,9 @@ class Issuer:
     store: KeyStore
     fetcher: KeyFetcher | None = None
     jwks_url: str | None = None
+    default_limits: Mapping[str, int] = field(default_factory=dict)
+    application_limits: Mapping[str, Mapping[str, int]] = field(default_factory=dict)
+    default_max_tokens: int = 1024
 
 
 def _scheme(url: object) -> str:
@@ -321,6 +326,34 @@ def issuer_problems(entry: object, address_problem: Callable[[str], str | None])
         problems.append(f"{where}: application ids are 1 to 64 letters, digits, dots, underscores or hyphens.")
     elif len(set(apps)) != len(apps):
         problems.append(f"{where} lists an application twice.")
+    problems += _limit_problems(entry, where, apps if isinstance(apps, list) else [])
+    return problems
+
+
+def _limit_value_ok(value: object, top: int = 1_000_000_000) -> bool:
+    return not isinstance(value, bool) and isinstance(value, int) and 1 <= value <= top
+
+
+def _limit_problems(entry: Mapping, where: str, apps: list) -> list[str]:
+    problems = []
+    default = entry.get("default_limits")
+    if not isinstance(default, Mapping) or set(default) != set(LIMIT_KEYS):
+        problems.append(f"{where}: default_limits must give exactly {', '.join(LIMIT_KEYS)}: no application is unlimited.")
+    elif not all(_limit_value_ok(v) for v in default.values()):
+        problems.append(f"{where}: each limit is a whole number from 1 to 1000000000.")
+    overrides = entry.get("application_limits", {})
+    if not isinstance(overrides, Mapping):
+        problems.append(f"{where}: application_limits must map applications to limits.")
+    else:
+        for app, limits in overrides.items():
+            if app not in apps:
+                problems.append(f"{where}: application_limits names {app!r}, which is not a registered application.")
+            elif not isinstance(limits, Mapping) or not limits or not set(limits) <= set(LIMIT_KEYS):
+                problems.append(f"{where}: the limits for {app!r} may give only {', '.join(LIMIT_KEYS)}.")
+            elif not all(_limit_value_ok(v) for v in limits.values()):
+                problems.append(f"{where}: each limit for {app!r} is a whole number from 1 to 1000000000.")
+    if "default_max_tokens" in entry and not _limit_value_ok(entry["default_max_tokens"], 1_000_000):
+        problems.append(f"{where}: default_max_tokens is a whole number from 1 to 1000000.")
     return problems
 
 
@@ -359,6 +392,9 @@ def build_issuers(settings: Mapping, clock: Callable[[], float] = time.monotonic
             applications=frozenset(entry["applications"]),
             store=store,
             jwks_url=url,
+            default_limits=dict(entry["default_limits"]),
+            application_limits={k: dict(v) for k, v in (entry.get("application_limits") or {}).items()},
+            default_max_tokens=entry.get("default_max_tokens", 1024),
         )
         if url:
             issuer.fetcher = KeyFetcher(issuer.label, url, store, getter_factory(entry.get("jwks_ca_file")), clock, early_gap)
@@ -493,6 +529,20 @@ class SignIn:
         if application not in issuer.applications:
             raise SignInError(403, "This application is not registered with the gateway.", identity_hint)
         return Identity(issuer.label, application)
+
+    def issuer_by_label(self, label: str) -> Issuer:
+        return next(i for i in self.issuers.values() if i.label == label)
+
+    def limits_for(self, caller: str):
+        """The limits of a caller named label/application."""
+        from gateway.comptech.limits import limits_from_settings
+
+        label, application = caller.split("/", 1)
+        issuer = self.issuer_by_label(label)
+        return limits_from_settings(issuer.default_limits, issuer.application_limits.get(application))
+
+    def default_max_tokens_for(self, caller: str) -> int:
+        return self.issuer_by_label(caller.split("/", 1)[0]).default_max_tokens
 
     def fetchers(self) -> list[KeyFetcher]:
         return [i.fetcher for i in self.issuers.values() if i.fetcher is not None]

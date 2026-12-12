@@ -27,6 +27,7 @@ def proxy(**changes: object) -> SimpleNamespace:
 @pytest.fixture(autouse=True)
 def guard_passes(monkeypatch):
     monkeypatch.setattr(guard, "collect_problems", lambda environ: [])
+    monkeypatch.setattr(checks, "REQUIRED_CALLBACK_CLASSES", frozenset())
 
 
 def test_good_start_up_passes():
@@ -152,3 +153,9 @@ def test_loop_check():
 def test_our_sign_in_hook_must_be_loaded():
     problems = checks.after_start_up_problems(proxy(user_custom_auth=None), ENV, MODELS)
     assert any("sign-in hook" in p for p in problems)
+
+
+def test_our_usage_recorder_must_be_registered(monkeypatch):
+    monkeypatch.setattr(checks, "REQUIRED_CALLBACK_CLASSES", frozenset({"gateway.comptech.usage.UsageRecorder"}))
+    problems = checks.after_start_up_problems(proxy(), ENV, MODELS, litellm_stub())
+    assert any("own callbacks are missing" in p for p in problems)

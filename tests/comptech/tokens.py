@@ -41,6 +41,7 @@ def issuer_entry(label: str, issuer: str, jwks_file: str, applications=("report-
         "application_claim": "azp",
         "max_token_lifetime_seconds": 3600,
         "applications": list(applications),
+        "default_limits": {"requests_per_minute": 1000, "tokens_per_minute": 1_000_000, "tokens_per_day": 100_000_000},
     }
     entry.update(extra)
     return entry

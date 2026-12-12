@@ -27,6 +27,8 @@ MESSAGE_KEYS: Final = frozenset({"role", "content", "name", "tool_calls", "tool_
 TOOL_CHOICE_WORDS: Final = frozenset({"none", "auto", "required"})
 RESPONSE_FORMATS: Final = frozenset({"text", "json_object", "json_schema"})
 ENCODING_FORMATS: Final = frozenset({"float", "base64"})
+MAX_LIST_ITEMS: Final = 2048  # OpenAI's own limit for embedding inputs
+MAX_MESSAGES: Final = 1024
 
 
 def _is_int(value: object) -> bool:
@@ -50,9 +52,11 @@ def _only_keys(obj: object, allowed: Collection[str], where: str) -> Mapping[str
     return obj
 
 
-def _string_or_strings(value: object, where: str) -> None:
-    ok = isinstance(value, str) or (isinstance(value, list) and all(isinstance(v, str) for v in value))
-    _require(ok, f"{where} must be text or a list of texts.")
+def _string_or_strings(value: object, where: str, limit: int = MAX_LIST_ITEMS) -> None:
+    ok = isinstance(value, str) or (
+        isinstance(value, list) and 0 < len(value) <= limit and all(isinstance(v, str) for v in value)
+    )
+    _require(ok, f"{where} must be text or a list of at most {limit} texts.")
 
 
 def _text_content(content: object, where: str, allow_none: bool) -> None:
@@ -86,7 +90,9 @@ def _tool_calls(value: object, where: str) -> None:
 
 
 def _messages(value: object) -> None:
-    _require(isinstance(value, list) and len(value) > 0, "messages must be a non-empty list.")
+    _require(
+        isinstance(value, list) and 0 < len(value) <= MAX_MESSAGES, f"messages must be a list of 1 to {MAX_MESSAGES} messages."
+    )
     assert isinstance(value, list)
     for i, message in enumerate(value):
         where = f"messages[{i}]"
@@ -152,9 +158,13 @@ def _embedding_input(value: object) -> None:
     ok = (
         isinstance(value, str)
         or tokens(value)
-        or (isinstance(value, list) and value != [] and (all(isinstance(v, str) for v in value) or all(tokens(v) for v in value)))
+        or (
+            isinstance(value, list)
+            and 0 < len(value) <= MAX_LIST_ITEMS
+            and (all(isinstance(v, str) for v in value) or all(tokens(v) for v in value))
+        )
     )
-    _require(ok, "input must be text, a list of texts, or token numbers.")
+    _require(ok, f"input must be text, a list of at most {MAX_LIST_ITEMS} texts, or token numbers.")
 
 
 def _kind(check: Callable[[object], bool], message: str) -> Callable[[object], None]:
@@ -170,7 +180,7 @@ _SHARED: Final[Mapping[str, Callable[[object], None]]] = {
     "n": _kind(lambda v: _is_int(v) and 1 <= v <= 16, "n must be a whole number from 1 to 16."),
     "stream": _kind(lambda v: isinstance(v, bool), "stream must be true or false."),
     "stream_options": _stream_options,
-    "stop": lambda v: _string_or_strings(v, "stop"),
+    "stop": lambda v: _string_or_strings(v, "stop", limit=4),
     "max_tokens": _kind(lambda v: _is_int(v) and v > 0, "max_tokens must be a positive whole number."),
     "presence_penalty": _kind(_is_number, "presence_penalty must be a number."),
     "frequency_penalty": _kind(_is_number, "frequency_penalty must be a number."),

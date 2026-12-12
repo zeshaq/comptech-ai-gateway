@@ -28,7 +28,11 @@ def make_client(max_body_bytes: int = 10_000) -> tuple[Starlette, TestClient]:
     routes = [Route(p, echo, methods=["POST"]) for p in BODY_KINDS] + [Route(p, echo, methods=["GET"]) for p in GET_PATHS]
     routes.append(Route("/key/generate", echo, methods=["GET", "POST", "OPTIONS"]))
     inner = Starlette(routes=routes)
-    return inner, TestClient(RequestFilter(inner, model_names=frozenset({"local-model"}), max_body_bytes=max_body_bytes))
+    client = TestClient(
+        RequestFilter(inner, model_names=frozenset({"local-model"}), max_body_bytes=max_body_bytes),
+        headers={"authorization": "Bearer test-key"},
+    )
+    return inner, client
 
 
 def test_allowed_chat_call_reaches_the_app_unchanged():
@@ -224,3 +228,31 @@ def test_only_allowed_answer_headers_go_back():
     assert "llm_provider-x" not in answer.headers
     assert answer.headers["retry-after"] == "3"
     assert answer.headers["content-type"] == "application/json"
+
+
+def test_model_call_without_a_key_refused_before_the_body_is_read():
+    inner = Starlette(routes=[Route(p, echo, methods=["POST"]) for p in BODY_KINDS])
+    client = TestClient(RequestFilter(inner, model_names=frozenset({"local-model"})))
+    for headers in ({}, {"authorization": "  "}):
+        answer = client.post("/v1/chat/completions", content=b"not even json", headers={"content-type": "application/json", **headers})
+        assert answer.status_code == 401
+        assert answer.json()["error"]["type"] == "auth_error"
+
+
+def test_nesting_beyond_the_limit_refused():
+    _, client = make_client(max_body_bytes=1_000_000)
+    deep: dict = {"type": "object"}
+    for _ in range(40):
+        deep = {"type": "object", "properties": {"x": deep}}
+    body = {**CHAT, "tools": [{"type": "function", "function": {"name": "f", "parameters": deep}}]}
+    answer = client.post("/v1/chat/completions", content=json.dumps(body), headers={"content-type": "application/json"})
+    assert answer.status_code == 400
+    assert "nested" in answer.json()["error"]["message"]
+
+
+@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
+def test_non_json_numbers_refused(constant):
+    _, client = make_client()
+    body = '{"model": "local-model", "messages": [{"role": "user", "content": "hi"}], "temperature": %s}' % constant
+    answer = client.post("/v1/chat/completions", content=body, headers={"content-type": "application/json"})
+    assert answer.status_code == 400

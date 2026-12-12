@@ -26,12 +26,14 @@ import os
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Final
 
+from starlette.concurrency import run_in_threadpool
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from gateway.comptech.allowlist import COMPTECH_EXACT_PATHS
 from gateway.comptech.body_rules import BodyError, check_body
 
 DEFAULT_MAX_BODY_BYTES: Final = 10_000_000
+MAX_NESTING: Final = 32
 
 # The kind of call each model-call path takes (see body_rules.py). A path here takes POST only.
 BODY_KINDS: Final[Mapping[str, str]] = {
@@ -68,17 +70,37 @@ def _header(scope: Scope, name: bytes) -> str | None:
     return None
 
 
+def _no_constants(name: str) -> object:
+    raise ValueError(f"{name} is not valid JSON")
+
+
+def _nesting_depth(data: object) -> int:
+    """Deepest nesting of lists and objects, counted without recursion."""
+    deepest = 0
+    todo: list[tuple[object, int]] = [(data, 1)]
+    while todo:
+        node, depth = todo.pop()
+        if isinstance(node, (dict, list)):
+            deepest = max(deepest, depth)
+            if deepest > MAX_NESTING:
+                return deepest
+            todo.extend((child, depth + 1) for child in (node.values() if isinstance(node, dict) else node))
+    return deepest
+
+
 def check_and_copy(path: str, body: bytes, model_names: frozenset[str]) -> bytes:
     """Raise _Refusal unless the body is acceptable; return a fresh JSON copy of what was checked."""
     try:
-        data = json.loads(body)
+        data = json.loads(body, parse_constant=_no_constants)
     except (ValueError, UnicodeDecodeError, RecursionError):
         raise _Refusal(400, "The request body must be valid JSON.") from None
+    if _nesting_depth(data) > MAX_NESTING:
+        raise _Refusal(400, f"The request body is nested more than {MAX_NESTING} levels deep.")
     try:
         check_body(BODY_KINDS[path], data, model_names)
     except BodyError as e:
         raise _Refusal(400, str(e)) from None
-    return json.dumps(data).encode()
+    return json.dumps(data, allow_nan=False).encode()
 
 
 async def _send_json(send: Send, status: int, payload: object) -> None:
@@ -99,10 +121,11 @@ async def _send_refusal(send: Send, refusal: _Refusal) -> None:
     elif refusal.status == 405:
         await _send_json(send, 405, {"detail": "Method Not Allowed"})
     else:
+        kind = "auth_error" if refusal.status == 401 else "invalid_request_error"
         await _send_json(
             send,
             refusal.status,
-            {"error": {"message": refusal.message, "type": "invalid_request_error", "code": str(refusal.status)}},
+            {"error": {"message": refusal.message, "type": kind, "code": str(refusal.status)}},
         )
 
 
@@ -151,6 +174,9 @@ class RequestFilter:
             return None
         if method != "POST":
             raise _Refusal(405, "Method Not Allowed")
+        if not (_header(scope, b"authorization") or "").strip():
+            # Refuse before reading or parsing a body nobody has signed for.
+            raise _Refusal(401, "Authentication Error, No api key passed in.")
         content_type = (_header(scope, b"content-type") or "").split(";")[0].strip().lower()
         if content_type != "application/json":
             raise _Refusal(415, "The request body must be sent as application/json.")
@@ -160,7 +186,9 @@ class RequestFilter:
         declared = _header(scope, b"content-length")
         if declared is not None and (not declared.isdigit() or int(declared) > self.max_body_bytes):
             raise _Refusal(413, "The request body is too large.")
-        return check_and_copy(path, await self._read_body(receive), self.model_names)
+        body = await self._read_body(receive)
+        # Parsing a large body takes time; keep it off the event loop that serves other calls.
+        return await run_in_threadpool(check_and_copy, path, body, self.model_names)
 
     async def _read_body(self, receive: Receive) -> bytes:
         chunks: list[bytes] = []

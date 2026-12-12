@@ -48,6 +48,7 @@ How the enterprise package is picked up: MIT code tries to import `litellm_enter
 | Guardrails chosen by tag | **Off without `enterprise/`.** Fails with an error. | `litellm/integrations/custom_guardrail.py:1217-1225`, `:1246-1254` |
 | Settings sent per request to a guardrail | **Gated.** Ignored with a warning. | `custom_guardrail.py:1314-1322` |
 | Built-in pattern filter (`litellm_content_filter`) | **MIT, not gated.** Can mask by regular expression. | `litellm/proxy/guardrails/guardrail_hooks/litellm_content_filter/content_filter.py:216`, `:302-307` |
+| The `hosted_vllm` provider (our local model server) | **MIT, not gated.** No `premium_user` check or `litellm_enterprise` import in its folder. | `litellm/llms/hosted_vllm/` |
 
 ## Detail, feature by feature
 
@@ -110,6 +111,9 @@ Not licence gates, but behaviour of MIT code that decides what reaches a model. 
 - **A model with no address goes to the provider's public service.** For example `hosted_vllm` with an empty `api_base` called api.openai.com. Some providers ignore `api_base` altogether (SageMaker, watsonx, Azure sign-in).
 - **Logging callbacks and proxy settings open routes out** (`success_callback`, `callbacks`; `AIOHTTP_TRUST_ENV`, `DISABLE_AIOHTTP_TRANSPORT` with `HTTP_PROXY`).
 - **Answers name internals.** Answer headers such as `x-litellm-model-api-base` give the model server's address.
+- **Environment settings open routes with no settings-file entry.** For example `REDIS_HOST` (a connection at start-up, `litellm/proxy/proxy_server.py:6179`), `LITELLM_ENABLE_PYROSCOPE` (a profiler that sends data out), `DATABASE_HOST` with `IAM_TOKEN_DB_AUTH` (a cloud token fetched on import by upstream `gateway/main.py`). So the environment has an allow-list.
+- **`os.environ/oidc/...` fetches cloud tokens.** LiteLLM resolves every settings value of that form (`litellm/secret_managers/main.py:266-382`), not only secrets. So settings may read only `os.environ/COMPTECH_GW_...`.
+- **Disguised addresses.** Host names with non-ASCII dots, numbers written as host names (`0xA9FEA9FE`, `2852039166`) and cloud metadata names all reach outside or metadata addresses. So addresses are checked strictly.
 - **`prisma` is imported even with no database.** It is the database library (Apache 2.0); without it a refused key becomes a 500.
 
 ## Licences of third-party packages in the image, for the lawyer

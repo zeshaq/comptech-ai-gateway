@@ -131,3 +131,11 @@ def test_embeddings_and_completions():
 
 def test_body_must_be_an_object():
     refused("chat", ["x"])
+
+
+def test_list_limits():
+    refused("embedding", {"model": "local-model", "input": ["x"] * 2049})
+    ok("embedding", {"model": "local-model", "input": ["x"] * 2048})
+    refused("completion", {"model": "local-model", "prompt": ["x"] * 2049})
+    refused("chat", {**CHAT, "messages": [{"role": "user", "content": "x"}] * 1025})
+    refused("chat", {**CHAT, "stop": ["a", "b", "c", "d", "e"]})

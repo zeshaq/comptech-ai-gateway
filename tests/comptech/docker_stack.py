@@ -104,8 +104,12 @@ class Stack:
         user: str | None = None,
         config: Path | None = None,
         extra_env: dict[str, str] | None = None,
+        asyncio_loop: bool = False,
     ) -> None:
+        """asyncio_loop=True runs uvicorn on Python's own event loop instead of uvloop, so the
+        audit hook sees every connection (uvloop opens some sockets in C, out of its sight)."""
         self.image = image
+        self.asyncio_loop = asyncio_loop
         self.user = user
         self.config = config
         self.extra_env = extra_env or {}
@@ -159,7 +163,8 @@ class Stack:
             args += ["-v", f"{self.config}:/config/config.yaml:ro", "-e", "CONFIG_FILE_PATH=/config/config.yaml"]
         for name, value in self.extra_env.items():
             args += ["-e", f"{name}={value}"]
-        self.gateway = self._run("gw", args, [], env={"LITELLM_MASTER_KEY": self.master_key})
+        command = ["--host", "0.0.0.0", "--port", "4000"] + (["--loop", "asyncio"] if self.asyncio_loop else [])
+        self.gateway = self._run("gw", args, command, env={"LITELLM_MASTER_KEY": self.master_key})
         wait_for(self._gateway_ready_or_dead, 240, "the gateway to start")
         if READY_LINE not in self.logs():
             raise RuntimeError("the gateway stopped during start-up:\n" + self.logs()[-4000:])
@@ -179,10 +184,18 @@ class Stack:
         return state != "true"
 
     def close(self) -> None:
+        """Remove what this run created, by exact name or ID. Report anything that could not be removed."""
+        failures = []
         for name in reversed(self.containers):  # exact names, never a filter
-            docker("rm", "-f", name, check=False)
+            result = docker("rm", "-f", name, check=False)
+            if result.returncode != 0 and "No such container" not in result.stderr:
+                failures.append(f"container {name}: {result.stderr.strip()}")
         for net in self.networks:
-            docker("network", "rm", net, check=False)
+            result = docker("network", "rm", net, check=False)
+            if result.returncode != 0 and "not found" not in result.stderr:
+                failures.append(f"network {net}: {result.stderr.strip()}")
+        if failures:
+            raise RuntimeError("clean-up left things behind: " + "; ".join(failures))
 
     # ----- use -----
     def logs(self) -> str:

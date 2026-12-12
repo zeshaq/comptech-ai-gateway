@@ -212,5 +212,24 @@ Tests: 239 pass (unit, repository and image). Pushed as `53a02cdc54`.
 | 7 | Answers named the model server's address. | Only a short list of answer headers goes back. |
 | nits | `soundfile` bundles LGPL-2.1 code; README claimed too much; licence page not updated; `DATABASE_URL`. | `soundfile` has to stay (LiteLLM imports it at start-up) and is recorded for the lawyer; README and `feature-licences.md` updated; `DATABASE_URL` is refused until step 3. |
 
-Tests: 353 pass.
+Tests: 353 pass. Pushed as `e08a68a5d9`.
+
+### Third Fable review at `xhigh` (12 December 2026) and what was done
+
+The request filter held: no body field caused an outside lookup or connection. The guard did not:
+
+| # | Finding | Fix |
+|---|---|---|
+| 1 | Disguised addresses passed as local: `api。openai。com` (non-ASCII dots), `0xA9FEA9FE` and `2852039166` (numbers as host names), `metadata.google.internal`, 6to4 addresses. | Host names must be ASCII letters, digits and hyphens; a number as a host name is refused; addresses must be in named private ranges (not Python's broader `is_private`); cloud metadata names and user names in addresses are refused. |
+| 2 | Environment settings opened routes with no settings-file entry: Redis, the Pyroscope profiler, a cloud database token fetched on import. | The environment has an allow-list (the image's own names, the master key, locale names and `COMPTECH_GW_*`). `pyroscope-io` is left out of the image. After start-up, no database, Redis, cache or named logging callback may be set up. |
+| 3 | `os.environ/oidc/...` values fetch cloud tokens; `api_key` could name the master key; timing settings were unchecked. | Every settings value that reads the environment must be `os.environ/COMPTECH_GW_...` (the master key setting excepted); timing settings must be positive numbers. |
+| 4 | Under uvloop the audit hook misses some connections. | The shared test gateway runs on Python's own event loop, so the audit hook sees everything; the other test gateways keep uvloop, and the name-server record covers both. |
+| 5 | `test_hosted_model_refused` accepted any 4xx. | It requires 400 and the filter's own sentence. |
+| 6 | Bodies were parsed before any key check, on the event loop. | A model call without an `Authorization` header is refused before the body is read; parsing runs off the event loop. |
+| 7 | Deep nesting reached LiteLLM and crashed it. | Bodies nested more than 32 levels are refused. |
+| nits | `NaN`; list lengths; clean-up ignored failures; `enable_jwt_auth` allowed. | `NaN` and `Infinity` refused; lists capped (2,048 inputs, 1,024 messages, 4 stop words); clean-up reports anything left behind; `enable_jwt_auth` is refused like any gated feature. |
+
+The review also noted that CLAUDE.md says "the owner decides when to push", while pushes now follow the owner's standing instruction (12 December 2026) to commit, push and merge without waiting. CLAUDE.md is left as DataMesh's session wrote it; the owner can add the instruction there.
+
+Tests: 424 pass.
 

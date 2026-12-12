@@ -16,9 +16,15 @@ start, with a plain sentence, when:
   providers): a block-list kept missing settings that open a route out, such
   as logging callbacks to outside services;
 - a model's address is empty (LiteLLM would fall back to a hosted service) or
-  is not on the local network (a single-label name, a private address, or a
-  local suffix such as .svc or .internal);
-- proxy settings would send calls through another machine.
+  is not on the local network (a plain one-word name, a named private address
+  range, or a local suffix such as .svc or .internal; never a cloud metadata
+  address, a number written as a host name, or a name with non-ASCII dots);
+- the environment holds any name outside its allow-list: LiteLLM acts on many
+  environment settings with no settings-file entry (Redis, databases, profilers,
+  proxies, cloud sign-in), so only known names and our own COMPTECH_GW_* pass;
+- a settings value reads the environment through anything but
+  os.environ/COMPTECH_GW_... (LiteLLM treats os.environ/oidc/... as "fetch a
+  cloud token").
 
 Each check is a small function that returns a list of problems, so the tests
 can call them one by one. Only ``enforce()`` reads the real process. See
@@ -28,6 +34,7 @@ docs/comptech/feature-licences.md for the reasons and line numbers.
 import importlib.util
 import ipaddress
 import os
+import re
 import sys
 import urllib.parse
 from collections.abc import Callable, Iterator, Mapping
@@ -70,9 +77,28 @@ LICENCE_MARKER: Final = "LITELLM_LICENSE"
 # Proxy settings, in any letter case: they would send calls through another machine.
 PROXY_ENV: Final = frozenset({"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "WS_PROXY", "WSS_PROXY"})
 
+# The environment's allow-list. Anything else is refused: LiteLLM reads hundreds of
+# environment settings, and several open a route out with no settings-file entry
+# (REDIS_HOST, DATABASE_HOST with IAM_TOKEN_DB_AUTH, LITELLM_ENABLE_PYROSCOPE, ...).
+ALLOWED_ENV: Final = frozenset(
+    {
+        # Set by Docker, the base image or this image's Dockerfile.
+        "PATH", "HOME", "HOSTNAME", "SSL_CERT_FILE", "PYTHONPATH", "PYTHONDONTWRITEBYTECODE", "PYTHONUNBUFFERED",
+        "TERM", "TZ", "CONFIG_FILE_PATH", MASTER_KEY_ENV,
+        # Locale names; Python itself sets LC_CTYPE when it switches the C locale to UTF-8.
+        "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE",
+        *REQUIRED_TRUE_ENV, *REQUIRED_EXACT_ENV,
+    }
+)
+OWN_ENV_PREFIX: Final = "COMPTECH_GW_"
+# The only form a settings value may use to read the environment.
+ENV_REFERENCE: Final = re.compile(r"os\.environ/(COMPTECH_GW_[A-Z0-9_]+)")
+NUMBER_MODEL_PARAMS: Final = frozenset({"timeout", "stream_timeout", "max_retries"})
+
 # The settings file's allow-list. Anything else is refused. Widen it on purpose, with a test.
 ALLOWED_SECTIONS: Final = frozenset({"model_list", "general_settings", "litellm_settings"})
-ALLOWED_GENERAL_SETTINGS: Final = frozenset({"master_key", "enable_jwt_auth"})
+# enable_jwt_auth is not allowed: LiteLLM gates it as a paid feature (CLAUDE.md rule 1).
+ALLOWED_GENERAL_SETTINGS: Final = frozenset({"master_key"})
 ALLOWED_LITELLM_SETTINGS: Final = frozenset({"telemetry"})
 ALLOWED_MODEL_KEYS: Final = frozenset({"model_name", "litellm_params"})
 ALLOWED_MODEL_PARAMS: Final = frozenset({"model", "api_base", "api_key", "timeout", "stream_timeout", "max_retries"})
@@ -98,6 +124,16 @@ def check_environment(environ: Mapping[str, str]) -> list[str]:
     for name in sorted(environ):
         if name.upper() in PROXY_ENV:
             problems.append(f"{name} is set. Remove it: it would send calls through another machine.")
+        elif (
+            name not in ALLOWED_ENV
+            and not name.startswith(OWN_ENV_PREFIX)
+            and name not in FORBIDDEN_ENV
+            and LICENCE_MARKER not in name.upper()
+        ):
+            problems.append(
+                f"{name} is set. Remove it: only known settings and {OWN_ENV_PREFIX}* may be in this gateway's "
+                "environment, because LiteLLM acts on many others without a settings-file entry."
+            )
     for name in REQUIRED_TRUE_ENV:
         if environ.get(name) != "true":
             problems.append(f'{name} must be exactly "true". It is one of the offline settings.')
@@ -118,23 +154,48 @@ def check_environment(environ: Mapping[str, str]) -> list[str]:
     return problems
 
 
+# Named ranges, not ipaddress's is_private (which also counts 6to4, documentation and other ranges).
+LOCAL_NETWORKS: Final = tuple(
+    ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "fc00::/7", "::1/128")
+)
+METADATA_NAMES: Final = frozenset(
+    {"metadata", "metadata.google.internal", "metadata.goog", "instance-data", "instance-data.ec2.internal", "metadata.azure.internal"}
+)
+_LABEL: Final = re.compile(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?")
+_NUMBER_LIKE: Final = re.compile(r"(0x[0-9a-f]*|[0-9]+)")
+
+
 def local_address_problem(url: str) -> str | None:
     """None when the address is on the local network; otherwise the reason it is not."""
     parts = urllib.parse.urlsplit(url)
     if parts.scheme not in ("http", "https") or not parts.hostname:
         return "it is not an http or https address"
+    if parts.username is not None or parts.password is not None:
+        return "it holds a user name or password"
     host = parts.hostname.rstrip(".").lower()
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
-        if "." not in host or host.endswith(LOCAL_SUFFIXES):
+        ip = None
+    if ip is not None:
+        mapped = getattr(ip, "ipv4_mapped", None)
+        if mapped is not None:
+            ip = mapped
+        if any(ip in network for network in LOCAL_NETWORKS):
             return None
-        return "its host name is not a local one (one word, or ending in " + ", ".join(LOCAL_SUFFIXES) + ")"
-    if ip.is_link_local:
-        return "it is a link-local address, where cloud machines keep their credentials"
-    if ip.is_private or ip.is_loopback:
+        return "it is not in a private address range (10/8, 172.16/12, 192.168/16, 127/8, fc00::/7, ::1)"
+    if not host.isascii():
+        return "its host name has characters other than ASCII letters, digits, hyphens and dots"
+    labels = host.split(".")
+    if not all(_LABEL.fullmatch(label) for label in labels):
+        return "its host name has characters other than ASCII letters, digits, hyphens and dots"
+    if _NUMBER_LIKE.fullmatch(labels[-1]) or all(_NUMBER_LIKE.fullmatch(label) for label in labels):
+        return "its host name is a number, which can stand for any address"
+    if host in METADATA_NAMES:
+        return "it is a cloud metadata address, where cloud machines keep their credentials"
+    if len(labels) == 1 or host.endswith(LOCAL_SUFFIXES):
         return None
-    return "it is a public address"
+    return "its host name is not a local one (one word, or ending in " + ", ".join(LOCAL_SUFFIXES) + ")"
 
 
 def _resolve(value: object, environ: Mapping[str, str]) -> str:
@@ -189,9 +250,27 @@ def check_model(entry: object, environ: Mapping[str, str]) -> list[str]:
         if reason:
             problems.append(f"The model {label} has an address that is not on the local network: {reason}.")
     api_key = params.get("api_key")
-    if api_key is not None and not (isinstance(api_key, str) and api_key.startswith("os.environ/")):
-        problems.append(f"The model {label} must take its api_key from the environment (os.environ/NAME), never the file.")
+    if api_key is not None and not (isinstance(api_key, str) and ENV_REFERENCE.fullmatch(api_key)):
+        problems.append(
+            f"The model {label} must take its api_key from the environment as os.environ/{OWN_ENV_PREFIX}NAME, "
+            "never from the file and never the master key."
+        )
+    for key in sorted(NUMBER_MODEL_PARAMS & set(params)):
+        value = params[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+            problems.append(f"The model {label} setting {key} must be a positive number.")
     return problems
+
+
+def _strings(node: object):
+    if isinstance(node, str):
+        yield node
+    elif isinstance(node, Mapping):
+        for value in node.values():
+            yield from _strings(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _strings(item)
 
 
 def check_settings(settings: object, environ: Mapping[str, str]) -> list[str]:
@@ -210,6 +289,12 @@ def check_settings(settings: object, environ: Mapping[str, str]) -> list[str]:
         extra = _unexpected(node, allowed)
         if extra:
             problems.append(f"{where} has settings this gateway does not accept: {', '.join(extra)}.")
+    for value in _strings(settings):
+        if value.startswith("os.environ/") and value != f"os.environ/{MASTER_KEY_ENV}" and not ENV_REFERENCE.fullmatch(value):
+            problems.append(
+                f"The settings value {value!r} must read the environment as os.environ/{OWN_ENV_PREFIX}NAME. "
+                "LiteLLM treats other forms, such as os.environ/oidc/..., as instructions to fetch cloud tokens."
+            )
     general = settings.get("general_settings") or {}
     master_key = general.get("master_key") if isinstance(general, Mapping) else None
     if master_key is not None and master_key != f"os.environ/{MASTER_KEY_ENV}":

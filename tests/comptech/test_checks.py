@@ -67,3 +67,30 @@ def test_loaded_models_must_match_the_checked_ones():
 def test_guard_problems_are_included(monkeypatch):
     monkeypatch.setattr(guard, "collect_problems", lambda environ: ["a .env file appeared"])
     assert "a .env file appeared" in checks.after_start_up_problems(proxy(), ENV, MODELS)
+
+
+def litellm_stub(**changes: object) -> SimpleNamespace:
+    values = {name: [] for name in checks.CALLBACK_LISTS}
+    values["cache"] = None
+    values.update(changes)
+    return SimpleNamespace(**values)
+
+
+def test_clean_litellm_passes():
+    assert checks.after_start_up_problems(proxy(), ENV, MODELS, litellm_stub(callbacks=[object()])) == []
+
+
+@pytest.mark.parametrize(
+    ("proxy_changes", "litellm_changes", "text"),
+    [
+        ({"prisma_client": object()}, {}, "database"),
+        ({"redis_usage_cache": object()}, {}, "Redis"),
+        ({}, {"cache": object()}, "cache"),
+        ({}, {"success_callback": ["langsmith"]}, "langsmith"),
+        ({}, {"_async_failure_callback": ["sentry"]}, "sentry"),
+        ({}, {"callbacks": ["datadog"]}, "datadog"),
+    ],
+)
+def test_outside_services_after_start_up_refused(proxy_changes, litellm_changes, text):
+    problems = checks.after_start_up_problems(proxy(**proxy_changes), ENV, MODELS, litellm_stub(**litellm_changes))
+    assert any(text in p for p in problems)

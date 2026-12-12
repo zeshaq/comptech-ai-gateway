@@ -84,7 +84,10 @@ def start_and_expect_refusal(env: dict[str, str | None], extra_args: list[str] |
 
 @pytest.fixture(scope="module")
 def stack():
-    with Stack(IMAGE) as s:
+    # Python's own event loop, so the audit hook sees every connection. The other
+    # stacks below run on the image's default loop (uvloop); the name-server record
+    # works for both.
+    with Stack(IMAGE, asyncio_loop=True) as s:
         yield s
 
 
@@ -118,12 +121,13 @@ def test_unneeded_contents_absent():
         "import glob, importlib.util, json, os\n"
         "print(json.dumps({\n"
         "  'psycopg': importlib.util.find_spec('psycopg') is not None,\n"
+        "  'pyroscope': importlib.util.find_spec('pyroscope') is not None,\n"
         "  'sample_settings': glob.glob('/app/litellm/proxy/*.yaml') + glob.glob('/app/litellm/proxy/example_config_yaml'),\n"
         "  'screens': os.path.exists('/app/litellm/proxy/_experimental/out'),\n"
         "}))\n"
     )
     found = json.loads(python_in_image("-c", code).strip().splitlines()[-1])
-    assert found == {"psycopg": False, "sample_settings": [], "screens": False}
+    assert found == {"psycopg": False, "pyroscope": False, "sample_settings": [], "screens": False}
 
 
 def test_image_packages_match_committed_list():
@@ -150,6 +154,13 @@ def test_premium_is_false(stack):
         ({"COMPTECH_GW_MODEL_API_BASE": "https://api.openai.com/v1"}, "not on the local network"),
         ({"HTTPS_PROXY": "http://proxy.internal:3128"}, "HTTPS_PROXY is set"),
         ({"DATABASE_URL": "postgresql://db.internal/x"}, "DATABASE_URL is set"),
+        ({"REDIS_HOST": "10.9.0.1", "REDIS_PORT": "6379"}, "REDIS_HOST is set"),
+        ({"LITELLM_ENABLE_PYROSCOPE": "true", "PYROSCOPE_SERVER_ADDRESS": "http://p.internal"}, "LITELLM_ENABLE_PYROSCOPE is set"),
+        ({"DATABASE_HOST": "db.internal", "IAM_TOKEN_DB_AUTH": "true"}, "IAM_TOKEN_DB_AUTH is set"),
+        ({"ACTIONS_ID_TOKEN_REQUEST_URL": "http://x.internal"}, "ACTIONS_ID_TOKEN_REQUEST_URL is set"),
+        ({"COMPTECH_GW_MODEL_API_BASE": "http://api\u3002openai\u3002com/v1"}, "not on the local network"),
+        ({"COMPTECH_GW_MODEL_API_BASE": "http://0xA9FEA9FE/v1"}, "not on the local network"),
+        ({"COMPTECH_GW_MODEL_API_BASE": "http://metadata.google.internal/v1"}, "not on the local network"),
     ],
 )
 def test_guard_refuses_in_image(env, message):
@@ -162,6 +173,9 @@ def test_guard_refuses_in_image(env, message):
         ("general_settings:\n", "general_settings:\n  litellm_license: false\n", "litellm_license"),
         ("litellm_settings:\n", "litellm_settings:\n  success_callback: [\"langsmith\"]\n", "success_callback"),
         ("hosted_vllm/local-model", "sagemaker/local-model", "model server on our own machines"),
+        ("general_settings:\n", "general_settings:\n  enable_jwt_auth: true\n", "enable_jwt_auth"),
+        ("os.environ/COMPTECH_GW_MODEL_API_KEY", "os.environ/oidc/google/x", "oidc/google/x"),
+        ("os.environ/COMPTECH_GW_MODEL_API_KEY", "os.environ/LITELLM_MASTER_KEY", "never the master key"),
     ],
 )
 def test_guard_refuses_settings_in_image(tmp_path, old, new, message):
@@ -183,23 +197,6 @@ def test_guard_refuses_dotenv_file(tmp_path):
     dotenv.chmod(0o644)
     stderr = start_and_expect_refusal({}, ["-v", f"{dotenv}:/app/.env:ro"])
     assert "/app/.env exists" in stderr
-
-
-def test_jwt_sign_in_refused(tmp_path):
-    config = tmp_path / "config.yaml"
-    shipped = (ROOT / "gateway" / "comptech" / "config.yaml").read_text()
-    config.write_text(shipped.replace("general_settings:\n", "general_settings:\n  enable_jwt_auth: true\n"))
-    config.chmod(0o644)
-    tmp_path.chmod(0o755)
-
-    def b64(obj: dict) -> str:
-        return base64.urlsafe_b64encode(json.dumps(obj).encode()).decode().rstrip("=")
-
-    token = f"{b64({'alg': 'RS256', 'typ': 'JWT'})}.{b64({'sub': 'app', 'aud': 'comptech-gw'})}.c2ln"
-    with Stack(IMAGE, config=config) as s:
-        answer = s.gateway_call("POST", "/v1/chat/completions", CHAT, token=token)
-    assert answer["status"] == 403, answer
-    assert "enterprise only" in answer["body"]
 
 
 # ----- point 3: data plane only, and only standard requests -----
@@ -325,7 +322,8 @@ def test_hosted_model_refused(stack):
     models = ("openai/gpt-4o", "gpt-4o", "anthropic/claude-sonnet-5-5", "replicate/meta/llama")
     answers = stack.probe_many([stack.gateway_request("POST", "/v1/chat/completions", {**CHAT, "model": m}) for m in models])
     for model, answer in zip(models, answers, strict=True):
-        assert 400 <= answer["status"] < 500, (model, answer)
+        assert answer["status"] == 400, (model, answer)
+        assert "model must be one of" in answer["body"]
 
 
 # ----- point 4: offline -----

@@ -160,6 +160,10 @@ def test_local_addresses_accepted(address):
     [
         "https://api.openai.com/v1", "http://example.com/v1", "http://93.184.216.34/v1", "http://169.254.169.254/latest",
         "ftp://stub/v1", "stub:8000", "http://[2606:4700::1111]/v1", "http://8.8.8.8/v1",
+        "http://api\u3002openai\u3002com/v1", "http://0xA9FEA9FE/v1", "http://2852039166/v1", "http://metadata.google.internal/",
+        "http://metadata/", "http://[2002:808:808::1]/v1", "http://0251.0376.0251.0376/v1", "http://[::ffff:169.254.169.254]/",
+        "http://stub@evil.com/v1", "http://user:pass@stub:8000/v1", "http://host.123/v1", "http://b\u00fccher.internal/v1",
+        "http://[2001:db8::1]/v1", "http://100.64.0.1/v1",
     ],
 )
 def test_outside_addresses_refused(address):
@@ -212,9 +216,58 @@ def test_master_key_in_file_refused(key):
     assert has(guard.check_settings(settings, good_env()), "master_key")
 
 
-def test_jwt_switch_allowed_because_litellm_gates_it():
+def test_jwt_switch_refused_because_litellm_gates_it():
     settings = good_settings()
     settings["general_settings"]["enable_jwt_auth"] = True
+    assert has(guard.check_settings(settings, good_env()), "enable_jwt_auth")
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "REDIS_HOST", "REDIS_URL", "DATABASE_HOST", "IAM_TOKEN_DB_AUTH", "AZURE_POSTGRESQL_AUTH",
+        "LITELLM_ENABLE_PYROSCOPE", "PYROSCOPE_SERVER_ADDRESS", "USE_DDTRACE", "USE_DDPROFILER", "USE_LITELLM_PROXY",
+        "ACTIONS_ID_TOKEN_REQUEST_URL", "OPENAI_API_KEY", "LANGSMITH_API_KEY", "SERVER_ROOT_PATHS", "KUBERNETES_SERVICE_HOST",
+    ],
+)
+def test_environment_outside_the_allow_list_refused(name):
+    assert has(guard.check_environment(good_env(**{name: "x"})), name)
+
+
+@pytest.mark.parametrize("name", ["PATH", "HOME", "HOSTNAME", "SSL_CERT_FILE", "PYTHONPATH", "TZ", "LC_CTYPE", "COMPTECH_GW_ANYTHING"])
+def test_environment_allow_list(name):
+    assert guard.check_environment(good_env(**{name: "x"})) == []
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "os.environ/oidc/google/x", "os.environ/oidc/github/x", "os.environ/oidc/azure/x",
+        "os.environ/LITELLM_MASTER_KEY", "os.environ/OPENAI_API_KEY", "os.environ/comptech_gw_lower",
+    ],
+)
+def test_model_api_key_reference_must_be_our_own_name(value):
+    settings = good_settings()
+    settings["model_list"][0]["litellm_params"]["api_key"] = value
+    assert guard.check_settings(settings, good_env()) != []
+
+
+def test_environment_references_anywhere_must_be_our_own_names():
+    settings = good_settings()
+    settings["model_list"][0]["litellm_params"]["api_base"] = "os.environ/oidc/google/x"
+    assert has(guard.check_settings(settings, good_env()), "os.environ/oidc/google/x")
+
+
+@pytest.mark.parametrize(("key", "value"), [("timeout", "os.environ/oidc/x"), ("timeout", "30"), ("max_retries", True), ("stream_timeout", -1)])
+def test_timing_settings_must_be_numbers(key, value):
+    settings = good_settings()
+    settings["model_list"][0]["litellm_params"][key] = value
+    assert guard.check_settings(settings, good_env()) != []
+
+
+def test_timing_settings_accepted():
+    settings = good_settings()
+    settings["model_list"][0]["litellm_params"].update({"timeout": 30, "stream_timeout": 60.5, "max_retries": 2})
     assert guard.check_settings(settings, good_env()) == []
 
 

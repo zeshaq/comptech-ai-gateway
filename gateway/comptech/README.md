@@ -13,11 +13,11 @@ The plan and its "done when" points are in `docs/comptech/plan-step-1.md`. What 
 | File | What it is |
 |---|---|
 | `main.py` | The entry point. Runs the guard, loads upstream's `gateway/main.py`, runs the guard again, trims routes, checks once more after start-up, and puts the request filter in front. |
-| `guard.py` | Checks run before LiteLLM loads and again after. The gateway refuses to start if a LiteLLM licence is offered in any way, enterprise code can be found, the master key is missing or weak, an offline setting is not exactly `true`, `LITELLM_MODE` is not `PRODUCTION`, a `.env` file or proxy setting is present, the settings file holds anything outside its allow-list, or a model is not a local model server (`hosted_vllm/`) at a local address. |
+| `guard.py` | Checks run before LiteLLM loads and again after. The gateway refuses to start if a LiteLLM licence is offered in any way, enterprise code can be found, the master key is missing or weak, an offline setting is not exactly `true`, `LITELLM_MODE` is not `PRODUCTION`, a `.env` file is present, the environment holds a name outside its allow-list (known names and `COMPTECH_GW_*`), the settings file holds anything outside its allow-list or reads the environment other than as `os.environ/COMPTECH_GW_...`, or a model is not a local model server (`hosted_vllm/`) at a local address. |
 | `allowlist.py` | The exact paths the gateway answers. |
 | `request_filter.py` | The outermost layer, at every request: allowed paths and methods only, no websockets or query strings, a short list of request and answer headers, and for model calls a JSON body checked by `body_rules.py`. LiteLLM gets a fresh copy of what was checked. |
 | `body_rules.py` | The allow-list for model-call bodies, value by value: standard OpenAI fields, text-only messages, function tools only, and `model` must be one of our own model names. |
-| `checks.py` | Checks on what LiteLLM actually loaded, run at the end of start-up. |
+| `checks.py` | Checks on what LiteLLM actually loaded, run at the end of start-up: the settings file, the models and their addresses, paid features off, and no database, cache, Redis or named logging callbacks. |
 | `image-packages.txt` | The packages the image must hold. A test and `check-reproducible.sh` compare the image with it. |
 | `config.yaml` | Default settings: one local model, no hosted model, telemetry off. No secrets. |
 | `Dockerfile`, `Dockerfile.dockerignore` | The image. The ignore file lets in only `gateway/` and `litellm/`, so `enterprise/` and `.env` files never reach the build. |
@@ -48,7 +48,7 @@ docker run --rm --name comptech-gw-manual -p 127.0.0.1:4000:4000 \
   comptech-gw:<tag>
 ```
 
-`.env` here is a file on the host that Docker reads; it is never copied into the image, and the guard refuses to start if one is found inside. It must set `LITELLM_MASTER_KEY` to a random secret of at least 32 characters. To use other settings, mount a file ending in `.yaml` and set `CONFIG_FILE_PATH`; the guard checks it. `COMPTECH_GW_MAX_BODY_BYTES` sets the largest request body (10 MB by default).
+Any other environment setting stops the gateway: only the names the image sets, `LITELLM_MASTER_KEY` and `COMPTECH_GW_*` are allowed. On Kubernetes, set `enableServiceLinks: false`, or the service variables it adds will stop the gateway. `.env` here is a file on the host that Docker reads; it is never copied into the image, and the guard refuses to start if one is found inside. It must set `LITELLM_MASTER_KEY` to a random secret of at least 32 characters. To use other settings, mount a file ending in `.yaml` and set `CONFIG_FILE_PATH`; the guard checks it. `COMPTECH_GW_MAX_BODY_BYTES` sets the largest request body (10 MB by default).
 
 ## Test
 

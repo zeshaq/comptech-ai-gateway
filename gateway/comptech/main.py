@@ -49,10 +49,11 @@ async def _comptech_lifespan(
     app_: Starlette, lifespan: Lifespan[Starlette] = _inner_lifespan
 ) -> AsyncGenerator[Mapping[str, object], None]:
     async with lifespan(app_) as state:
+        import litellm
         from litellm.proxy import proxy_server
 
         app_.router.routes = [r for r in app_.router.routes if is_allowed(getattr(r, "path", ""))]
-        problems = after_start_up_problems(proxy_server, os.environ, MODEL_NAMES)
+        problems = after_start_up_problems(proxy_server, os.environ, MODEL_NAMES, litellm)
         if problems:
             guard.stop(problems)
         print(

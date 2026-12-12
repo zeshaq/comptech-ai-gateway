@@ -44,9 +44,13 @@ from typing import Final
 
 import yaml
 
+from gateway.comptech import signin
 from gateway.comptech.egress import address_allowed, allow_names
 
 MASTER_KEY_ENV: Final = "LITELLM_MASTER_KEY"
+SIGNIN_FILE_ENV: Final = "COMPTECH_GW_SIGNIN_FILE"
+# LiteLLM's custom_auth setting may name only our own hook (gateway/comptech/signin_hook.py).
+HOOK_PATH: Final = "gateway.comptech.signin_hook.user_api_key_auth"
 MIN_MASTER_KEY_LENGTH: Final = 32
 
 # Settings that must be exactly "true": BRANDING.md's offline patch set, plus the
@@ -115,7 +119,7 @@ NUMBER_MODEL_PARAMS: Final = frozenset(TIMING_LIMITS)
 # The settings file's allow-list. Anything else is refused. Widen it on purpose, with a test.
 ALLOWED_SECTIONS: Final = frozenset({"model_list", "general_settings", "litellm_settings"})
 # enable_jwt_auth is not allowed: LiteLLM gates it as a paid feature (CLAUDE.md rule 1).
-ALLOWED_GENERAL_SETTINGS: Final = frozenset({"master_key"})
+ALLOWED_GENERAL_SETTINGS: Final = frozenset({"master_key", "custom_auth"})
 ALLOWED_LITELLM_SETTINGS: Final = frozenset({"telemetry"})
 ALLOWED_MODEL_KEYS: Final = frozenset({"model_name", "litellm_params"})
 ALLOWED_MODEL_PARAMS: Final = frozenset({"model", "api_base", "api_key", "timeout", "stream_timeout", "max_retries"})
@@ -169,6 +173,8 @@ def check_environment(environ: Mapping[str, str]) -> list[str]:
             f"{MASTER_KEY_ENV} must be set to a random secret of at least {MIN_MASTER_KEY_LENGTH} characters. "
             "Without one, LiteLLM answers anyone."
         )
+    if not environ.get(SIGNIN_FILE_ENV):
+        problems.append(f"{SIGNIN_FILE_ENV} must name the sign-in file: callers sign in with tokens.")
     path = environ.get("CONFIG_FILE_PATH", "")
     if not path:
         problems.append("CONFIG_FILE_PATH must name the settings file.")
@@ -361,6 +367,8 @@ def check_settings(settings: object, environ: Mapping[str, str], resolve=None) -
                 "LiteLLM treats other forms, such as os.environ/oidc/..., as instructions to fetch cloud tokens."
             )
     general = settings.get("general_settings") or {}
+    if not isinstance(general, Mapping) or general.get("custom_auth") != HOOK_PATH:
+        problems.append(f"general_settings.custom_auth must be exactly {HOOK_PATH}: callers sign in through it.")
     master_key = general.get("master_key") if isinstance(general, Mapping) else None
     if master_key is not None and master_key != f"os.environ/{MASTER_KEY_ENV}":
         problems.append(
@@ -427,6 +435,45 @@ def load_settings(path: str) -> tuple[object, list[str]]:
         return None, [f"The settings file {path} is not valid YAML."]
 
 
+def check_signin_file(path: str, resolve=None) -> list[str]:
+    """The sign-in file (COMPTECH_GW_SIGNIN_FILE): its rules, its key files, and its key addresses."""
+    try:
+        data = signin.load_settings_file(path)
+    except OSError as e:
+        return [f"The sign-in file {path} cannot be read: {e.strerror}."]
+    except yaml.YAMLError:
+        return [f"The sign-in file {path} is not valid YAML."]
+
+    def address_problem(url: str) -> str | None:
+        reason = local_address_problem(url)
+        if reason is None and resolve is not None:
+            reason = resolved_address_problem(url, resolve)
+        return reason
+
+    problems = signin.settings_problems(data, address_problem)
+    if problems:
+        return problems
+    for entry in data["issuers"]:
+        for key in ("jwks_file", "jwks_ca_file"):
+            if key in entry and not os.path.isfile(entry[key]):
+                problems.append(f"The issuer {entry['label']!r}: {key} {entry[key]} cannot be found.")
+        if "jwks_file" in entry and os.path.isfile(entry["jwks_file"]):
+            try:
+                with open(entry["jwks_file"], "rb") as f:
+                    signin.load_jwks(f.read())
+            except (OSError, ValueError) as e:
+                problems.append(f"The issuer {entry['label']!r}: its key file is refused: {e}")
+    return problems
+
+
+def check_hook_not_shadowed(config_path: str) -> list[str]:
+    """LiteLLM looks for the hook as a file next to the settings file before importing it normally."""
+    shadow = os.path.join(os.path.dirname(config_path), *HOOK_PATH.split(".")[:-1]) + ".py"
+    if os.path.lexists(shadow):
+        return [f"{shadow} exists. Remove it: LiteLLM would load it in place of the gateway's own sign-in hook."]
+    return []
+
+
 def collect_problems(environ: Mapping[str, str]) -> list[str]:
     problems = check_environment(environ)
     litellm_dir = _litellm_dir()
@@ -436,6 +483,10 @@ def collect_problems(environ: Mapping[str, str]) -> list[str]:
     if path and path.lower().endswith(SETTINGS_ENDINGS):  # a wrong ending is already reported
         settings, read_problems = load_settings(path)
         problems += read_problems or check_settings(settings, environ, resolve_host)
+        problems += check_hook_not_shadowed(path)
+    signin_path = environ.get(SIGNIN_FILE_ENV)
+    if signin_path:
+        problems += check_signin_file(signin_path, resolve_host)
     return problems
 
 

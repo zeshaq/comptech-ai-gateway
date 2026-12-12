@@ -12,15 +12,31 @@ from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from gateway.comptech.request_filter import ALLOWED_HEADERS, BODY_KINDS, GET_PATHS, RequestFilter
+from gateway.comptech.signin import Identity, SignInError
+from gateway.comptech.signin_hook import SCOPE_KEY
 
 CHAT = {"model": "local-model", "messages": [{"role": "user", "content": "hi"}]}
-KEYS = frozenset({"test-key"})
+IDENTITY = Identity("platform-a", "report-writer")
+
+
+class FakeSignIn:
+    """Stands in for signin.SignIn: "Bearer test-key" signs in; anything else is refused."""
+
+    def check(self, authorization):
+        if authorization == [b"Bearer test-key"]:
+            return IDENTITY
+        raise SignInError(401, "refused by the fake sign-in")
+
+
+KEYS = FakeSignIn()
 
 
 async def echo(request: Request) -> JSONResponse:
     body = await request.body()
+    identity = (request.scope.get("state") or {}).get(SCOPE_KEY)
     return JSONResponse(
-        {"reached": True, "body": body.decode(), "headers": dict(request.headers)},
+        {"reached": True, "body": body.decode(), "headers": dict(request.headers),
+         "identity": identity.name if identity else None},
         headers={"x-litellm-model-api-base": "http://stub:8000/v1", "llm_provider-x": "y", "retry-after": "3"},
     )
 
@@ -29,7 +45,7 @@ def make_client(max_body_bytes: int = 10_000) -> tuple[Starlette, TestClient]:
     routes = [Route(p, echo, methods=["POST"]) for p in BODY_KINDS] + [Route(p, echo, methods=["GET"]) for p in GET_PATHS]
     routes.append(Route("/key/generate", echo, methods=["GET", "POST", "OPTIONS"]))
     inner = Starlette(routes=routes)
-    app = RequestFilter(inner, model_names=frozenset({"local-model"}), keys=KEYS, max_body_bytes=max_body_bytes)
+    app = RequestFilter(inner, model_names=frozenset({"local-model"}), signin=KEYS, max_body_bytes=max_body_bytes)
     app.ready = True
     client = TestClient(app, headers={"authorization": "Bearer test-key"})
     return inner, client
@@ -109,7 +125,7 @@ def test_only_allowed_headers_reach_the_app():
     }
     seen = client.post("/v1/chat/completions", content=json.dumps(CHAT), headers=headers).json()["headers"]
     assert {k.encode() for k in seen} <= ALLOWED_HEADERS
-    assert seen["authorization"] == "Bearer test-key"
+    assert "authorization" not in seen  # the token stops at the filter
 
 
 @pytest.mark.parametrize(
@@ -202,7 +218,7 @@ def test_lifespan_passes_through():
         yield
         events.append("stop")
 
-    with TestClient(RequestFilter(Starlette(lifespan=lifespan), model_names=frozenset({"local-model"}), keys=KEYS)):
+    with TestClient(RequestFilter(Starlette(lifespan=lifespan), model_names=frozenset({"local-model"}), signin=KEYS)):
         pass
     assert events == ["start", "stop"]
 
@@ -248,7 +264,7 @@ def test_missing_or_wrong_key_refused_before_the_body_is_read(authorization, met
     if authorization is not None:
         headers.append((b"authorization", authorization.encode()))
     scope = {"type": "http", "method": method, "path": path, "query_string": b"", "headers": headers}
-    app = RequestFilter(Starlette(), model_names=frozenset({"local-model"}), keys=KEYS)
+    app = RequestFilter(Starlette(), model_names=frozenset({"local-model"}), signin=KEYS)
     app.ready = True
     asyncio.run(app(scope, must_not_receive, send))
     assert sent[0]["status"] == 401
@@ -257,7 +273,7 @@ def test_missing_or_wrong_key_refused_before_the_body_is_read(authorization, met
 
 def test_probes_need_no_key():
     inner, _ = make_client()
-    app = RequestFilter(inner, model_names=frozenset({"local-model"}), keys=KEYS)
+    app = RequestFilter(inner, model_names=frozenset({"local-model"}), signin=KEYS)
     app.ready = True
     client = TestClient(app)
     assert client.get("/health/readiness").status_code == 200
@@ -294,9 +310,47 @@ def test_non_json_numbers_refused(constant):
 
 def test_nothing_served_until_ready():
     inner, _ = make_client()
-    app = RequestFilter(inner, model_names=frozenset({"local-model"}), keys=KEYS)
+    app = RequestFilter(inner, model_names=frozenset({"local-model"}), signin=KEYS)
     client = TestClient(app, headers={"authorization": "Bearer test-key"})
     assert client.get("/health/readiness").status_code == 503
     assert client.post("/v1/chat/completions", content=json.dumps(CHAT), headers={"content-type": "application/json"}).status_code == 503
     app.ready = True
     assert client.get("/health/readiness").status_code == 200
+
+
+def test_identity_reaches_the_app_and_cannot_be_forged():
+    inner, client = make_client()
+    answer = client.post("/v1/chat/completions", content=json.dumps(CHAT), headers={"content-type": "application/json"}).json()
+    assert answer["identity"] == "platform-a/report-writer"
+    # A probe carries no identity, even if one was already in the scope's state.
+    from gateway.comptech.request_filter import RequestFilter as RF
+    import asyncio
+
+    seen = {}
+
+    async def inner_app(scope, receive, send):
+        seen["identity"] = scope["state"].get(SCOPE_KEY)
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+    app = RF(inner_app, model_names=frozenset({"local-model"}), signin=KEYS)
+    app.ready = True
+
+    async def nothing():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        pass
+
+    scope = {"type": "http", "method": "GET", "path": "/health/readiness", "query_string": b"", "headers": [],
+             "state": {SCOPE_KEY: Identity("forged", "x")}}
+    asyncio.run(app(scope, nothing, send))
+    assert seen["identity"] is None
+
+
+def test_refusals_say_how_to_sign_in():
+    _, client = make_client()
+    answer = client.post("/v1/chat/completions", content=json.dumps(CHAT),
+                         headers={"content-type": "application/json", "authorization": "Bearer wrong"})
+    assert answer.status_code == 401
+    assert answer.headers["www-authenticate"] == "Bearer"

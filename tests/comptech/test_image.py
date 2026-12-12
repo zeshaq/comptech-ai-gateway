@@ -16,7 +16,10 @@ from pathlib import Path
 
 import pytest
 
-from tests.comptech.docker_stack import CANARY, PYTHON, SUPPORT, Stack, docker, run_once
+import shutil as _shutil
+import time
+
+from tests.comptech.docker_stack import CANARY, ISSUER, PYTHON, SUPPORT, Stack, docker, make_signin_dir, run_once
 
 IMAGE = os.environ.get("COMPTECH_GW_IMAGE")
 ROOT = Path(__file__).resolve().parents[2]
@@ -54,7 +57,11 @@ KNOWN_SHORT_ENTERPRISE_FILES = {
 # A start-up environment the guard accepts with no network, apart from the master key (passed by
 # name). The model address is a literal, so nothing needs resolving and each refusal below is
 # caused by the one change it makes, not by a name that cannot resolve.
-GOOD_ENV = {"COMPTECH_GW_MODEL_API_BASE": "http://10.247.0.2:8000/v1", "COMPTECH_GW_MODEL_API_KEY": "none"}
+GOOD_ENV = {
+    "COMPTECH_GW_MODEL_API_BASE": "http://10.247.0.2:8000/v1",
+    "COMPTECH_GW_MODEL_API_KEY": "none",
+    "COMPTECH_GW_SIGNIN_FILE": "/signin/signin.yaml",
+}
 TEST_KEY = "k" * 40
 
 
@@ -70,13 +77,17 @@ def python_in_image(*command: str, user: str | None = None) -> str:
 def start_and_expect_refusal(env: dict[str, str | None], extra_args: list[str] | None = None) -> str:
     """Start the gateway with this environment; it must stop with exit code 2 before any network use."""
     merged = {**GOOD_ENV, "LITELLM_MASTER_KEY": TEST_KEY, "COMPTECH_GW_EGRESS_LOG": "all", **env}
-    args = ["--network", "none"]
+    signin_dir = make_signin_dir()
+    args = ["--network", "none", "-v", f"{signin_dir}:/signin:ro"]
     passed = {}
     for name, value in merged.items():
         if value is not None:
             args += ["-e", name]
             passed[name] = value
-    result = run_once(IMAGE, args + (extra_args or []), [], env=passed, timeout=120)
+    try:
+        result = run_once(IMAGE, args + (extra_args or []), [], env=passed, timeout=120)
+    finally:
+        _shutil.rmtree(signin_dir, ignore_errors=True)
     assert result.returncode == 2, result.stdout[-1000:] + result.stderr[-2000:]
     assert "Comptech AI Gateway will not start" in result.stderr
     assert "comptech-egress:" not in result.stderr  # no connection was even tried
@@ -253,14 +264,63 @@ def test_route_table_is_the_allowlist(stack):
     assert {"/v1/chat/completions", "/health/readiness"} <= routes
 
 
-def test_no_key_or_wrong_key_401(stack):
-    tokens = ("", "wrong-" + "x" * 40, "sk-" + "x" * 40, stack.master_key + "x")
+def test_no_token_or_bad_token_refused(stack):
+    tokens = {
+        "": 401,
+        "wrong-" + "x" * 40: 401,
+        stack.master_key: 401,  # the master key is never accepted from callers
+        stack.token(now=time.time() - 4000): 401,  # expired
+        stack.token(claims={"aud": "someone-else"}): 401,
+        stack.token(kid="key-unknown"): 401,
+        stack.token(app="not-registered"): 403,
+    }
     for path, body in (("/v1/chat/completions", CHAT), ("/v1/models", None)):
         method = "POST" if body else "GET"
         answers = stack.probe_many([stack.gateway_request(method, path, body, token=t) for t in tokens])
-        for answer in answers:
-            assert answer["status"] == 401, (path, answer)
-            assert "auth_error" in answer["body"]
+        for (token, status), answer in zip(tokens.items(), answers, strict=True):
+            assert answer["status"] == status, (path, answer)
+            assert ("auth_error" if status == 401 else "permission_error") in answer["body"]
+    master = stack.probe_many([stack.gateway_request("POST", "/v1/chat/completions", CHAT, token=stack.master_key)])[0]
+    assert "master key is not accepted" in master["body"]
+
+
+def test_sign_in_end_to_end(stack):
+    """A registered application's token reaches the model. The model server sees the model's own key,
+    never the caller's token and never the master key."""
+    token = stack.token(app="sql-helper")
+    answer = stack.gateway_call("POST", "/v1/chat/completions", CHAT, token=token)
+    assert answer["status"] == 200, answer
+    seen = stack.stub_seen_authorization()
+    assert seen and set(seen) == {"Bearer none"}, seen
+
+
+def test_master_key_never_in_answers_or_logs(stack):
+    requests = [
+        stack.gateway_request("POST", "/v1/chat/completions", CHAT),
+        stack.gateway_request("POST", "/v1/chat/completions", {**CHAT, "stream": True}),
+        stack.gateway_request("POST", "/v1/chat/completions", {**CHAT, "model": "nope"}),
+        stack.gateway_request("POST", "/v1/chat/completions", CHAT, token=stack.master_key),
+        stack.gateway_request("GET", "/v1/models"),
+        stack.gateway_request("GET", "/key/generate"),
+    ]
+    for answer in stack.probe_many(requests):
+        assert stack.master_key not in answer["body"]
+        assert stack.master_key not in json.dumps(answer["headers"])
+    assert stack.master_key not in stack.logs()
+
+
+def test_hook_gives_a_non_admin_identity_in_image():
+    code = (
+        "import asyncio, json\n"
+        "from types import SimpleNamespace\n"
+        "from gateway.comptech.signin import Identity\n"
+        "from gateway.comptech.signin_hook import SCOPE_KEY, user_api_key_auth\n"
+        "request = SimpleNamespace(scope={'state': {SCOPE_KEY: Identity('platform-a', 'report-writer')}})\n"
+        "auth = asyncio.run(user_api_key_auth(request, ''))\n"
+        "print(json.dumps({'role': str(auth.user_role.value), 'alias': auth.key_alias, 'key': auth.api_key}))\n"
+    )
+    found = json.loads(python_in_image("-c", code).strip().splitlines()[-1])
+    assert found == {"role": "internal_user", "alias": "platform-a/report-writer", "key": "comptech-app:platform-a/report-writer"}
 
 
 def test_every_provider_choice_refused(stack):
@@ -419,6 +479,31 @@ def test_connection_check_refuses_outside_addresses_in_image():
         result = found.pop(key)
         assert result == "refused" or "name resolution" in result or "not known" in result, (key, result)
     assert set(found.values()) == {"refused"}, found
+
+
+def test_keys_from_the_issuer_address():
+    """Keys fetched from a local address at start-up; a hung key server does not delay a valid call."""
+    with Stack(IMAGE, signin_mode="url") as s:
+        assert s.stub_counts().get("/jwks", 0) >= 1  # fetched at start-up
+        assert s.gateway_call("POST", "/v1/chat/completions", CHAT)["status"] == 200
+        s.stub_control("hang-jwks")
+        s.gateway_call("POST", "/v1/chat/completions", CHAT, token=s.token(kid="key-new"))  # schedules an early fetch
+        started = time.monotonic()
+        answer = s.gateway_call("POST", "/v1/chat/completions", CHAT)
+        assert answer["status"] == 200, answer
+        assert time.monotonic() - started < 3, "a valid call waited for the hung key server"
+        s.stub_control("serve-jwks")
+
+
+def test_public_key_address_stops_start_up(tmp_path):
+    from tests.comptech.tokens import issuer_entry, write_signin
+
+    entry = issuer_entry("platform-a", ISSUER, "x")
+    entry.pop("jwks_file")
+    entry["jwks_url"] = "https://keys.example.com/jwks"
+    write_signin(tmp_path, [entry], {})
+    stderr = start_and_expect_refusal({"COMPTECH_GW_SIGNIN_FILE": "/other/signin.yaml"}, ["-v", f"{tmp_path}:/other:ro"])
+    assert "jwks_url is not on the local network" in stderr
 
 
 def test_nothing_served_without_start_up_checks():

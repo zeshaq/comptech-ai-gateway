@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from gateway.comptech import guard
+from tests.comptech.tokens import issuer_entry, jwks, public_jwk, rsa_key, write_signin
 
 GOOD_KEY = "k" * 40
 SHIPPED = Path(__file__).resolve().parents[2] / "gateway" / "comptech" / "config.yaml"
@@ -16,6 +17,7 @@ def good_env(**changes: str | None) -> dict[str, str]:
     env["LITELLM_MASTER_KEY"] = GOOD_KEY
     env["CONFIG_FILE_PATH"] = "/app/gateway/comptech/config.yaml"
     env["COMPTECH_GW_MODEL_API_BASE"] = "http://model-server:8000/v1"
+    env["COMPTECH_GW_SIGNIN_FILE"] = "/config/signin.yaml"
     for name, value in changes.items():
         if value is None:
             env.pop(name, None)
@@ -32,7 +34,7 @@ def good_settings(**changes: object) -> dict:
                 "litellm_params": {"model": "hosted_vllm/local-model", "api_base": "os.environ/COMPTECH_GW_MODEL_API_BASE"},
             }
         ],
-        "general_settings": {"master_key": "os.environ/LITELLM_MASTER_KEY"},
+        "general_settings": {"master_key": "os.environ/LITELLM_MASTER_KEY", "custom_auth": guard.HOOK_PATH},
         "litellm_settings": {"telemetry": False},
     }
     settings.update(changes)
@@ -234,7 +236,7 @@ def test_routes_through_other_machines_refused(name):
 
 @pytest.mark.parametrize("key", ["sk-literal-key", "os.environ/OTHER_KEY"])
 def test_master_key_in_file_refused(key):
-    settings = good_settings(general_settings={"master_key": key})
+    settings = good_settings(general_settings={"master_key": key, "custom_auth": guard.HOOK_PATH})
     assert has(guard.check_settings(settings, good_env()), "master_key")
 
 
@@ -434,4 +436,59 @@ def test_enforce_passes_with_shipped_settings(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(guard, "resolve_host", lambda host: ["10.0.0.5"])
     monkeypatch.setattr(guard.importlib.util, "find_spec", lambda name: None)
     monkeypatch.chdir(tmp_path)
-    guard.enforce(good_env(CONFIG_FILE_PATH=str(SHIPPED), COMPTECH_GW_MODEL_API_KEY="none"))
+    signin_file = write_signin(tmp_path / "signin", [issuer_entry("platform-a", "https://idp.svc/r", str(tmp_path / "signin" / "a.json"))],
+                               {"a.json": jwks(public_jwk(rsa_key("a"), "k"))})
+    guard.enforce(good_env(CONFIG_FILE_PATH=str(SHIPPED), COMPTECH_GW_MODEL_API_KEY="none", COMPTECH_GW_SIGNIN_FILE=str(signin_file)))
+
+
+def test_hook_path_matches_the_hook():
+    from gateway.comptech import signin_hook
+
+    assert guard.HOOK_PATH == signin_hook.HOOK_PATH
+
+
+@pytest.mark.parametrize("value", [None, "other.module.fn", "gateway.comptech.signin_hook.other"])
+def test_custom_auth_must_be_our_hook(value):
+    settings = good_settings()
+    if value is None:
+        settings["general_settings"].pop("custom_auth")
+    else:
+        settings["general_settings"]["custom_auth"] = value
+    assert has(guard.check_settings(settings, good_env()), "custom_auth must be exactly")
+
+
+def test_signin_file_required():
+    assert has(guard.check_environment(good_env(COMPTECH_GW_SIGNIN_FILE=None)), "COMPTECH_GW_SIGNIN_FILE")
+
+
+def test_hook_shadow_file_refused(tmp_path: Path):
+    config = tmp_path / "config.yaml"
+    assert guard.check_hook_not_shadowed(str(config)) == []
+    shadow = tmp_path / "gateway" / "comptech" / "signin_hook.py"
+    shadow.parent.mkdir(parents=True)
+    shadow.write_text("x = 1\n")
+    assert has(guard.check_hook_not_shadowed(str(config)), "in place of the gateway's own sign-in hook")
+
+
+def test_signin_file_checks(tmp_path: Path):
+    good = write_signin(tmp_path / "good", [issuer_entry("platform-a", "https://idp.svc/r", str(tmp_path / "good" / "a.json"))],
+                        {"a.json": jwks(public_jwk(rsa_key("a"), "k"))})
+    assert guard.check_signin_file(str(good)) == []
+    missing = write_signin(tmp_path / "missing", [issuer_entry("platform-a", "https://idp.svc/r", str(tmp_path / "nowhere.json"))], {})
+    assert has(guard.check_signin_file(str(missing)), "cannot be found")
+    private = public_jwk(rsa_key("a"), "k") | {"d": "secret"}
+    bad = write_signin(tmp_path / "bad", [issuer_entry("platform-a", "https://idp.svc/r", str(tmp_path / "bad" / "a.json"))],
+                       {"a.json": jwks(private)})
+    assert has(guard.check_signin_file(str(bad)), "private")
+    assert has(guard.check_signin_file(str(tmp_path / "none.yaml")), "cannot be read")
+
+
+def test_signin_key_address_judged_like_model_addresses(tmp_path: Path):
+    entry = issuer_entry("platform-a", "https://idp.svc/r", "x")
+    entry.pop("jwks_file")
+    entry["jwks_url"] = "https://ws/jwks"
+    path = write_signin(tmp_path, [entry], {})
+    assert has(guard.check_signin_file(str(path), lambda host: ["64.70.19.33"]), "not on the local network")
+    entry["jwks_url"] = "https://keys.example.com/jwks"
+    path = write_signin(tmp_path, [entry], {})
+    assert has(guard.check_signin_file(str(path)), "not on the local network")

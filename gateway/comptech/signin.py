@@ -1,0 +1,446 @@
+"""Sign-in per application: check a caller's token from an OpenID Connect issuer.
+
+The plan is docs/comptech/plan-step-2.md. In short:
+
+- The settings file (``COMPTECH_GW_SIGNIN_FILE``) lists issuers. Each has its own
+  exact ``iss``, audience, keys, application claim, maximum token lifetime and
+  registered applications, so callers of different platforms are kept apart.
+- A token's identity is ``Identity(issuer label, application id)``.
+- Keys come from a JWKS file, or from the issuer's JWKS address on the local
+  network, fetched by ``KeyFetcher`` (never PyJWT's own client).
+- ``SignIn.check()`` runs every check in order and raises ``SignInError`` with
+  a plain sentence; any unexpected error becomes a 401, never a 500.
+
+Words: a *token* is a signed JSON Web Token; *JWKS* is the issuer's set of
+public keys; a *claim* is a named value in a token (``iss`` issuer, ``aud``
+audience, ``exp`` expiry, ``nbf`` not-before, ``iat`` issued-at); a *key id*
+(``kid``) names the key a token was signed with.
+"""
+
+import asyncio
+import json
+import re
+import ssl
+import sys
+import time
+import urllib.parse
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, field
+from typing import Final
+
+import jwt
+import yaml
+from jwt import PyJWK
+
+ALGORITHMS: Final = frozenset({"RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384"})
+RSA_ALGORITHMS: Final = frozenset(a for a in ALGORITHMS if a[:2] in ("RS", "PS"))
+EC_CURVES: Final[Mapping[str, str]] = {"ES256": "P-256", "ES384": "P-384"}
+PRIVATE_MEMBERS: Final = frozenset({"d", "p", "q", "dp", "dq", "qi", "oth", "k"})
+HEADER_KEY_MEMBERS: Final = frozenset({"jwk", "jku", "x5u", "x5c"})
+APPLICATION_CLAIMS: Final = frozenset({"azp", "client_id"})
+MAX_TOKEN_BYTES: Final = 8192
+LEEWAY_SECONDS: Final = 60
+MIN_RSA_BITS: Final = 2048
+
+ISSUER_KEYS: Final = frozenset(
+    {
+        "label", "issuer", "audience", "jwks_file", "jwks_url", "jwks_ca_file", "allow_plain_http",
+        "application_claim", "required_claims", "max_token_lifetime_seconds", "applications",
+    }
+)
+LABEL: Final = re.compile(r"[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?")
+APPLICATION_ID: Final = re.compile(r"[A-Za-z0-9._-]{1,64}")
+
+# Fetching keys from the issuer's address.
+FETCH_TIMEOUT_SECONDS: Final = 5.0
+FETCH_MAX_BYTES: Final = 64 * 1024
+REFRESH_SECONDS: Final = 300.0
+EARLY_FETCH_GAP_SECONDS: Final = 60.0
+MAX_KEY_AGE_SECONDS: Final = 3600.0
+
+LOG_PREFIX: Final = "comptech-signin:"
+
+
+@dataclass(frozen=True)
+class Identity:
+    """Who called: an application registered under one issuer."""
+
+    issuer_label: str
+    application: str
+
+    @property
+    def name(self) -> str:
+        return f"{self.issuer_label}/{self.application}"
+
+
+class SignInError(Exception):
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+# ----- keys -----
+def load_jwks(data: object) -> dict[str, PyJWK]:
+    """Check a JWKS document and return its keys by key id. Raises ValueError with a plain sentence.
+
+    The whole set is refused if any key breaks a rule: a set is trusted as one."""
+    if isinstance(data, (bytes, str)):
+        try:
+            data = json.loads(data)
+        except ValueError:
+            raise ValueError("The key set is not valid JSON.") from None
+    if not isinstance(data, dict) or not isinstance(data.get("keys"), list) or not data["keys"]:
+        raise ValueError("The key set must be a JSON object with a non-empty list of keys.")
+    keys: dict[str, PyJWK] = {}
+    for raw in data["keys"]:
+        if not isinstance(raw, dict):
+            raise ValueError("Each key in the set must be a JSON object.")
+        kid, alg, kty = raw.get("kid"), raw.get("alg"), raw.get("kty")
+        if not isinstance(kid, str) or not kid:
+            raise ValueError("Each key needs a key id (kid).")
+        if kid in keys:
+            raise ValueError(f"The key id {kid!r} appears twice.")
+        if PRIVATE_MEMBERS & set(raw):
+            raise ValueError(f"The key {kid!r} holds private or shared-secret parts. Publish public keys only.")
+        if alg not in ALGORITHMS:
+            raise ValueError(f"The key {kid!r} must name its algorithm (alg), one of {', '.join(sorted(ALGORITHMS))}.")
+        if raw.get("use", "sig") != "sig":
+            raise ValueError(f"The key {kid!r} is not a signing key.")
+        if alg in RSA_ALGORITHMS and kty != "RSA":
+            raise ValueError(f"The key {kid!r} names {alg} but is not an RSA key.")
+        if alg in EC_CURVES and (kty != "EC" or raw.get("crv") != EC_CURVES[alg]):
+            raise ValueError(f"The key {kid!r} names {alg} but is not an EC key on {EC_CURVES[alg]}.")
+        try:
+            key = PyJWK(raw, algorithm=alg)
+        except Exception:
+            raise ValueError(f"The key {kid!r} cannot be read.") from None
+        if kty == "RSA" and getattr(key.key, "key_size", 0) < MIN_RSA_BITS:
+            raise ValueError(f"The key {kid!r} is shorter than {MIN_RSA_BITS} bits.")
+        keys[kid] = key
+    return keys
+
+
+@dataclass
+class KeyStore:
+    """An issuer's current keys, replaced as a whole on each successful load."""
+
+    keys: dict[str, PyJWK] = field(default_factory=dict)
+    loaded_at: float | None = None  # clock time of the last good load; None means never
+    max_age: float | None = None  # None: no limit (keys from a file)
+
+    def replace(self, keys: dict[str, PyJWK], now: float) -> None:
+        self.keys = keys
+        self.loaded_at = now
+
+    def current(self, now: float) -> dict[str, PyJWK]:
+        if self.loaded_at is None:
+            raise SignInError(503, "The gateway has no keys for this issuer yet. Try again shortly.")
+        if self.max_age is not None and now - self.loaded_at > self.max_age:
+            raise SignInError(503, "The gateway could not confirm this issuer's keys for over an hour. Try again later.")
+        return self.keys
+
+
+Getter = Callable[[str], Awaitable[tuple[int, bytes]]]
+
+
+def https_getter(ca_file: str | None) -> Getter:
+    """Fetch a URL with a short timeout, a size cap, no redirects and no proxies."""
+    import httpx
+
+    verify: ssl.SSLContext | bool = ssl.create_default_context(cafile=ca_file) if ca_file else True
+
+    async def get(url: str) -> tuple[int, bytes]:
+        async with httpx.AsyncClient(
+            timeout=FETCH_TIMEOUT_SECONDS, follow_redirects=False, trust_env=False, verify=verify
+        ) as client:
+            async with client.stream("GET", url, headers={"accept": "application/json"}) as response:
+                body = bytearray()
+                async for chunk in response.aiter_bytes():
+                    body += chunk
+                    if len(body) > FETCH_MAX_BYTES:
+                        raise ValueError("The key set is larger than 64 KB.")
+                return response.status_code, bytes(body)
+
+    return get
+
+
+class KeyFetcher:
+    """Keeps an issuer's keys fresh from its JWKS address.
+
+    One fetch at a time. Every REFRESH_SECONDS, and early when a token names an
+    unknown key id, but never sooner than EARLY_FETCH_GAP_SECONDS after the last
+    attempt, failed attempts included. A token never waits for a fetch."""
+
+    def __init__(self, label: str, url: str, store: KeyStore, get: Getter, clock: Callable[[], float] = time.monotonic) -> None:
+        self.label = label
+        self.url = url
+        self.store = store
+        self.get = get
+        self.clock = clock
+        self.last_attempt: float | None = None
+        self._lock = asyncio.Lock()
+        self._early = asyncio.Event()
+
+    async def fetch(self) -> bool:
+        """One attempt. True when the keys were replaced."""
+        async with self._lock:
+            self.last_attempt = self.clock()
+            try:
+                status, body = await asyncio.wait_for(self.get(self.url), timeout=FETCH_TIMEOUT_SECONDS + 1)
+                if status != 200:
+                    raise ValueError(f"The key address answered {status}.")
+                keys = load_jwks(body)
+            except Exception as e:  # a failed fetch keeps the last good keys
+                reason = str(e) if isinstance(e, ValueError) else type(e).__name__
+                print(f"{LOG_PREFIX} key fetch for {self.label} failed: {reason}", file=sys.stderr, flush=True)
+                return False
+            self.store.replace(keys, self.clock())
+            return True
+
+    def early_fetch_allowed(self) -> bool:
+        return self.last_attempt is None or self.clock() - self.last_attempt >= EARLY_FETCH_GAP_SECONDS
+
+    def request_early(self) -> None:
+        if self.early_fetch_allowed():
+            self._early.set()
+
+    async def run(self) -> None:
+        while True:
+            try:
+                await asyncio.wait_for(self._early.wait(), timeout=REFRESH_SECONDS)
+            except TimeoutError:
+                pass
+            self._early.clear()
+            await self.fetch()
+
+
+# ----- settings -----
+@dataclass
+class Issuer:
+    label: str
+    issuer: str
+    audience: str
+    application_claim: str
+    required_claims: Mapping[str, object]
+    max_lifetime: int
+    applications: frozenset[str]
+    store: KeyStore
+    fetcher: KeyFetcher | None = None
+    jwks_url: str | None = None
+
+
+def issuer_problems(entry: object, address_problem: Callable[[str], str | None]) -> list[str]:
+    """Rules for one issuer entry. address_problem judges a jwks_url (the guard passes its own rule)."""
+    if not isinstance(entry, Mapping):
+        return ["Each issuer must be a mapping."]
+    label = entry.get("label")
+    where = f"The issuer {label!r}"
+    problems = []
+    extra = sorted(str(k) for k in entry if k not in ISSUER_KEYS)
+    if extra:
+        problems.append(f"{where} has settings this gateway does not accept: {', '.join(extra)}.")
+    if not isinstance(label, str) or not LABEL.fullmatch(label):
+        problems.append(f"{where}: label must be 1 to 32 lower-case letters, digits or hyphens.")
+    plain_http = entry.get("allow_plain_http") is True
+    if "allow_plain_http" in entry and not isinstance(entry["allow_plain_http"], bool):
+        problems.append(f"{where}: allow_plain_http must be true or false.")
+    issuer = entry.get("issuer")
+    scheme = urllib.parse.urlsplit(issuer).scheme if isinstance(issuer, str) else ""
+    if scheme != "https" and not (scheme == "http" and plain_http):
+        problems.append(f"{where}: issuer must be an https address (http only with allow_plain_http: true).")
+    if not isinstance(entry.get("audience"), str) or not entry["audience"]:
+        problems.append(f"{where}: audience must be text.")
+    has_file, has_url = "jwks_file" in entry, "jwks_url" in entry
+    if has_file == has_url:
+        problems.append(f"{where} needs exactly one of jwks_file or jwks_url.")
+    if has_file and not isinstance(entry["jwks_file"], str):
+        problems.append(f"{where}: jwks_file must be a path.")
+    if has_url:
+        url = entry["jwks_url"]
+        url_scheme = urllib.parse.urlsplit(url).scheme if isinstance(url, str) else ""
+        if url_scheme != "https" and not (url_scheme == "http" and plain_http):
+            problems.append(f"{where}: jwks_url must be an https address (http only with allow_plain_http: true).")
+        elif isinstance(url, str):
+            reason = address_problem(url)
+            if reason:
+                problems.append(f"{where}: jwks_url is not on the local network: {reason}.")
+    if "jwks_ca_file" in entry and (not has_url or not isinstance(entry["jwks_ca_file"], str)):
+        problems.append(f"{where}: jwks_ca_file is a path, and only goes with jwks_url.")
+    if entry.get("application_claim") not in APPLICATION_CLAIMS:
+        problems.append(f"{where}: application_claim must be one of {', '.join(sorted(APPLICATION_CLAIMS))}.")
+    required = entry.get("required_claims", {})
+    if not isinstance(required, Mapping) or not all(isinstance(k, str) for k in required):
+        problems.append(f"{where}: required_claims must map claim names to values.")
+    lifetime = entry.get("max_token_lifetime_seconds")
+    if isinstance(lifetime, bool) or not isinstance(lifetime, int) or not 60 <= lifetime <= 86400:
+        problems.append(f"{where}: max_token_lifetime_seconds must be a whole number from 60 to 86400.")
+    apps = entry.get("applications")
+    if not isinstance(apps, list) or not apps:
+        problems.append(f"{where} must list at least one application.")
+    elif not all(isinstance(a, str) and APPLICATION_ID.fullmatch(a) for a in apps):
+        problems.append(f"{where}: application ids are 1 to 64 letters, digits, dots, underscores or hyphens.")
+    elif len(set(apps)) != len(apps):
+        problems.append(f"{where} lists an application twice.")
+    return problems
+
+
+def settings_problems(settings: object, address_problem: Callable[[str], str | None]) -> list[str]:
+    if not isinstance(settings, Mapping) or set(settings) != {"issuers"}:
+        return ["The sign-in file must hold exactly one section, issuers."]
+    issuers = settings["issuers"]
+    if not isinstance(issuers, list) or not issuers:
+        return ["The sign-in file must list at least one issuer."]
+    problems = []
+    for entry in issuers:
+        problems += issuer_problems(entry, address_problem)
+    labels = [e.get("label") for e in issuers if isinstance(e, Mapping)]
+    values = [e.get("issuer") for e in issuers if isinstance(e, Mapping)]
+    if len(set(map(str, labels))) != len(labels):
+        problems.append("Each issuer needs its own label.")
+    if len(set(map(str, values))) != len(values):
+        problems.append("Each issuer value (iss) may appear only once.")
+    return problems
+
+
+def build_issuers(settings: Mapping, clock: Callable[[], float] = time.monotonic, getter_factory=https_getter) -> dict[str, Issuer]:
+    """Issuers by their exact iss. Settings must have passed settings_problems. Loads JWKS files now."""
+    issuers: dict[str, Issuer] = {}
+    for entry in settings["issuers"]:
+        url = entry.get("jwks_url")
+        store = KeyStore(max_age=MAX_KEY_AGE_SECONDS if url else None)
+        issuer = Issuer(
+            label=entry["label"],
+            issuer=entry["issuer"],
+            audience=entry["audience"],
+            application_claim=entry["application_claim"],
+            required_claims=dict(entry.get("required_claims") or {}),
+            max_lifetime=entry["max_token_lifetime_seconds"],
+            applications=frozenset(entry["applications"]),
+            store=store,
+            jwks_url=url,
+        )
+        if url:
+            issuer.fetcher = KeyFetcher(issuer.label, url, store, getter_factory(entry.get("jwks_ca_file")), clock)
+        else:
+            with open(entry["jwks_file"], "rb") as f:
+                store.replace(load_jwks(f.read()), clock())
+        issuers[issuer.issuer] = issuer
+    return issuers
+
+
+def load_settings_file(path: str) -> object:
+    with open(path, encoding="utf-8") as f:
+        return yaml.safe_load(f)
+
+
+# ----- tokens -----
+class SignIn:
+    def __init__(self, issuers: dict[str, Issuer], master_key: str, clock: Callable[[], float] = time.monotonic,
+                 wall_clock: Callable[[], float] = time.time) -> None:
+        self.issuers = issuers
+        self.master_key = master_key.encode()
+        self.clock = clock
+        self.wall_clock = wall_clock
+
+    def check(self, authorization: list[bytes]) -> Identity:
+        try:
+            return self._check(authorization)
+        except SignInError:
+            raise
+        except Exception:
+            raise SignInError(401, "The token could not be checked.") from None
+
+    def _check(self, authorization: list[bytes]) -> Identity:
+        import hmac
+
+        if not authorization:
+            raise SignInError(401, "Sign in: send a token as 'Authorization: Bearer <token>'.")
+        if len(authorization) > 1:
+            raise SignInError(401, "Send exactly one Authorization header.")
+        value = authorization[0]
+        if not value.startswith(b"Bearer ") or len(value) <= 7:
+            raise SignInError(401, "Sign in: send a token as 'Authorization: Bearer <token>'.")
+        raw = value[7:]
+        if hmac.compare_digest(raw, self.master_key):
+            raise SignInError(401, "The master key is not accepted from callers. Sign in with a token from your issuer.")
+        if len(raw) > MAX_TOKEN_BYTES:
+            raise SignInError(401, "The token is larger than 8 KB.")
+        token = raw.decode("ascii")
+
+        header = jwt.get_unverified_header(token)
+        alg, kid = header.get("alg"), header.get("kid")
+        if not isinstance(alg, str) or alg not in ALGORITHMS:
+            raise SignInError(401, f"The token's algorithm must be one of {', '.join(sorted(ALGORITHMS))}.")
+        if HEADER_KEY_MEMBERS & set(header):
+            raise SignInError(401, "The token may not carry its own key or key address.")
+        if not isinstance(kid, str):
+            raise SignInError(401, "The token must name its key (kid).")
+        unverified = jwt.decode(token, options={"verify_signature": False})
+        iss = unverified.get("iss")
+        if not isinstance(iss, str) or iss not in self.issuers:
+            raise SignInError(401, "The token's issuer is not one this gateway trusts.")
+        issuer = self.issuers[iss]
+
+        keys = issuer.store.current(self.clock())
+        key = keys.get(kid)
+        if key is None:
+            if issuer.fetcher is not None:
+                issuer.fetcher.request_early()
+            raise SignInError(401, "The token's key is not one of the issuer's current keys.")
+        if key.algorithm_name != alg:
+            raise SignInError(401, "The token's algorithm does not match its key.")
+
+        try:
+            claims = jwt.decode(
+                token,
+                key=key,
+                algorithms=[alg],
+                audience=issuer.audience,
+                issuer=issuer.issuer,
+                leeway=LEEWAY_SECONDS,
+                options={
+                    "verify_signature": True,
+                    "verify_exp": True,
+                    "verify_nbf": True,
+                    "verify_iat": True,
+                    "verify_aud": True,
+                    "verify_iss": True,
+                    "require": ["exp", "iat", "iss", "aud"],
+                    "enforce_minimum_key_length": True,
+                },
+            )
+        except jwt.ExpiredSignatureError:
+            raise SignInError(401, "The token has expired.") from None
+        except jwt.ImmatureSignatureError:
+            raise SignInError(401, "The token is not valid yet.") from None
+        except jwt.InvalidAudienceError:
+            raise SignInError(401, "The token is not meant for this gateway (audience).") from None
+        except jwt.InvalidIssuerError:
+            raise SignInError(401, "The token's issuer does not match.") from None
+        except jwt.MissingRequiredClaimError as e:
+            raise SignInError(401, f"The token lacks the claim {e.claim}.") from None
+        except jwt.InvalidSignatureError:
+            raise SignInError(401, "The token's signature is not valid.") from None
+        except jwt.InvalidTokenError:
+            raise SignInError(401, "The token is not valid.") from None
+
+        iat, exp = claims["iat"], claims["exp"]
+        if not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (iat, exp)):
+            raise SignInError(401, "The token's times must be numbers.")
+        if exp - iat > issuer.max_lifetime:
+            raise SignInError(401, "The token lives longer than this issuer allows.")
+        if iat > self.wall_clock() + LEEWAY_SECONDS:
+            raise SignInError(401, "The token was issued in the future.")
+        application = claims.get(issuer.application_claim)
+        if not isinstance(application, str) or not application:
+            raise SignInError(401, f"The token lacks the application claim {issuer.application_claim}.")
+        for name, expected in issuer.required_claims.items():
+            if claims.get(name) != expected:
+                raise SignInError(401, f"The token's claim {name} does not have the required value.")
+        if application not in issuer.applications:
+            raise SignInError(403, "This application is not registered with the gateway.")
+        return Identity(issuer.label, application)
+
+    def fetchers(self) -> list[KeyFetcher]:
+        return [i.fetcher for i in self.issuers.values() if i.fetcher is not None]

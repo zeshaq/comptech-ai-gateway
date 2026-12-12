@@ -5,6 +5,10 @@ Every request passes through ``RequestFilter`` before LiteLLM sees it:
 - **Paths:** only the exact paths in allowlist.py; anything else is 404.
 - **Methods:** POST for model calls, GET for the model list and the probes; anything else is 405.
 - **No websockets** and **no query strings**.
+- **Sign-in:** every call but the probes needs a token from a listed issuer, for
+  a registered application (signin.py), checked before any body is read. The
+  checked identity goes into the request's scope for LiteLLM's sign-in hook
+  (signin_hook.py); the token itself does not reach LiteLLM.
 - **Headers:** only a short list reaches LiteLLM; every other header is dropped.
   LiteLLM reads many headers of its own (``x-litellm-model``, ``x-litellm-tags``,
   ``x-litellm-user-id``, other key headers, ``origin`` for browser access, ...).
@@ -21,10 +25,10 @@ Every request passes through ``RequestFilter`` before LiteLLM sees it:
 A refusal is a plain JSON answer; the request never reaches LiteLLM.
 """
 
-import hmac
 import json
 import math
 import os
+import sys
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Final
 
@@ -33,6 +37,8 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from gateway.comptech.allowlist import COMPTECH_EXACT_PATHS
 from gateway.comptech.body_rules import BodyError, check_body
+from gateway.comptech.signin import SignIn, SignInError
+from gateway.comptech.signin_hook import SCOPE_KEY
 
 DEFAULT_MAX_BODY_BYTES: Final = 10_000_000
 MAX_NESTING: Final = 32
@@ -52,11 +58,13 @@ PROBE_PATHS: Final = frozenset(p for p in GET_PATHS if p.startswith("/health/"))
 
 # The only request headers LiteLLM is shown. Names are lower case, as ASGI gives them.
 ALLOWED_HEADERS: Final = frozenset(
-    {b"host", b"content-type", b"content-length", b"authorization", b"accept", b"accept-encoding", b"user-agent", b"connection"}
+    {b"host", b"content-type", b"content-length", b"accept", b"accept-encoding", b"user-agent", b"connection"}
 )
 
 # The only answer headers that go back to the caller.
-ALLOWED_RESPONSE_HEADERS: Final = frozenset({b"content-type", b"content-length", b"cache-control", b"retry-after"})
+ALLOWED_RESPONSE_HEADERS: Final = frozenset(
+    {b"content-type", b"content-length", b"cache-control", b"retry-after", b"www-authenticate"}
+)
 
 assert BODY_KINDS.keys() <= COMPTECH_EXACT_PATHS
 
@@ -117,13 +125,14 @@ def check_and_copy(path: str, body: bytes, model_names: frozenset[str]) -> bytes
         raise _Refusal(400, "The request body holds a number this gateway cannot pass on.") from None
 
 
-async def _send_json(send: Send, status: int, payload: object) -> None:
+async def _send_json(send: Send, status: int, payload: object, extra_headers: list | None = None) -> None:
     body = json.dumps(payload).encode()
     await send(
         {
             "type": "http.response.start",
             "status": status,
-            "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())],
+            "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]
+            + (extra_headers or []),
         }
     )
     await send({"type": "http.response.body", "body": body})
@@ -135,27 +144,25 @@ async def _send_refusal(send: Send, refusal: _Refusal) -> None:
     elif refusal.status == 405:
         await _send_json(send, 405, {"detail": "Method Not Allowed"})
     else:
-        kind = "auth_error" if refusal.status == 401 else "invalid_request_error"
+        kind = {401: "auth_error", 403: "permission_error", 503: "service_unavailable"}.get(refusal.status, "invalid_request_error")
         await _send_json(
             send,
             refusal.status,
             {"error": {"message": refusal.message, "type": kind, "code": str(refusal.status)}},
+            [(b"www-authenticate", b"Bearer")] if refusal.status == 401 else None,
         )
 
 
 class RequestFilter:
     def __init__(
-        self, inner: ASGIApp, model_names: frozenset[str], keys: frozenset[str], max_body_bytes: int | None = None
+        self, inner: ASGIApp, model_names: frozenset[str], signin: SignIn, max_body_bytes: int | None = None
     ) -> None:
-        """keys: the bearer tokens accepted. Step 1 accepts only the master key; step 2 replaces this check."""
-        if not keys or any(not k for k in keys):
-            raise ValueError("RequestFilter needs at least one non-empty key")
         self.inner = inner
         self.model_names = model_names
+        self.signin = signin
         # Nothing is served until main.py's start-up checks have passed (set there).
         # With uvicorn's lifespan switched off they never run, so every answer stays 503.
         self.ready = False
-        self._bearers = tuple(f"Bearer {k}".encode() for k in keys)
         self.max_body_bytes = (
             max_body_bytes
             if max_body_bytes is not None
@@ -174,7 +181,7 @@ class RequestFilter:
             await _send_json(send, 503, {"detail": "The gateway has not finished its start-up checks."})
             return
         try:
-            body = await self._check(scope, receive)
+            identity, body = await self._check(scope, receive)
         except _Refusal as refusal:
             await _send_refusal(send, refusal)
             return
@@ -182,24 +189,27 @@ class RequestFilter:
         if body is not None:
             headers.append((b"content-length", str(len(body)).encode()))
             receive = _replay(body, receive)
-        await self.inner({**scope, "headers": headers}, receive, _filter_answer_headers(send))
+        state = {k: v for k, v in (scope.get("state") or {}).items() if k != SCOPE_KEY}
+        if identity is not None:
+            state[SCOPE_KEY] = identity
+        await self.inner({**scope, "headers": headers, "state": state}, receive, _filter_answer_headers(send))
 
-    async def _check(self, scope: Scope, receive: Receive) -> bytes | None:
-        """Raise _Refusal, or return the checked body to hand on (None for a GET)."""
+    async def _check(self, scope: Scope, receive: Receive):
+        """Raise _Refusal, or return (identity, checked body to hand on); body is None for a GET,
+        identity is None for the probes."""
         path = scope.get("path", "")
         method = scope.get("method", "")
         if path not in COMPTECH_EXACT_PATHS:
             raise _Refusal(404, "Not Found")
         if scope.get("query_string"):
             raise _Refusal(400, "Query strings are not accepted by this gateway.")
-        if path not in PROBE_PATHS:
-            self._check_key(scope)
+        identity = None if path in PROBE_PATHS else self._sign_in(scope)
         if path in GET_PATHS:
             if method != "GET":
                 raise _Refusal(405, "Method Not Allowed")
             if _header(scope, b"transfer-encoding") or (_header(scope, b"content-length") or "0") != "0":
                 raise _Refusal(400, "A GET request must not have a body.")
-            return None
+            return identity, None
         if method != "POST":
             raise _Refusal(405, "Method Not Allowed")
         content_type = (_header(scope, b"content-type") or "").split(";")[0].strip().lower()
@@ -213,15 +223,17 @@ class RequestFilter:
             raise _Refusal(413, "The request body is too large.")
         body = await self._read_body(receive)
         # Parsing a large body takes time; keep it off the event loop that serves other calls.
-        return await run_in_threadpool(check_and_copy, path, body, self.model_names)
+        return identity, await run_in_threadpool(check_and_copy, path, body, self.model_names)
 
-    def _check_key(self, scope: Scope) -> None:
+    def _sign_in(self, scope: Scope):
         """Refuse before reading or parsing anything a caller has not signed for."""
-        sent = next((v for k, v in scope.get("headers", []) if k == b"authorization"), b"")
-        if not sent.strip():
-            raise _Refusal(401, "Authentication Error, No api key passed in.")
-        if not any(hmac.compare_digest(sent, bearer) for bearer in self._bearers):
-            raise _Refusal(401, "Authentication Error, the key is not valid.")
+        sent = [v for k, v in scope.get("headers", []) if k == b"authorization"]
+        try:
+            return self.signin.check(sent)
+        except SignInError as e:
+            reason = e.message
+            print(f"comptech-signin: refused ({e.status}) {reason}", file=sys.stderr, flush=True)
+            raise _Refusal(e.status, reason) from None
 
     async def _read_body(self, receive: Receive) -> bytes:
         chunks: list[bytes] = []

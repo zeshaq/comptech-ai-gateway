@@ -96,6 +96,8 @@ Plan: `docs/comptech/plan-step-1.md`. Licence findings: `docs/comptech/feature-l
 | `gateway/comptech/request_filter.py` | Outermost layer: paths, methods, request and answer headers, and bodies checked at every request |
 | `gateway/comptech/body_rules.py` | Allow-list for model-call bodies, field by field and value by value (text only, our own model names, function tools) |
 | `gateway/comptech/checks.py` | Checks run after start-up on what LiteLLM actually loaded |
+| `gateway/comptech/signin.py` | Sign-in per application: issuers, key sets (file or local address, with its own fetcher), token checks, identity |
+| `gateway/comptech/signin_hook.py` | LiteLLM's `custom_auth` hook: passes the checked identity to LiteLLM as a non-admin identity named `label/application` |
 | `gateway/comptech/egress.py` | Connection check: an audit hook judging every connection, datagram and name lookup (private addresses and approved model hosts only; reverse lookups refused), and no redirects in httpx, httpx2 or requests |
 | `gateway/comptech/config.yaml` | Default settings, no hosted model |
 | `gateway/comptech/Dockerfile` | Image built without `enterprise/`, pinned base, packages and hashes |

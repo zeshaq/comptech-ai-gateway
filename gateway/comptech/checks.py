@@ -29,7 +29,7 @@ ALLOWED_CALLBACK_CLASSES: frozenset[str] = frozenset(
     }
 )
 # general_settings as LiteLLM holds them after loading ours (it adds some of its own).
-ALLOWED_LOADED_GENERAL_SETTINGS: frozenset[str] = frozenset({"master_key"})
+ALLOWED_LOADED_GENERAL_SETTINGS: frozenset[str] = frozenset({"master_key", "custom_auth"})
 
 
 CALLBACK_LISTS = (
@@ -103,6 +103,10 @@ def after_start_up_problems(
     extra_general = sorted(set(general) - ALLOWED_LOADED_GENERAL_SETTINGS)
     if extra_general:
         problems.append(f"LiteLLM loaded general settings beyond the allow-list: {', '.join(extra_general)}.")
+    from gateway.comptech import signin_hook
+
+    if getattr(proxy_server, "user_custom_auth", None) is not signin_hook.user_api_key_auth:
+        problems.append("LiteLLM did not load the gateway's own sign-in hook.")
     router = getattr(proxy_server, "llm_router", None)
     if getattr(getattr(router, "cache", None), "redis_cache", None) is not None:
         problems.append("The router has a Redis cache. Step 1 runs without one.")

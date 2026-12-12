@@ -15,13 +15,17 @@ import json
 import os
 import random
 import secrets
+import shutil
 import subprocess
+import tempfile
 import time
 import uuid
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
 SUPPORT = Path(__file__).resolve().parent / "support"
+ISSUER = "https://idp.test.svc/realms/main"  # compared with tokens' iss, never fetched
+STACK_KEY = "stack"  # tests.comptech.tokens.rsa_key name for the stack's issuer
 READY_LINE = "Application startup complete"
 PYTHON = "/app/.venv/bin/python"
 CANARY = "comptech-gw-canary.invalid"
@@ -94,6 +98,21 @@ def wait_for(condition: Callable[[], bool], deadline_seconds: float, what: str) 
     raise TimeoutError(f"timed out waiting for {what}")
 
 
+def make_signin_dir(mode: str = "file", applications=("report-writer", "sql-helper")) -> Path:
+    """A temporary folder holding the stack's key set and sign-in file, to mount at /signin.
+
+    mode "file": keys from /signin/a.json. mode "url": keys from the stub at http://stub:8000/jwks."""
+    from tests.comptech.tokens import issuer_entry, jwks, public_jwk, rsa_key, write_signin
+
+    directory = Path(tempfile.mkdtemp(prefix="comptech-gw-test-signin-"))
+    entry = issuer_entry("platform-a", ISSUER, "/signin/a.json", applications=list(applications))
+    if mode == "url":
+        entry.pop("jwks_file")
+        entry.update(jwks_url="http://stub:8000/jwks", allow_plain_http=True)
+    write_signin(directory, [entry], {"a.json": jwks(public_jwk(rsa_key(STACK_KEY), "key-1"))})
+    return directory
+
+
 def run_once(
     image: str,
     args: list[str],
@@ -125,6 +144,7 @@ class Stack:
         command: list[str] | None = None,
         witness: bool = False,
         expect_ready: bool = True,
+        signin_mode: str = "file",
     ) -> None:
         """command: uvicorn arguments in place of the image's CMD.
         witness: start the gateway under the test's own audit hook (WITNESS).
@@ -134,6 +154,7 @@ class Stack:
         self.command = command or []
         self.witness = witness
         self.expect_ready = expect_ready
+        self.signin_dir = make_signin_dir(signin_mode)
         self.user = user
         self.config = config
         self.extra_env = extra_env or {}
@@ -162,7 +183,8 @@ class Stack:
         self.networks.append(create_internal_network(f"{self.prefix}-net"))
         self.stub = self._run(
             "stub",
-            ["--network-alias", "stub", "-v", f"{SUPPORT}:/support:ro", "--entrypoint", PYTHON],
+            ["--network-alias", "stub", "-v", f"{SUPPORT}:/support:ro", "-v", f"{self.signin_dir}:/signin:ro",
+             "--entrypoint", PYTHON],
             ["/support/stub_model.py"],
         )
         self.dns = self._run(
@@ -179,6 +201,8 @@ class Stack:
             "-e", "COMPTECH_GW_MODEL_API_BASE=http://stub:8000/v1",
             "-e", "COMPTECH_GW_MODEL_API_KEY=none",
             "-e", "COMPTECH_GW_EGRESS_LOG=all",
+            "-e", "COMPTECH_GW_SIGNIN_FILE=/signin/signin.yaml",
+            "-v", f"{self.signin_dir}:/signin:ro",
         ]
         if self.user:
             args += ["--user", self.user]
@@ -223,6 +247,7 @@ class Stack:
             result = docker("network", "rm", net, check=False)
             if result.returncode != 0 and "not found" not in result.stderr:
                 failures.append(f"network {net}: {result.stderr.strip()}")
+        shutil.rmtree(self.signin_dir, ignore_errors=True)
         if failures:
             raise RuntimeError("clean-up left things behind: " + "; ".join(failures))
 
@@ -241,15 +266,21 @@ class Stack:
         payload = json.dumps(body) if body is not None else None
         return self.probe_many([{"method": method, "url": url, "body": payload, "token": token, "headers": headers}])[0]
 
+    def token(self, app: str = "report-writer", **kwargs) -> str:
+        """A valid token from the stack's own issuer (see tests.comptech.tokens.make_token)."""
+        from tests.comptech.tokens import make_token, rsa_key
+
+        return make_token(rsa_key(STACK_KEY), kwargs.pop("kid", "key-1"), ISSUER, app=app, **kwargs)
+
     def gateway_request(
         self, method: str, path: str, body: object | None = None, token: str | None = None, headers: dict | None = None
     ) -> dict:
-        """One request for probe_many(): the master key unless another token is given."""
+        """One request for probe_many(): a valid application token unless another token is given."""
         return {
             "method": method,
             "url": f"http://gateway:4000{path}",
             "body": json.dumps(body) if body is not None else None,
-            "token": self.master_key if token is None else token,
+            "token": self.token() if token is None else token,
             "headers": headers,
         }
 
@@ -282,6 +313,14 @@ class Stack:
     def stub_counts(self) -> dict[str, int]:
         """How many requests each path of the stub model server has received."""
         return json.loads(self.probe("GET", "http://127.0.0.1:8000/counts")["body"])
+
+    def stub_seen_authorization(self) -> list[str]:
+        """Every Authorization header the stub model server has received."""
+        return json.loads(self.probe("GET", "http://127.0.0.1:8000/seen")["body"])
+
+    def stub_control(self, setting: str) -> None:
+        """Change the stub: "hang-jwks" makes /jwks hang; "serve-jwks" serves it again."""
+        assert self.probe("POST", f"http://127.0.0.1:8000/control/{setting}", {})["status"] == 200
 
     def wait_until_serving(self) -> None:
         """LiteLLM pauses a model for a few seconds after it fails; wait until a plain call works again."""

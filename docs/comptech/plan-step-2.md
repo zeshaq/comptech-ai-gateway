@@ -115,3 +115,18 @@ The tests make their own key pairs and tokens; no outside issuer is needed. Time
 ## Not in step 2
 
 Limits (step 3), the call record (step 4), model rules per application (step 5). Token revocation lists and token introspection are not used: short-lived tokens (capped by `max_token_lifetime_seconds`) and the issuer's own controls are the standard approach.
+
+## Results (12 December 2026)
+
+Built as planned. 635 tests pass (unit, repository and image).
+
+- `gateway/comptech/signin.py`: issuers, key sets (file, or a local address with its own fetcher), token checks, identity.
+- `gateway/comptech/signin_hook.py`: LiteLLM's `custom_auth` hook, returning a non-admin identity named `label/application`.
+- The request filter checks the token before any body is read, removes `Authorization`, and puts the identity in the request's scope. A probe never carries an identity, even a forged one.
+- The guard requires the sign-in file and checks it (keys, addresses, rules), allows `custom_auth` only with its one value, and refuses a file that would shadow the hook. After start-up, `checks.py` confirms LiteLLM loaded our hook.
+
+Changes from the plan:
+
+- **Point 6 (the identity in LiteLLM's record of the call):** the identity reaches LiteLLM (the hook is tested in the image, and calls succeed through it), but LiteLLM's record of the call can only be seen once step 4 adds the record keeper. The check moves to step 4.
+- Two `Authorization` headers are refused by the sign-in check itself; the image tests cannot send two (urllib joins them), so this is a unit test.
+

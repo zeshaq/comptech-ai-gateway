@@ -12,7 +12,10 @@ MODELS = frozenset({"local-model"})
 
 def proxy(**changes: object) -> SimpleNamespace:
     deployment = {"model_name": "local-model", "litellm_params": {"model": "hosted_vllm/local-model", "api_base": "http://stub:8000/v1"}}
+    from gateway.comptech import signin_hook
+
     values = {
+        "user_custom_auth": signin_hook.user_api_key_auth,
         "premium_user": False,
         "user_config_file_path": ENV["CONFIG_FILE_PATH"],
         "llm_router": SimpleNamespace(model_list=[deployment]),
@@ -144,3 +147,8 @@ def test_loop_check():
 
     OtherLoop.__module__ = "uvloop"
     assert "--loop asyncio" in checks.loop_problem(OtherLoop())
+
+
+def test_our_sign_in_hook_must_be_loaded():
+    problems = checks.after_start_up_problems(proxy(user_custom_auth=None), ENV, MODELS)
+    assert any("sign-in hook" in p for p in problems)

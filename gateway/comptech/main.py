@@ -37,11 +37,16 @@ from starlette.types import Lifespan  # noqa: E402
 from gateway.comptech.allowlist import is_allowed  # noqa: E402
 from gateway.comptech.checks import after_start_up_problems, callback_classes, loop_problem  # noqa: E402
 from gateway.comptech.request_filter import RequestFilter  # noqa: E402
+from gateway.comptech.signin import SignIn, build_issuers, load_settings_file  # noqa: E402
 from gateway.main import app as litellm_app  # noqa: E402
 
 guard.enforce()
 
 MODEL_NAMES: Final = guard.model_names(guard.load_settings(os.environ["CONFIG_FILE_PATH"])[0])
+SIGNIN: Final = SignIn(
+    build_issuers(load_settings_file(os.environ[guard.SIGNIN_FILE_ENV])),
+    master_key=os.environ[guard.MASTER_KEY_ENV],
+)
 
 
 def route_paths(app: Starlette) -> list[str]:
@@ -61,6 +66,11 @@ async def _comptech_lifespan(
 
         app_.router.routes = [r for r in app_.router.routes if is_allowed(getattr(r, "path", ""))]
         problems = after_start_up_problems(proxy_server, os.environ, MODEL_NAMES, litellm)
+        # Keys from issuers' addresses: the first fetch must work, then they refresh in the background.
+        for fetcher in SIGNIN.fetchers():
+            if not await fetcher.fetch():
+                problems.append(f"The keys of the issuer {fetcher.label!r} could not be fetched from its address.")
+        refreshers = [asyncio.create_task(f.run()) for f in SIGNIN.fetchers()]
         loop_reason = loop_problem(asyncio.get_running_loop())
         if loop_reason:
             problems.append(loop_reason)
@@ -72,9 +82,13 @@ async def _comptech_lifespan(
         )
         print("comptech-gateway: callbacks=" + json.dumps(sorted(callback_classes(litellm))), flush=True)
         app.ready = True
-        yield state if state is not None else {}
+        try:
+            yield state if state is not None else {}
+        finally:
+            for task in refreshers:
+                task.cancel()
 
 
 litellm_app.router.lifespan_context = _comptech_lifespan
 
-app: Final = RequestFilter(litellm_app, model_names=MODEL_NAMES, keys=frozenset({os.environ[guard.MASTER_KEY_ENV]}))
+app: Final = RequestFilter(litellm_app, model_names=MODEL_NAMES, signin=SIGNIN)

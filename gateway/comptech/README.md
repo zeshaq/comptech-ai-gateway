@@ -44,10 +44,38 @@ Pick a free port from 4000 to 4009 first (`ss -ltn`), never one from 8300 to 844
 ```sh
 docker run --rm --name comptech-gw-manual -p 127.0.0.1:4000:4000 \
   --env-file .env \
+  -v /path/to/signin:/signin:ro \
+  -e COMPTECH_GW_SIGNIN_FILE=/signin/signin.yaml \
   -e COMPTECH_GW_MODEL_API_BASE=http://<model-server>:8000/v1 \
   -e COMPTECH_GW_MODEL_API_KEY=none \
   comptech-gw:<tag>
 ```
+
+## Sign-in (step 2)
+
+Callers are applications. Each sends a token from an OpenID Connect issuer in `Authorization: Bearer <token>`. The master key is never accepted from callers; it stays inside the gateway.
+
+The sign-in file (`COMPTECH_GW_SIGNIN_FILE`) lists the issuers. Each platform (for example DataMesh and digidoc) gets its own entry, so its callers are kept apart:
+
+```yaml
+issuers:
+  - label: platform-a                       # letters, digits, hyphens; unique
+    issuer: https://idp.platform-a.svc/realms/main   # the token's exact "iss"
+    audience: comptech-gateway              # must appear in the token's "aud"
+    jwks_file: /signin/platform-a-jwks.json # the issuer's public keys (offline); or:
+    # jwks_url: https://idp.platform-a.svc/realms/main/protocol/openid-connect/certs
+    # jwks_ca_file: /signin/bank-ca.pem     # the certificate authority for that address
+    application_claim: azp                  # azp (Keycloak) or client_id
+    required_claims: {}                     # extra claims that must match exactly
+    max_token_lifetime_seconds: 3600
+    applications: [report-writer, sql-helper]
+```
+
+- A token must pass: a signature with one of the issuer's keys (RSA of at least 2048 bits, or EC; never `none` or a shared secret), the exact issuer, the gateway's audience, an expiry and issue time with at most 60 seconds' clock difference, a lifetime no longer than the issuer allows, and a registered application. Each refusal is a plain sentence: 401, or 403 for an application that is not registered.
+- Keys from a file need a restart when the issuer rotates its keys. Keys from an address (local network only) are fetched at start-up, every 5 minutes, and early when a token names an unknown key (at most once a minute). If the issuer is down, the last good keys are used for up to an hour.
+- `jwks_url` must use `https`, or `http` only with `allow_plain_http: true` written in the file, a recorded choice: anyone who can answer that name could then issue tokens.
+- **Keycloak:** register service-account clients only, give each an audience mapper for the gateway's audience, and keep `application_claim: azp`. Keycloak also sets `azp` for people who sign in through a client, so where a realm has people signing in, add a `required_claims` entry that only service accounts carry.
+- LiteLLM sees each call as an ordinary, non-admin identity named `label/application` (for example `platform-a/report-writer`), through our sign-in hook (`signin_hook.py`).
 
 Any other environment setting stops the gateway: only the names the image sets (with their image values for `PATH`, `HOME`, `SSL_CERT_FILE` and `PYTHONPATH`), `LITELLM_MASTER_KEY` and `COMPTECH_GW_*` are allowed. `COMPTECH_GW_*` values must not be references such as `os.environ/...` or `oidc/...`, and the model's key must not be the master key. The model server's host name must resolve, at start-up, to private addresses only, so start the model server first. On Kubernetes, set `enableServiceLinks: false`, or the service variables it adds will stop the gateway; the fixed `KUBERNETES_*` names Kubernetes always adds are allowed. `.env` here is a file on the host that Docker reads; it is never copied into the image, and the guard refuses to start if one is found inside. It must set `LITELLM_MASTER_KEY` to a random secret of at least 32 characters. To use other settings, mount a file ending in `.yaml` and set `CONFIG_FILE_PATH`; the guard checks it. `COMPTECH_GW_MAX_BODY_BYTES` sets the largest request body (10 MB by default).
 

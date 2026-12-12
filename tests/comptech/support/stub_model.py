@@ -16,6 +16,8 @@ FOLLOWED = "comptech-redirect-was-followed"
 # How many requests each path received, so tests can see what reached the model server.
 COUNTS: Counter = Counter()
 COUNTS_LOCK = threading.Lock()
+SEEN_AUTHORIZATION: list = []  # every Authorization header received on model calls
+JWKS_STATE = {"hang": False}  # the key set at /jwks is read from /signin/a.json
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -33,6 +35,17 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/counts":
             with COUNTS_LOCK:
                 self._send(200, dict(COUNTS))
+        elif self.path == "/seen":
+            with COUNTS_LOCK:
+                self._send(200, list(SEEN_AUTHORIZATION))
+        elif self.path == "/jwks":
+            with COUNTS_LOCK:
+                COUNTS["/jwks"] += 1
+            if JWKS_STATE["hang"]:
+                import time
+                time.sleep(30)  # an issuer that does not answer
+            with open("/signin/a.json", "rb") as f:
+                self._send(200, json.loads(f.read()))
         elif self.path == "/v1/models":
             self._send(200, {"object": "list", "data": [{"id": "local-model", "object": "model"}]})
         else:
@@ -43,6 +56,12 @@ class Handler(BaseHTTPRequestHandler):
         request = json.loads(self.rfile.read(length) or b"{}")
         with COUNTS_LOCK:
             COUNTS[self.path] += 1
+            if self.path.startswith("/v1/"):
+                SEEN_AUTHORIZATION.append(self.headers.get("authorization", ""))
+        if self.path.startswith("/control/"):
+            JWKS_STATE["hang"] = self.path == "/control/hang-jwks"
+            self._send(200, {"ok": True})
+            return
         target = next((t for word, t in REDIRECTS.items() if word in json.dumps(request.get("messages"))), None)
         if self.path == "/v1/followed":
             self._send(200, {"id": "x", "object": "chat.completion", "created": 0, "model": "local-model",

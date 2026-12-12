@@ -1,10 +1,13 @@
-"""A gateway, a stub model server and a probe on an internal Docker network.
+"""A gateway, a stub model server, a logging name server and a probe on an internal Docker network.
 
 Rules from CLAUDE.md that this file keeps:
-- every name begins with ``comptech-gw-test-``;
+- every container and network name begins with ``comptech-gw-test-``;
 - no host port is published;
 - clean-up removes only the IDs this run created, never by name filter, never ``prune``;
-- every wait polls for a condition with a deadline, never a fixed sleep.
+- every wait polls for a condition with a deadline, never a fixed sleep;
+- the master key never appears on a command line: it is passed by name
+  (``-e LITELLM_MASTER_KEY``) through the docker client's environment, and the
+  probe reads it on stdin.
 """
 
 import ipaddress
@@ -15,20 +18,39 @@ import secrets
 import subprocess
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 SUPPORT = Path(__file__).resolve().parent / "support"
+READY_LINE = "Application startup complete"
+PYTHON = "/app/.venv/bin/python"
+CANARY = "comptech-gw-canary.invalid"
 # Docker's default address pools are used up on this shared server, so each test
 # network names its own small range. 10.247.0.0/16 is kept for this repository's
 # tests; nothing else on the server used it when this was written (12 Dec 2026).
 TEST_SUBNET_POOL = ipaddress.ip_network(os.environ.get("COMPTECH_GW_TEST_SUBNET_POOL", "10.247.0.0/16"))
-READY_LINE = "Application startup complete"
-PYTHON = "/app/.venv/bin/python"
 
 
-def docker(*args: str, check: bool = True, timeout: float = 300) -> subprocess.CompletedProcess:
-    return subprocess.run(["docker", *args], capture_output=True, text=True, check=check, timeout=timeout)
+def docker(
+    *args: str,
+    check: bool = True,
+    timeout: float = 300,
+    stdin: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["docker", *args],
+        capture_output=True,
+        text=True,
+        check=check,
+        timeout=timeout,
+        input=stdin,
+        env={**os.environ, **env} if env else None,
+    )
+
+
+def new_name(role: str) -> str:
+    return f"comptech-gw-test-{uuid.uuid4().hex[:8]}-{role}"
 
 
 def create_internal_network(name: str) -> str:
@@ -52,6 +74,26 @@ def wait_for(condition: Callable[[], bool], deadline_seconds: float, what: str) 
             return
         time.sleep(0.25)
     raise TimeoutError(f"timed out waiting for {what}")
+
+
+def run_once(
+    image: str,
+    args: list[str],
+    command: list[str],
+    *,
+    timeout: float = 180,
+    env: Mapping[str, str] | None = None,
+) -> subprocess.CompletedProcess:
+    """Run a named container to the end, wait for it, return its exit code and output, and always remove it."""
+    name = new_name("once")
+    cid = ""
+    try:
+        cid = docker("run", "-d", "--name", name, *args, image, *command, env=env).stdout.strip()
+        code = docker("wait", cid, timeout=timeout).stdout.strip()
+        logs = docker("logs", cid, check=False)
+        return subprocess.CompletedProcess(["docker", "run", name], int(code), logs.stdout, logs.stderr)
+    finally:
+        docker("rm", "-f", cid or name, check=False)
 
 
 class Stack:
@@ -89,23 +131,23 @@ class Stack:
         self.close()
 
     def _start(self) -> None:
-        net = create_internal_network(f"{self.prefix}-net")
-        self.networks.append(net)
+        self.networks.append(create_internal_network(f"{self.prefix}-net"))
         self.stub = self._run(
             "stub",
             ["--network-alias", "stub", "-v", f"{SUPPORT}:/support:ro", "--entrypoint", PYTHON],
             ["/support/stub_model.py"],
         )
-        wait_for(lambda: self.probe("GET", "http://127.0.0.1:8000/health")["status"] == 200, 60, "the stub model server")
         self.dns = self._run(
             "dns",
             ["--user", "0", "-v", f"{SUPPORT}:/support:ro", "--entrypoint", PYTHON],
             ["/support/dns_logger.py"],
         )
+        wait_for(lambda: "dns-logger: ready" in docker("logs", self.dns, check=False).stdout, 60, "the name-server logger")
+        wait_for(lambda: self.probe("GET", "http://127.0.0.1:8000/health")["status"] == 200, 60, "the stub model server")
         args = [
-            "--dns", self._ip(self.dns),
             "--network-alias", "gateway",
-            "-e", f"LITELLM_MASTER_KEY={self.master_key}",
+            "--dns", self._ip(self.dns),
+            "-e", "LITELLM_MASTER_KEY",
             "-e", "COMPTECH_GW_MODEL_API_BASE=http://stub:8000/v1",
             "-e", "COMPTECH_GW_MODEL_API_KEY=none",
             "-e", "PYTHONPATH=/audit:/app",
@@ -117,16 +159,17 @@ class Stack:
             args += ["-v", f"{self.config}:/config/config.yaml:ro", "-e", "CONFIG_FILE_PATH=/config/config.yaml"]
         for name, value in self.extra_env.items():
             args += ["-e", f"{name}={value}"]
-        self.gateway = self._run("gw", args, [])
+        self.gateway = self._run("gw", args, [], env={"LITELLM_MASTER_KEY": self.master_key})
         wait_for(self._gateway_ready_or_dead, 240, "the gateway to start")
         if READY_LINE not in self.logs():
             raise RuntimeError("the gateway stopped during start-up:\n" + self.logs()[-4000:])
+        wait_for(lambda: self.gateway_call("GET", "/health/readiness")["status"] == 200, 60, "the gateway to answer")
 
-    def _run(self, role: str, args: list[str], command: list[str]) -> str:
+    def _run(self, role: str, args: list[str], command: list[str], env: Mapping[str, str] | None = None) -> str:
         name = f"{self.prefix}-{role}"
-        cid = docker("run", "-d", "--name", name, "--network", self.networks[0], *args, self.image, *command).stdout.strip()
-        self.containers.append(cid)
-        return cid
+        cid = docker("run", "-d", "--name", name, "--network", self.networks[0], *args, self.image, *command, env=env)
+        self.containers.append(cid.stdout.strip())
+        return cid.stdout.strip()
 
     def _gateway_ready_or_dead(self) -> bool:
         if READY_LINE in self.logs():
@@ -145,15 +188,32 @@ class Stack:
         result = docker("logs", self.gateway, check=False)
         return result.stdout + result.stderr
 
-    def probe(self, method: str, url: str, body: object | None = None, token: str = "") -> dict:
-        payload = json.dumps(body) if body is not None else ""
-        result = docker("exec", self.stub, PYTHON, "/support/probe.py", method, url, payload, token, check=False)
+    def probe_many(self, requests: list[dict]) -> list[dict]:
+        result = docker("exec", "-i", self.stub, PYTHON, "/support/probe.py", stdin=json.dumps(requests), check=False)
         if result.returncode != 0:
-            return {"status": -1, "body": result.stderr[-2000:]}
+            return [{"status": -1, "body": result.stderr[-2000:], "headers": {}} for _ in requests]
         return json.loads(result.stdout)
 
-    def gateway_call(self, method: str, path: str, body: object | None = None, token: str | None = None) -> dict:
-        return self.probe(method, f"http://gateway:4000{path}", body, self.master_key if token is None else token)
+    def probe(self, method: str, url: str, body: object | None = None, token: str = "", headers: dict | None = None) -> dict:
+        payload = json.dumps(body) if body is not None else None
+        return self.probe_many([{"method": method, "url": url, "body": payload, "token": token, "headers": headers}])[0]
+
+    def gateway_request(
+        self, method: str, path: str, body: object | None = None, token: str | None = None, headers: dict | None = None
+    ) -> dict:
+        """One request for probe_many(): the master key unless another token is given."""
+        return {
+            "method": method,
+            "url": f"http://gateway:4000{path}",
+            "body": json.dumps(body) if body is not None else None,
+            "token": self.master_key if token is None else token,
+            "headers": headers,
+        }
+
+    def gateway_call(
+        self, method: str, path: str, body: object | None = None, token: str | None = None, headers: dict | None = None
+    ) -> dict:
+        return self.probe_many([self.gateway_request(method, path, body, token, headers)])[0]
 
     @staticmethod
     def _ip(container: str) -> str:
@@ -167,6 +227,14 @@ class Stack:
         """Names the gateway asked for that Docker's own name server could not answer."""
         out = docker("logs", self.dns, check=False).stdout
         return [l.split("dns-query: ", 1)[1] for l in out.splitlines() if l.startswith("dns-query: ")]
+
+    def send_canary(self) -> None:
+        """Look up a made-up name from the gateway container and wait until the logger has seen it.
+
+        Proves the logger was alive and that Docker passes unknown names on to it."""
+        code = f"import socket\ntry:\n    socket.getaddrinfo({CANARY!r}, 80)\nexcept OSError:\n    pass\n"
+        docker("exec", self.gateway, PYTHON, "-c", code, check=False)
+        wait_for(lambda: CANARY in self.dns_queries(), 30, "the canary lookup to reach the name-server logger")
 
     def audit_lines(self) -> list[str]:
         return [l.split("comptech-audit: ", 1)[1] for l in self.logs().splitlines() if "comptech-audit: " in l]

@@ -1,24 +1,65 @@
-"""Send one HTTP request and print the status and body as JSON. Run inside the test network.
+"""Send HTTP requests from inside the test network and print the answers as JSON.
 
-Usage: probe.py METHOD URL [JSON_BODY] [BEARER_TOKEN]
+Reads a JSON list of requests on stdin, so tokens never appear on a command line:
+    [{"method": "POST", "url": "...", "body": "...", "token": "...", "headers": {...}}, ...]
+Prints a JSON list of {"status", "body", "headers"}. Redirects are not followed.
+A request with "websocket": true sends a websocket opening handshake over a raw
+socket instead (urllib always sends "Connection: close", which defeats the upgrade).
 """
 
+import base64
 import json
+import socket
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
-method, url = sys.argv[1], sys.argv[2]
-body = sys.argv[3].encode() if len(sys.argv) > 3 and sys.argv[3] else None
-token = sys.argv[4] if len(sys.argv) > 4 else ""
-request = urllib.request.Request(url, data=body, method=method)
-if body is not None:
-    request.add_header("content-type", "application/json")
-if token:
-    request.add_header("authorization", f"Bearer {token}")
-try:
-    with urllib.request.urlopen(request, timeout=60) as response:
-        status, text = response.status, response.read().decode(errors="replace")
-except urllib.error.HTTPError as e:
-    status, text = e.code, e.read().decode(errors="replace")
-print(json.dumps({"status": status, "body": text[:4000]}))
+
+def websocket_status(url: str, token: str) -> int:
+    parts = urllib.parse.urlsplit(url)
+    key = base64.b64encode(b"comptech-gw-test").decode()
+    lines = [
+        f"GET {parts.path} HTTP/1.1",
+        f"Host: {parts.hostname}:{parts.port}",
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        f"Sec-WebSocket-Key: {key}",
+        "Sec-WebSocket-Version: 13",
+    ]
+    if token:
+        lines.append(f"Authorization: Bearer {token}")
+    with socket.create_connection((parts.hostname, parts.port), timeout=30) as conn:
+        conn.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
+        first_line = conn.recv(4096).split(b"\r\n", 1)[0].decode()
+    return int(first_line.split()[1])
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+opener = urllib.request.build_opener(NoRedirect)
+answers = []
+for item in json.load(sys.stdin):
+    if item.get("websocket"):
+        answers.append({"status": websocket_status(item["url"], item.get("token", "")), "body": "", "headers": {}})
+        continue
+    body = item.get("body")
+    request = urllib.request.Request(item["url"], data=body.encode() if body is not None else None, method=item["method"])
+    if body is not None:
+        request.add_header("content-type", "application/json")
+    if item.get("token"):
+        request.add_header("authorization", f"Bearer {item['token']}")
+    for name, value in (item.get("headers") or {}).items():
+        request.add_header(name, value)
+    try:
+        with opener.open(request, timeout=60) as response:
+            status, text, headers = response.status, response.read().decode(errors="replace"), dict(response.headers)
+    except urllib.error.HTTPError as e:
+        status, text, headers = e.code, e.read().decode(errors="replace"), dict(e.headers)
+    except (urllib.error.URLError, OSError) as e:
+        status, text, headers = -1, str(e), {}
+    answers.append({"status": status, "body": text[:4000], "headers": {k.lower(): v for k, v in headers.items()}})
+print(json.dumps(answers))

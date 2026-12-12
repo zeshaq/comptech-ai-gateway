@@ -1,0 +1,199 @@
+"""Unit tests for gateway/comptech/request_filter.py (plan point 3). No LiteLLM needed."""
+
+import json
+from contextlib import asynccontextmanager
+
+import pytest
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Route, WebSocketRoute
+from starlette.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+
+from gateway.comptech.request_filter import ALLOWED_HEADERS, BODY_FIELDS, GET_PATHS, RequestFilter
+
+CHAT = {"model": "local-model", "messages": [{"role": "user", "content": "hi"}]}
+
+
+async def echo(request: Request) -> JSONResponse:
+    body = await request.body()
+    return JSONResponse({"reached": True, "body": body.decode(), "headers": dict(request.headers)})
+
+
+def make_client(max_body_bytes: int = 10_000) -> tuple[Starlette, TestClient]:
+    routes = [Route(p, echo, methods=["POST"]) for p in BODY_FIELDS] + [Route(p, echo, methods=["GET"]) for p in GET_PATHS]
+    routes.append(Route("/key/generate", echo, methods=["GET", "POST", "OPTIONS"]))
+    inner = Starlette(routes=routes)
+    return inner, TestClient(RequestFilter(inner, max_body_bytes=max_body_bytes))
+
+
+def test_allowed_chat_call_reaches_the_app_unchanged():
+    _, client = make_client()
+    body = json.dumps(CHAT)
+    answer = client.post("/v1/chat/completions", content=body, headers={"content-type": "application/json"})
+    assert answer.status_code == 200
+    assert answer.json()["body"] == body
+
+
+@pytest.mark.parametrize("path", sorted(GET_PATHS))
+def test_get_paths_reach_the_app(path):
+    _, client = make_client()
+    assert client.get(path).json()["reached"] is True
+
+
+@pytest.mark.parametrize("path", ["/key/generate", "/v1/models/", "/v1//models", "/V1/MODELS", "/metrics"])
+def test_unknown_paths_404(path):
+    _, client = make_client()
+    answer = client.get(path)
+    assert answer.status_code == 404
+    assert answer.json() == {"detail": "Not Found"}
+
+
+def test_routes_added_after_start_up_are_still_404():
+    inner, client = make_client()
+    inner.router.routes.append(Route("/config_overrides", echo))  # the way LiteLLM loads features on first use
+    assert client.get("/config_overrides").status_code == 404
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [("GET", "/v1/chat/completions"), ("OPTIONS", "/v1/chat/completions"), ("HEAD", "/v1/chat/completions"),
+     ("PUT", "/v1/embeddings"), ("POST", "/v1/models"), ("DELETE", "/health/readiness"), ("OPTIONS", "/v1/models")],
+)
+def test_wrong_method_405(method, path):
+    _, client = make_client()
+    answer = client.request(method, path, headers={"origin": "https://evil.example", "access-control-request-method": "POST"})
+    assert answer.status_code == 405
+    assert "access-control-allow-origin" not in answer.headers
+
+
+def test_query_string_refused():
+    _, client = make_client()
+    assert client.get("/v1/models?model=x").status_code == 400
+
+
+def test_get_with_body_refused():
+    _, client = make_client()
+    assert client.request("GET", "/v1/models", content=b"{}").status_code == 400
+
+
+def test_websocket_refused():
+    inner, client = make_client()
+    inner.router.routes.append(WebSocketRoute("/v1/chat/completions", lambda ws: ws.accept()))
+    with pytest.raises(WebSocketDisconnect) as closed:
+        with client.websocket_connect("/v1/chat/completions"):
+            pass
+    assert closed.value.code == 1008
+
+
+def test_only_allowed_headers_reach_the_app():
+    _, client = make_client()
+    headers = {
+        "content-type": "application/json",
+        "authorization": "Bearer x",
+        "x-litellm-model": "openai/gpt-4o",
+        "x-litellm-tags": "a",
+        "x-litellm-user-id": "someone",
+        "x-api-key": "k",
+        "api-key": "k",
+        "origin": "https://evil.example",
+        "x-forwarded-for": "1.2.3.4",
+    }
+    seen = client.post("/v1/chat/completions", content=json.dumps(CHAT), headers=headers).json()["headers"]
+    assert {k.encode() for k in seen} <= ALLOWED_HEADERS
+    assert seen["authorization"] == "Bearer x"
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["custom_llm_provider", "api_base", "base_url", "api_key", "metadata", "extra_body", "litellm_params",
+     "aws_access_key_id", "vertex_project", "mock_response", "fallbacks", "guardrails", "user_config", "num_retries"],
+)
+def test_non_openai_fields_refused(field):
+    _, client = make_client()
+    body = json.dumps({**CHAT, field: "x"})
+    answer = client.post("/v1/chat/completions", content=body, headers={"content-type": "application/json"})
+    assert answer.status_code == 400
+    assert field in answer.json()["error"]["message"]
+
+
+@pytest.mark.parametrize("path", sorted(BODY_FIELDS))
+def test_every_model_path_checks_fields(path):
+    _, client = make_client()
+    answer = client.post(path, content=json.dumps({"model": "m", "custom_llm_provider": "replicate"}),
+                         headers={"content-type": "application/json"})
+    assert answer.status_code == 400
+
+
+def test_embedding_fields():
+    _, client = make_client()
+    ok = client.post("/v1/embeddings", content=json.dumps({"model": "m", "input": "x", "dimensions": 8}),
+                     headers={"content-type": "application/json"})
+    assert ok.status_code == 200
+    bad = client.post("/v1/embeddings", content=json.dumps({"model": "m", "input": "x", "messages": []}),
+                      headers={"content-type": "application/json"})
+    assert bad.status_code == 400
+
+
+@pytest.mark.parametrize("body", [b"not json", b"[1, 2]", b'"text"', b"\xff\xfe"])
+def test_body_must_be_a_json_object(body):
+    _, client = make_client()
+    answer = client.post("/v1/chat/completions", content=body, headers={"content-type": "application/json"})
+    assert answer.status_code == 400
+
+
+@pytest.mark.parametrize("content_type", [None, "text/plain", "multipart/form-data; boundary=x", "application/x-www-form-urlencoded"])
+def test_body_must_be_json_content_type(content_type):
+    _, client = make_client()
+    headers = {"content-type": content_type} if content_type else {}
+    answer = client.post("/v1/chat/completions", content=json.dumps(CHAT).encode(), headers=headers)
+    assert answer.status_code == 415
+
+
+def test_json_content_type_with_charset_accepted():
+    _, client = make_client()
+    answer = client.post("/v1/chat/completions", content=json.dumps(CHAT),
+                         headers={"content-type": "application/json; charset=utf-8"})
+    assert answer.status_code == 200
+
+
+@pytest.mark.parametrize("encoding", ["gzip", "deflate", "br", "zstd"])
+def test_compressed_body_refused(encoding):
+    _, client = make_client()
+    answer = client.post("/v1/chat/completions", content=json.dumps(CHAT),
+                         headers={"content-type": "application/json", "content-encoding": encoding})
+    assert answer.status_code == 415
+
+
+def test_body_too_large_refused():
+    _, client = make_client(max_body_bytes=100)
+    body = json.dumps({**CHAT, "messages": [{"role": "user", "content": "x" * 500}]})
+    answer = client.post("/v1/chat/completions", content=body, headers={"content-type": "application/json"})
+    assert answer.status_code == 413
+
+
+def test_streamed_body_too_large_refused():
+    _, client = make_client(max_body_bytes=100)
+
+    def chunks():
+        yield b'{"model": "m", "messages": [{"role": "user", "content": "'
+        yield b"x" * 500
+        yield b'"}]}'
+
+    answer = client.post("/v1/chat/completions", content=chunks(), headers={"content-type": "application/json"})
+    assert answer.status_code == 413
+
+
+def test_lifespan_passes_through():
+    events = []
+
+    @asynccontextmanager
+    async def lifespan(app):
+        events.append("start")
+        yield
+        events.append("stop")
+
+    with TestClient(RequestFilter(Starlette(lifespan=lifespan))):
+        pass
+    assert events == ["start", "stop"]

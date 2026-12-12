@@ -90,12 +90,14 @@ Plan: `docs/comptech/plan-step-1.md`. Licence findings: `docs/comptech/feature-l
 | File | Change |
 |---|---|
 | `gateway/comptech/__init__.py` | New package |
-| `gateway/comptech/main.py` | Entry point `gateway.comptech.main:app`: guard, then upstream app, Comptech route trim, per-request 404 filter, `premium_user` check |
-| `gateway/comptech/guard.py` | Start-up guard: no licence (even empty), no enterprise modules, strong master key, offline settings on, one checked settings file |
-| `gateway/comptech/allowlist.py` | Exact data-plane paths and the per-request filter |
+| `gateway/comptech/main.py` | Entry point `gateway.comptech.main:app`: guard, upstream app, guard again, Comptech route trim, checks after start-up, request filter |
+| `gateway/comptech/guard.py` | Start-up guard: no licence by any route, no enterprise modules, strong master key, offline settings exactly on, `LITELLM_MODE=PRODUCTION`, no `.env`, one checked settings file, every model has an address |
+| `gateway/comptech/allowlist.py` | Exact data-plane paths |
+| `gateway/comptech/request_filter.py` | Outermost layer: paths, methods, headers and body fields checked at every request |
 | `gateway/comptech/config.yaml` | Default settings, no hosted model |
 | `gateway/comptech/Dockerfile` | Image built without `enterprise/`, pinned base, packages and hashes |
-| `gateway/comptech/Dockerfile.dockerignore` | Build context limited to `gateway/` and `litellm/` |
+| `gateway/comptech/Dockerfile.dockerignore` | Build context limited to `gateway/` and `litellm/`, without upstream's sample settings files |
+| `gateway/comptech/image-packages.txt` | The packages the image must hold; checked by tests and `check-reproducible.sh` |
 | `gateway/comptech/apk-packages.txt` | Pinned Wolfi packages |
 | `gateway/comptech/requirements.txt` | Hashed Python packages from `uv.lock`, without `litellm-enterprise` |
 | `gateway/comptech/make_requirements.py` | Makes `requirements.txt` |

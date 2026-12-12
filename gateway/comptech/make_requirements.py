@@ -9,8 +9,9 @@ What goes in:
   refused sign-in becomes a 500 error instead of a 401.
 
 What stays out: ``litellm-enterprise`` (BerriAI's commercial licence), the
-workspace members, LiteLLM itself (the image uses its source), and the rest
-of the ``extra_proxy`` extra.
+workspace members, LiteLLM itself (the image uses its source), the Postgres
+drivers ``psycopg`` and ``psycopg-binary`` (LGPL-3.0; no database is used yet),
+and the rest of the ``extra_proxy`` extra.
 
 Both exports come from the same lock file, so a package that appears in both
 has the same version and hashes.
@@ -26,6 +27,8 @@ EXTRA_PACKAGES = ("prisma",)
 COMMON = [
     "export", "--frozen", "--no-default-groups", "--no-emit-project", "--no-emit-workspace",
     "--no-emit-package", "litellm-enterprise", "--no-header",
+    # Postgres drivers (LGPL-3.0), only needed with a database, which step 1 does not use.
+    "--no-emit-package", "psycopg", "--no-emit-package", "psycopg-binary",
 ]
 
 

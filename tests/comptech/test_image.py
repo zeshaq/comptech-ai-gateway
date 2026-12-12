@@ -1,7 +1,10 @@
-"""Tests of the built image (plan points 1 to 4 and 6).
+"""Tests of the built image (plan points 1 to 6).
 
 Run only when COMPTECH_GW_IMAGE names a built image, for example:
     COMPTECH_GW_IMAGE=comptech-gw:dev pytest tests/comptech
+
+Tests that use the shared ``stack`` run in file order, and
+test_no_outbound_attempts comes last among them: it checks every call made before it.
 """
 
 import base64
@@ -13,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.comptech.docker_stack import PYTHON, SUPPORT, Stack, docker
+from tests.comptech.docker_stack import CANARY, PYTHON, SUPPORT, Stack, docker, run_once
 
 IMAGE = os.environ.get("COMPTECH_GW_IMAGE")
 ROOT = Path(__file__).resolve().parents[2]
@@ -24,6 +27,7 @@ pytestmark = [
 ]
 
 CHAT = {"model": "local-model", "messages": [{"role": "user", "content": "hello"}]}
+STUB_REPLY = "comptech-stub-reply"
 
 ADMIN_PATHS = [
     "/key/generate", "/user/new", "/team/new", "/model/new", "/config/update", "/ui", "/ui/",
@@ -32,27 +36,11 @@ ADMIN_PATHS = [
     "/v1/a2a/x", "/scim/v2/Users", "/policies", "/guardrails/list", "/config_overrides",
     "/lazy/warm/scim", "/metrics", "/v1/files", "/v1/batches", "/openai/deployments/x/chat/completions",
     "/vllm/v1/chat/completions", "/v1/responses", "/v1/messages", "/sso/key/generate", "/spend/logs",
+    "/v1/models/", "/v1/chat/completions/", "/v1/realtime",
 ]
 
 ENTERPRISE_NAMES = ("litellm_enterprise", "enterprise", "litellm.proxy.enterprise")
 
-
-def run_in_image(*command: str, user: str | None = None, mount_support: bool = False) -> str:
-    args = ["run", "--rm", "--network", "none", "--entrypoint", PYTHON]
-    if user:
-        args += ["--user", user]
-    if mount_support:
-        args += ["-v", f"{SUPPORT}:/support:ro"]
-    return docker(*args, IMAGE, *command).stdout
-
-
-@pytest.fixture(scope="module")
-def stack():
-    with Stack(IMAGE) as s:
-        yield s
-
-
-# ----- point 1: no enterprise code -----
 # Files in enterprise/ too short to be code worth matching. Each is named, so a new
 # one shows up as a test failure, not a silent skip. "from . import *" is also the
 # whole of the MIT file litellm/integrations/__init__.py.
@@ -63,7 +51,44 @@ KNOWN_SHORT_ENTERPRISE_FILES = {
     "enterprise/litellm_enterprise/proxy/common_utils/__init__.py",
 }
 
+# A start-up environment the guard accepts, apart from the master key (passed by name).
+GOOD_ENV = {"COMPTECH_GW_MODEL_API_BASE": "http://stub:8000/v1", "COMPTECH_GW_MODEL_API_KEY": "none"}
+TEST_KEY = "k" * 40
 
+
+def python_in_image(*command: str, user: str | None = None) -> str:
+    args = ["--network", "none", "--entrypoint", PYTHON, "-v", f"{SUPPORT}:/support:ro"]
+    if user:
+        args += ["--user", user]
+    result = run_once(IMAGE, args, list(command))
+    assert result.returncode == 0, result.stderr[-2000:]
+    return result.stdout
+
+
+def start_and_expect_refusal(env: dict[str, str | None], extra_args: list[str] | None = None) -> str:
+    """Start the gateway with this environment; it must stop with exit code 2 before any network use."""
+    merged = {**GOOD_ENV, "LITELLM_MASTER_KEY": TEST_KEY, **env}
+    args = ["--network", "none", "-e", "PYTHONPATH=/audit:/app", "-v", f"{SUPPORT / 'audit'}:/audit:ro"]
+    passed = {}
+    for name, value in merged.items():
+        if value is not None:
+            args += ["-e", name]
+            passed[name] = value
+    result = run_once(IMAGE, args + (extra_args or []), [], env=passed, timeout=120)
+    assert result.returncode == 2, result.stdout[-1000:] + result.stderr[-2000:]
+    assert "Comptech AI Gateway will not start" in result.stderr
+    assert "comptech-audit: getaddrinfo" not in result.stderr
+    assert "comptech-audit: connect" not in result.stderr
+    return result.stderr
+
+
+@pytest.fixture(scope="module")
+def stack():
+    with Stack(IMAGE) as s:
+        yield s
+
+
+# ----- point 1: no enterprise code, nothing extra -----
 def test_no_enterprise_files():
     files = [p for p in (ROOT / "enterprise").rglob("*") if p.is_file() and not p.is_symlink()]
     short = {str(p.relative_to(ROOT)) for p in files if 0 < p.stat().st_size < MIN_MATCH_BYTES}
@@ -72,7 +97,7 @@ def test_no_enterprise_files():
         hashlib.sha256(p.read_bytes()).hexdigest() for p in files if p.stat().st_size >= MIN_MATCH_BYTES
     }
     assert len(enterprise_hashes) > 50, "the enterprise folder should be readable on the host"
-    report = json.loads(run_in_image("/support/scan_image.py", user="0", mount_support=True))
+    report = json.loads(python_in_image("/support/scan_image.py", user="0"))
     assert report["unreadable"] == []
     assert enterprise_hashes.isdisjoint(report["hashes"])
     assert report["enterprise_paths"] == []
@@ -82,37 +107,58 @@ def test_no_enterprise_files():
 def test_enterprise_names_not_importable():
     code = (
         "import importlib.util, json\n"
-        "out = {}\n"
-        f"for n in {ENTERPRISE_NAMES!r}:\n"
-        "    out[n] = importlib.util.find_spec(n) is not None\n"
-        "print(json.dumps(out))\n"
+        f"print(json.dumps({{n: importlib.util.find_spec(n) is not None for n in {ENTERPRISE_NAMES!r}}}))\n"
     )
-    found = json.loads(run_in_image("-c", code).strip().splitlines()[-1])
+    found = json.loads(python_in_image("-c", code).strip().splitlines()[-1])
     assert found == {n: False for n in ENTERPRISE_NAMES}
 
 
-# ----- point 2: no premium feature answers -----
+def test_unneeded_contents_absent():
+    code = (
+        "import glob, importlib.util, json, os\n"
+        "print(json.dumps({\n"
+        "  'psycopg': importlib.util.find_spec('psycopg') is not None,\n"
+        "  'sample_settings': glob.glob('/app/litellm/proxy/*.yaml') + glob.glob('/app/litellm/proxy/example_config_yaml'),\n"
+        "  'screens': os.path.exists('/app/litellm/proxy/_experimental/out'),\n"
+        "}))\n"
+    )
+    found = json.loads(python_in_image("-c", code).strip().splitlines()[-1])
+    assert found == {"psycopg": False, "sample_settings": [], "screens": False}
+
+
+def test_image_packages_match_committed_list():
+    listed = python_in_image("/support/list_packages.py", user="0")
+    assert listed == (ROOT / "gateway" / "comptech" / "image-packages.txt").read_text()
+
+
+# ----- point 2: no premium feature answers; the guard refuses -----
 def test_premium_is_false(stack):
     assert "comptech-gateway: premium_user=False" in stack.logs()
 
 
-def test_refuses_to_start_with_empty_licence():
-    result = docker(
-        "run", "--rm", "--network", "none",
-        "-e", "LITELLM_LICENSE=", "-e", "LITELLM_MASTER_KEY=" + "k" * 40,
-        "-e", "PYTHONPATH=/audit:/app", "-v", f"{SUPPORT / 'audit'}:/audit:ro",
-        IMAGE, check=False, timeout=120,
-    )
-    assert result.returncode == 2
-    assert "Comptech AI Gateway will not start" in result.stderr
-    assert "LITELLM_LICENSE is set" in result.stderr
-    assert "getaddrinfo" not in result.stderr  # stopped before any network use
+@pytest.mark.parametrize(
+    ("env", "message"),
+    [
+        ({"LITELLM_LICENSE": ""}, "LITELLM_LICENSE is set"),
+        ({"LITELLM_SECRET_AWS_KMS_LITELLM_LICENSE": "x"}, "LITELLM_SECRET_AWS_KMS_LITELLM_LICENSE is set"),
+        ({"LITELLM_MASTER_KEY": None}, "LITELLM_MASTER_KEY must be set"),
+        ({"COMPTECH_GW_MODEL_API_BASE": None}, "has no address"),
+        ({"CONFIG_FILE_PATH": "/app/gateway/comptech/config.conf"}, "must end in .yaml or .yml"),
+        ({"LITELLM_OFFLINE_MODE": "1"}, 'LITELLM_OFFLINE_MODE must be exactly "true"'),
+        ({"LITELLM_MODE": "DEV"}, 'LITELLM_MODE must be exactly "PRODUCTION"'),
+        ({"LITELLM_WORKER_STARTUP_HOOKS": "x:y"}, "LITELLM_WORKER_STARTUP_HOOKS is set"),
+    ],
+)
+def test_guard_refuses_in_image(env, message):
+    assert message in start_and_expect_refusal(env)
 
 
-def test_refuses_to_start_without_master_key():
-    result = docker("run", "--rm", "--network", "none", IMAGE, check=False, timeout=120)
-    assert result.returncode == 2
-    assert "LITELLM_MASTER_KEY must be set" in result.stderr
+def test_guard_refuses_dotenv_file(tmp_path):
+    dotenv = tmp_path / ".env"
+    dotenv.write_text("LITELLM_LICENSE=\n")
+    dotenv.chmod(0o644)
+    stderr = start_and_expect_refusal({}, ["-v", f"{dotenv}:/app/.env:ro"])
+    assert "/app/.env exists" in stderr
 
 
 def test_jwt_sign_in_refused(tmp_path):
@@ -132,14 +178,38 @@ def test_jwt_sign_in_refused(tmp_path):
     assert "enterprise only" in answer["body"]
 
 
-# ----- point 3: data plane only -----
+# ----- point 3: data plane only, and only standard requests -----
 def test_admin_routes_404(stack):
-    for _ in range(2):  # twice: a feature loaded on first use must not answer the second time either
-        for path in ADMIN_PATHS:
-            for method in ("GET", "POST"):
-                answer = stack.gateway_call(method, path, {} if method == "POST" else None)
-                assert answer["status"] == 404, (method, path, answer)
-                assert json.loads(answer["body"]) == {"detail": "Not Found"}
+    requests = [
+        stack.gateway_request(method, path, {} if method == "POST" else None)
+        for _ in range(2)  # twice: a feature loaded on first use must not answer the second time either
+        for path in ADMIN_PATHS
+        for method in ("GET", "POST")
+    ]
+    requests.append(stack.gateway_request("OPTIONS", "/key/generate", headers={"origin": "https://evil.example"}))
+    for request, answer in zip(requests, stack.probe_many(requests), strict=True):
+        assert answer["status"] == 404, (request["method"], request["url"], answer)
+        assert json.loads(answer["body"]) == {"detail": "Not Found"}
+
+
+def test_no_browser_access(stack):
+    origin = {"origin": "https://evil.example", "access-control-request-method": "POST"}
+    preflight, call = stack.probe_many(
+        [
+            stack.gateway_request("OPTIONS", "/v1/chat/completions", headers=origin),
+            stack.gateway_request("POST", "/v1/chat/completions", CHAT, headers={"origin": "https://evil.example"}),
+        ]
+    )
+    assert preflight["status"] == 405
+    assert call["status"] == 200
+    for answer in (preflight, call):
+        assert not any(h.startswith("access-control-") for h in answer["headers"]), answer["headers"]
+
+
+def test_websocket_refused(stack):
+    requests = [{**stack.gateway_request("GET", p), "websocket": True} for p in ("/v1/chat/completions", "/v1/realtime")]
+    for request, answer in zip(requests, stack.probe_many(requests), strict=True):
+        assert answer["status"] == 403, (request["url"], answer)
 
 
 def test_route_table_is_the_allowlist(stack):
@@ -152,15 +222,59 @@ def test_route_table_is_the_allowlist(stack):
 
 
 def test_no_key_401_and_wrong_key_refused(stack):
-    answer = stack.gateway_call("POST", "/v1/chat/completions", CHAT, token="")
-    assert answer["status"] == 401, answer
+    answers = stack.probe_many(
+        [stack.gateway_request("POST", "/v1/chat/completions", CHAT, token=t) for t in ("", "wrong-" + "x" * 40, "sk-" + "x" * 40)]
+    )
+    assert answers[0]["status"] == 401, answers[0]
     # With no database, LiteLLM refuses a key that is not the master key with
     # 400 "No connected db." (litellm/proxy/auth/user_api_key_auth.py, the
     # prisma_client-is-None check). Step 2's own sign-in answers 401 instead.
-    for token in ("wrong-" + "x" * 40, "sk-" + "x" * 40):
-        answer = stack.gateway_call("POST", "/v1/chat/completions", CHAT, token=token)
+    for answer in answers[1:]:
         assert answer["status"] in (400, 401), answer
-        assert "comptech-stub-reply" not in answer["body"]
+        assert STUB_REPLY not in answer["body"]
+
+
+def test_every_provider_choice_refused(stack):
+    code = "import json, litellm\nprint(json.dumps(sorted({str(getattr(p, 'value', p)) for p in litellm.provider_list})))\n"
+    providers = json.loads(python_in_image("-c", code).strip().splitlines()[-1])
+    assert len(providers) > 50
+    requests = []
+    for provider in providers:
+        requests.append(stack.gateway_request("POST", "/v1/chat/completions", {**CHAT, "custom_llm_provider": provider}))
+        requests.append(stack.gateway_request("POST", "/v1/completions", {"model": "local-model", "prompt": "x", "custom_llm_provider": provider}))
+        requests.append(stack.gateway_request("POST", "/v1/embeddings", {"model": "local-model", "input": "x", "custom_llm_provider": provider}))
+    for request, answer in zip(requests, stack.probe_many(requests), strict=True):
+        assert answer["status"] == 400, (request["body"], answer)
+
+
+def test_client_overrides_refused(stack):
+    overrides = [
+        {"api_base": "http://api.openai.com/v1"},
+        {"base_url": "http://api.openai.com/v1"},
+        {"model": "openai/gpt-4o", "api_key": "sk-caller-own"},
+        {"aws_access_key_id": "x", "aws_secret_access_key": "y", "aws_region_name": "eu-west-1"},
+        {"metadata": {"tags": ["x"]}},
+        {"extra_body": {"custom_llm_provider": "replicate"}},
+        {"fallbacks": ["openai/gpt-4o"]},
+        {"mock_response": "x"},
+    ]
+    requests = [stack.gateway_request("POST", "/v1/chat/completions", {**CHAT, **o}) for o in overrides]
+    for request, answer in zip(requests, stack.probe_many(requests), strict=True):
+        assert answer["status"] == 400, (request["body"], answer)
+
+
+def test_litellm_headers_ignored(stack):
+    headers = {"x-litellm-model": "openai/gpt-4o", "x-litellm-tags": "x", "x-litellm-user-id": "someone"}
+    answer = stack.gateway_call("POST", "/v1/chat/completions", CHAT, headers=headers)
+    assert answer["status"] == 200, answer
+    assert STUB_REPLY in answer["body"]
+
+
+def test_hosted_model_refused(stack):
+    models = ("openai/gpt-4o", "gpt-4o", "anthropic/claude-sonnet-5-5", "replicate/meta/llama")
+    answers = stack.probe_many([stack.gateway_request("POST", "/v1/chat/completions", {**CHAT, "model": m}) for m in models])
+    for model, answer in zip(models, answers, strict=True):
+        assert 400 <= answer["status"] < 500, (model, answer)
 
 
 # ----- point 4: offline -----
@@ -168,29 +282,23 @@ def test_serves_offline(stack):
     assert stack.gateway_call("GET", "/health/readiness")["status"] == 200
     answer = stack.gateway_call("POST", "/v1/chat/completions", CHAT)
     assert answer["status"] == 200, answer
-    assert "comptech-stub-reply" in answer["body"]
-
-
-def test_hosted_model_refused(stack):
-    for model in ("openai/gpt-4o", "gpt-4o", "anthropic/claude-sonnet-5-5"):
-        answer = stack.gateway_call("POST", "/v1/chat/completions", {**CHAT, "model": model})
-        assert 400 <= answer["status"] < 500, (model, answer)
+    assert STUB_REPLY in answer["body"]
 
 
 def test_no_outbound_attempts(stack):
-    """Two independent records: the name server the gateway asks for outside names,
-    and a Python audit hook that logs every socket connection."""
+    """Every call above ran on this gateway. Two independent records must show nothing but the stub:
+    the name server the gateway asks for outside names, and a Python audit hook on every connection.
+    The canary lookup at the end proves the name-server record works."""
     stack.gateway_call("POST", "/v1/chat/completions", CHAT)
-    stack.gateway_call("POST", "/v1/chat/completions", {**CHAT, "model": "openai/gpt-4o"})
+    stack.send_canary()
+    assert set(stack.dns_queries()) == {CANARY}  # asked once per address family
     stub = f"('{stack.stub_ip()}', 8000)"
     connects = [l.split(" ", 1)[1] for l in stack.audit_lines() if l.startswith("connect ")]
     assert stub in connects, "the audit hook did not record the call to the stub"
     # A connection is a tuple (address, port, ...) or a unix socket path; only the stub is allowed.
-    unexpected = [c for c in connects if c.startswith("(") and c != stub]
-    assert unexpected == []
+    assert [c for c in connects if c.startswith("(") and c != stub] == []
     lookups = [l for l in stack.audit_lines() if l.startswith("getaddrinfo ")]
     assert all(l.split(" ")[1] in ("'stub'", repr(stack.stub_ip())) for l in lookups), lookups
-    assert stack.dns_queries() == []
 
 
 def test_offline_settings_baked():
@@ -202,7 +310,8 @@ def test_offline_settings_baked():
         "LITELLM_DONT_SHOW_FEEDBACK_BOX", "LITELLM_DISABLE_LAZY_ROUTES",
     ):
         assert values.get(name) == "true", name
-    assert "LITELLM_LICENSE" not in values
+    assert values.get("LITELLM_MODE") == "PRODUCTION"
+    assert not any("LITELLM_LICENSE" in name for name in values)
 
 
 # ----- point 6: safe to run -----

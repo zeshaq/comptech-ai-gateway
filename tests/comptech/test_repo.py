@@ -57,11 +57,11 @@ def test_requirements_match_lock():
 
 
 def test_dockerignore_keeps_enterprise_and_secrets_out():
-    ignore = (COMPTECH / "Dockerfile.dockerignore").read_text().splitlines()
-    assert ignore[ignore.index("*") :][0] == "*"  # starts from "nothing"
-    allowed = {l[1:] for l in ignore if l.startswith("!")}
-    assert allowed == {"gateway/", "litellm/"}
-    for line in ["litellm/proxy/enterprise", "**/.env", "**/.env.*"]:
+    ignore = [l for l in (COMPTECH / "Dockerfile.dockerignore").read_text().splitlines() if l and not l.startswith("#")]
+    # Later lines win in a .dockerignore, so "*" must come first and the two "!" lines straight after it.
+    assert ignore[:3] == ["*", "!gateway/", "!litellm/"]
+    assert not any(l.startswith("!") for l in ignore[3:])
+    for line in ["litellm/proxy/enterprise", "litellm/proxy/*.yaml", "**/.env", "**/.env.*"]:
         assert line in ignore
     assert "COPY . " not in DOCKERFILE
 

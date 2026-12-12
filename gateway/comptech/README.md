@@ -12,9 +12,11 @@ The plan and its "done when" points are in `docs/comptech/plan-step-1.md`. What 
 
 | File | What it is |
 |---|---|
-| `main.py` | The entry point. Runs the guard, loads upstream's `gateway/main.py`, trims routes, and answers 404 for any other path at every request. |
-| `guard.py` | Checks run before LiteLLM loads. The gateway refuses to start if a LiteLLM licence is offered (even empty), enterprise code can be found, the master key is missing or weak, an offline setting is off, or the settings file does something the guard cannot check. |
-| `allowlist.py` | The exact paths the gateway answers, and the per-request 404 filter. |
+| `main.py` | The entry point. Runs the guard, loads upstream's `gateway/main.py`, runs the guard again, trims routes, checks once more after start-up, and puts the request filter in front. |
+| `guard.py` | Checks run before LiteLLM loads, after, and at the end of start-up. The gateway refuses to start if a LiteLLM licence is offered in any way, enterprise code can be found, the master key is missing or weak, an offline setting is not exactly `true`, `LITELLM_MODE` is not `PRODUCTION`, a `.env` file is present, a model has no address, or the settings file does something the guard cannot check. |
+| `allowlist.py` | The exact paths the gateway answers. |
+| `request_filter.py` | The outermost layer, at every request: allowed paths and methods only, no websockets or query strings, a short list of headers, and for model calls a JSON body with only the standard OpenAI fields (so a caller cannot pick another provider, address or credentials). |
+| `image-packages.txt` | The packages the image must hold. A test and `check-reproducible.sh` compare the image with it. |
 | `config.yaml` | Default settings: one local model, no hosted model, telemetry off. No secrets. |
 | `Dockerfile`, `Dockerfile.dockerignore` | The image. The ignore file lets in only `gateway/` and `litellm/`, so `enterprise/` and `.env` files never reach the build. |
 | `apk-packages.txt` | System packages, with fixed versions. |
@@ -44,7 +46,7 @@ docker run --rm --name comptech-gw-manual -p 127.0.0.1:4000:4000 \
   comptech-gw:<tag>
 ```
 
-`.env` must set `LITELLM_MASTER_KEY` to a random secret of at least 32 characters. To use other settings, mount a file and set `CONFIG_FILE_PATH`; the guard checks it.
+`.env` here is a file on the host that Docker reads; it is never copied into the image, and the guard refuses to start if one is found inside. It must set `LITELLM_MASTER_KEY` to a random secret of at least 32 characters. To use other settings, mount a file ending in `.yaml` and set `CONFIG_FILE_PATH`; the guard checks it. `COMPTECH_GW_MAX_BODY_BYTES` sets the largest request body (10 MB by default).
 
 ## Test
 
@@ -70,4 +72,10 @@ After `uv.lock` changes (for example after an upstream merge):
 python gateway/comptech/make_requirements.py "$(which uv)" > gateway/comptech/requirements.txt
 ```
 
-`test_requirements_match_lock` fails until this is done.
+`test_requirements_match_lock` fails until this is done. Then rebuild and remake the package list:
+
+```sh
+docker run --rm --name comptech-gw-pkglist --network none --user 0 \
+  -v "$PWD/tests/comptech/support:/support:ro" --entrypoint /app/.venv/bin/python \
+  comptech-gw:<tag> /support/list_packages.py > gateway/comptech/image-packages.txt
+```

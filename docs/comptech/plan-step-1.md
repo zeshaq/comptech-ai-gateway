@@ -175,3 +175,27 @@ Tasks 1 to 8 and 10 are done (commit `3edf83bf50`, pushed). Task 9, the Fable re
 
 Task 7, run on 12 December 2026 under the owner's standing rule to take the recommended answer: two builds without cache gave the **same system packages, Python packages and source files**. The image IDs differ (timestamps), which the plan allowed for. The first attempt failed at the package download step and passed on a re-run, most likely a passing network error; the script now prints the end of the build log when a build fails, so the cause is always visible.
 
+### Fable review at `xhigh` (12 December 2026) and what was done
+
+The review found that the path filter and the enterprise-free image held, but that a prompt or a start-up call could head for a hosted service with only the network to stop it. Every finding was fixed, with a test:
+
+| # | Finding | Fix |
+|---|---|---|
+| 1 | A body field `custom_llm_provider` (not on LiteLLM's own block-list) sent a `local-model` call to Replicate, SageMaker and others, and other fields could add credentials. | New `request_filter.py`: model calls accept only the standard OpenAI fields, as JSON, uncompressed, within a size limit. Every name in `litellm.provider_list` is tested. Only a short list of headers reaches LiteLLM (it reads `x-litellm-model`, `x-litellm-user-id` and many more). No query strings, no websockets, wrong methods get 405. |
+| 2 | With `COMPTECH_GW_MODEL_API_BASE` unset, the local model's calls went to api.openai.com. | The guard refuses any model whose address is empty, and checks again after the settings are loaded. |
+| 3 | A settings file not ending in `.yaml` passed the guard and was silently ignored by LiteLLM. | The guard requires `.yaml` or `.yml`; after start-up, main.py checks LiteLLM loaded that very file. |
+| 4 | The guard accepted `1`, `yes`, `on`; LiteLLM only honours `true`. | Exactly `true` is required. |
+| 5 | A `.env` file in `/app` or `/` was a fourth way to offer a licence. | `LITELLM_MODE=PRODUCTION` (LiteLLM then never reads `.env`) is set and required; the guard also refuses any `.env` file LiteLLM could find, and runs again after import and at the end of start-up. |
+| 6 | One-off test containers had no name. | Every container is named `comptech-gw-test-…`, recorded and removed in `finally`. |
+| 7 | The outbound test could pass if the name-server logger was dead. | The logger prints a ready line that is waited for; a canary lookup at the end must reach it. |
+| 8–9 | Tests too narrow; the 404 test could not tell the per-request filter from the start-up trim. | Provider, override and header tests added; OPTIONS with an `Origin`, trailing slashes and websockets tested; the probe no longer follows redirects. |
+| 10 | The test master key appeared on command lines. | Passed by name through the environment; the probe reads tokens on stdin. |
+| 11 | More names to refuse. | `SERVER_ROOT_PATHS`, `LITELLM_WORKER_STARTUP_HOOKS`, `LITELLM_DEV_ENV_HOT_RELOAD`, any name containing `LITELLM_LICENSE`; the settings `allow_client_side_credentials`, `configurable_clientside_auth_params`, `pass_through_all_models` at any depth. |
+| 12 | Browsers could call it (`access-control-allow-origin: *`). | The `origin` header never reaches LiteLLM and OPTIONS gets 405, so no CORS header is ever sent. |
+| 13 | `psycopg` (LGPL-3.0) and upstream sample settings files were in the image. | Both left out, with a test. |
+| 14 | Small things. | `check-reproducible.sh` also compares with the committed `image-packages.txt`; the ignore-file test checks order; the stack waits for `/health/readiness`. |
+
+Also: the package install failed twice at download, at random. The Dockerfile now gives uv longer timeouts and retries, and tries the install up to three times; the hashes keep every attempt identical.
+
+Tests: 239 pass (unit, repository and image).
+

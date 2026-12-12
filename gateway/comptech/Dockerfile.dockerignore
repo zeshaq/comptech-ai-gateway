@@ -5,6 +5,9 @@
 !litellm/
 litellm/proxy/enterprise
 litellm/proxy/_experimental/out
+# Upstream sample settings files that name hosted models; ours is gateway/comptech/config.yaml.
+litellm/proxy/*.yaml
+litellm/proxy/example_config_yaml
 gateway/Dockerfile
 **/__pycache__
 **/*.pyc

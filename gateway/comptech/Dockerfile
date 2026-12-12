@@ -16,12 +16,20 @@ RUN apk add --no-cache $(cat /tmp/apk-packages.txt)
 COPY --from=uvbin /uv /usr/local/bin/uv
 ENV UV_PYTHON_DOWNLOADS=0 \
     UV_LINK_MODE=copy \
-    UV_COMPILE_BYTECODE=1
+    UV_COMPILE_BYTECODE=1 \
+    UV_HTTP_TIMEOUT=120 \
+    UV_HTTP_RETRIES=5
 COPY gateway/comptech/requirements.txt /tmp/requirements.txt
-# Wheels only: nothing is compiled, so no compiler is needed.
+# Wheels only: nothing is compiled, so no compiler is needed. Downloads have
+# failed now and then on this server, so the install is tried up to three times;
+# the hashes make every attempt install exactly the same files.
 RUN uv venv --python /usr/bin/python3.13 /app/.venv && \
-    uv pip install --python /app/.venv/bin/python --require-hashes --no-deps \
-        --only-binary :all: -r /tmp/requirements.txt
+    for i in 1 2 3; do \
+      uv pip install --python /app/.venv/bin/python --require-hashes --no-deps \
+          --only-binary :all: -r /tmp/requirements.txt && break; \
+      [ $i = 3 ] && { echo "package install failed after 3 tries" >&2; exit 1; }; \
+      echo "package install failed, trying again" >&2; \
+    done
 COPY litellm /app/litellm
 COPY gateway /app/gateway
 RUN /app/.venv/bin/python -m compileall -q --invalidation-mode unchecked-hash /app/litellm /app/gateway
@@ -35,7 +43,8 @@ COPY --from=builder /app /app
 # Readable by any user: OpenShift runs images as an arbitrary user ID in group 0.
 RUN chmod -R a+rX /app
 
-# Offline settings from BRANDING.md, plus lazy routes registered at start-up.
+# Offline settings from BRANDING.md, lazy routes registered at start-up, and
+# LITELLM_MODE=PRODUCTION so LiteLLM never reads a .env file.
 # The guard (gateway/comptech/guard.py) refuses to start if any is not true.
 ENV PATH="/app/.venv/bin:${PATH}" \
     PYTHONPATH="/app" \
@@ -49,7 +58,8 @@ ENV PATH="/app/.venv/bin:${PATH}" \
     LITELLM_DISABLE_LATEST_RELEASE_CHECK=true \
     LITELLM_TELEMETRY_DISABLED=true \
     LITELLM_DONT_SHOW_FEEDBACK_BOX=true \
-    LITELLM_DISABLE_LAZY_ROUTES=true
+    LITELLM_DISABLE_LAZY_ROUTES=true \
+    LITELLM_MODE=PRODUCTION
 
 WORKDIR /app
 USER 65532:65532

@@ -148,3 +148,20 @@ The review found no token that is wrongly accepted and no way to reach LiteLLM w
 
 Tests: 655 pass.
 
+### Verification review at `xhigh` (12 December 2026) and what was done
+
+Still no token wrongly accepted and no unearned identity. It found one new problem in the previous commit and three partial fixes:
+
+| Finding | Fix |
+|---|---|
+| The refusal log quoted the caller's own message, which can hold field names from the body: a signed-in caller could forge log lines for another platform's caller, write a 5 MB line, or put token text in the log. A signed `azp` with line breaks was logged too. | Refusals after sign-in are logged with fixed wording only; every log line is printable ASCII, cut short; a caller is named only when its application id is well formed (a malformed one is refused). |
+| The master key and an unreadable guess got different sentences. | Both get "The token could not be checked."; a test compares them. |
+| Required claims were type-checked at the top level only. | Required claims may hold only text, whole numbers or true/false, matched by type and value. |
+| Expired, not-yet-valid and wrong-audience tokens (signature passed) named nobody in the log. | They name the caller the issuer signed for. |
+| The loop test passed against the old loop; the watcher had no test. | A test with a clock that fails outside `fetch()`; the watcher moved to `request_filter.stop_when_ended` with tests (it stops serving with a reason, and stays quiet at shutdown). |
+| Nits: `²` passed the setting check; a gzip key set was unpacked before the size cap; README named only a missing `alg`; a comment said a log line existed; the 503 after a stopped refresh said "start-up". | Digits only; compressed key sets refused before reading; README lists the algorithms; the line now exists; the 503 gives the real reason. |
+
+Tests: 672 pass. These last fixes were not reviewed again; they are small and covered by tests.
+
+**Step 2 is done**, except point 6's check of LiteLLM's own record of the call, which moves to step 4 (the record keeper).
+

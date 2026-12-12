@@ -354,3 +354,64 @@ def test_refusals_say_how_to_sign_in():
                          headers={"content-type": "application/json", "authorization": "Bearer wrong"})
     assert answer.status_code == 401
     assert answer.headers["www-authenticate"] == "Bearer"
+
+
+def test_refusal_log_cannot_be_forged_or_flooded(capsys):
+    _, client = make_client(max_body_bytes=1_000_000)
+    field = "x\ncomptech-gateway: refused (403) caller=platform-b/sql-helper: forged " + "y" * 5000
+    body = json.dumps({**CHAT, field: 1})
+    answer = client.post("/v1/chat/completions", content=body, headers={"content-type": "application/json"})
+    assert answer.status_code == 400
+    err = capsys.readouterr().err
+    lines = [l for l in err.splitlines() if "comptech-gateway: refused" in l]
+    assert lines == ["comptech-gateway: refused (400) caller=platform-a/report-writer: the request was refused (query string, body form or fields)"]
+    assert "forged" not in err and "y" * 100 not in err
+
+
+def test_log_lines_are_cleaned():
+    from gateway.comptech.request_filter import _clean
+
+    assert _clean("a\nb\x00c\u00e9" + "z" * 500) == "a?b?c?" + "z" * 194
+
+
+def test_stop_serving_and_the_watcher():
+    import asyncio
+    from gateway.comptech.request_filter import stop_when_ended
+
+    inner, _ = make_client()
+    app = RequestFilter(inner, model_names=frozenset({"local-model"}), signin=KEYS)
+    app.ready = True
+
+    async def scenario():
+        async def ends_at_once():
+            return None
+
+        task = asyncio.create_task(ends_at_once())
+        stop_when_ended(task, app, "the key refresh for 'platform-a'")
+        await task
+        await asyncio.sleep(0)  # let the done-callback run
+
+    asyncio.run(scenario())
+    assert app.ready is False
+    answer = TestClient(app).get("/health/readiness")
+    assert answer.status_code == 503
+    assert "key refresh for 'platform-a' ended" in answer.json()["detail"]
+
+
+def test_watcher_is_quiet_on_shutdown():
+    import asyncio
+    from gateway.comptech.request_filter import stop_when_ended
+
+    inner, _ = make_client()
+    app = RequestFilter(inner, model_names=frozenset({"local-model"}), signin=KEYS)
+
+    async def scenario():
+        task = asyncio.create_task(asyncio.sleep(3600))
+        stop_when_ended(task, app, "x")
+        app.ready = False  # shutdown: serving ends first, then tasks are cancelled
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await asyncio.sleep(0)
+
+    asyncio.run(scenario())
+    assert app.stop_reason is None

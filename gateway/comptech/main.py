@@ -36,7 +36,7 @@ from starlette.types import Lifespan  # noqa: E402
 
 from gateway.comptech.allowlist import is_allowed  # noqa: E402
 from gateway.comptech.checks import after_start_up_problems, callback_classes, loop_problem  # noqa: E402
-from gateway.comptech.request_filter import RequestFilter  # noqa: E402
+from gateway.comptech.request_filter import RequestFilter, stop_when_ended  # noqa: E402
 from gateway.comptech.signin import SignIn, build_issuers, load_settings_file  # noqa: E402
 from gateway.main import app as litellm_app  # noqa: E402
 
@@ -54,13 +54,6 @@ SIGNIN: Final = SignIn(
 
 def route_paths(app: Starlette) -> list[str]:
     return sorted({getattr(r, "path", "?") for r in app.router.routes})
-
-
-def _refresher_ended(task: asyncio.Task) -> None:
-    """A key-refresh task must run for the life of the gateway. If one ever ends, stop serving:
-    the probes answer 503, so the container platform restarts the gateway."""
-    app.ready = False
-    print(f"comptech-gateway: the key refresh task {task.get_name()} ended; serving stopped.", flush=True)
 
 
 _inner_lifespan: Final = litellm_app.router.lifespan_context
@@ -92,14 +85,15 @@ async def _comptech_lifespan(
         )
         print("comptech-gateway: callbacks=" + json.dumps(sorted(callback_classes(litellm))), flush=True)
         refreshers = [asyncio.create_task(f.run(), name=f"keys-{f.label}") for f in SIGNIN.fetchers()]
-        for task in refreshers:
-            task.add_done_callback(_refresher_ended)
         app.ready = True
+        for task in refreshers:
+            # A key-refresh task must run for the life of the gateway; if one ever ends, stop serving.
+            stop_when_ended(task, app, f"the key refresh for {task.get_name()[5:]!r}")
         try:
             yield state if state is not None else {}
         finally:
+            app.ready = False
             for task in refreshers:
-                task.remove_done_callback(_refresher_ended)
                 task.cancel()
             await asyncio.gather(*refreshers, return_exceptions=True)
 

@@ -494,7 +494,7 @@ def test_signin_key_address_judged_like_model_addresses(tmp_path: Path):
     assert has(guard.check_signin_file(str(path)), "not on the local network")
 
 
-@pytest.mark.parametrize("value", ["0", "3601", "x", "1.5", ""])
+@pytest.mark.parametrize("value", ["0", "3601", "x", "1.5", "", "\u00b2", "\u0661"])
 def test_early_fetch_setting_bounds(value):
     assert has(guard.check_environment(good_env(COMPTECH_GW_SIGNIN_EARLY_FETCH_SECONDS=value)), "COMPTECH_GW_SIGNIN_EARLY_FETCH_SECONDS")
 

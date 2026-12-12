@@ -179,7 +179,7 @@ def check_environment(environ: Mapping[str, str]) -> list[str]:
     if not environ.get(SIGNIN_FILE_ENV):
         problems.append(f"{SIGNIN_FILE_ENV} must name the sign-in file: callers sign in with tokens.")
     gap = environ.get(EARLY_FETCH_ENV)
-    if gap is not None and not (gap.isdigit() and 1 <= int(gap) <= 3600):
+    if gap is not None and not (re.fullmatch(r"[0-9]{1,4}", gap) and 1 <= int(gap) <= 3600):
         problems.append(f"{EARLY_FETCH_ENV} must be a whole number of seconds from 1 to 3600.")
     path = environ.get("CONFIG_FILE_PATH", "")
     if not path:

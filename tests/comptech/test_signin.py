@@ -89,8 +89,12 @@ def test_master_key_refused_without_confirming_it(gateway):
     with pytest.raises(SignInError) as e:
         gateway.check(bearer(MASTER))
     assert e.value.status == 401
-    assert e.value.message == "The token is not valid."  # the same sentence as any other bad token
     assert "master key" in e.value.log  # only the gateway's log says why
+    # Exactly the answer any unreadable guess gets, so the answer cannot confirm a guess.
+    for guess in ("m" * 39, "not-the-key", "x" * 40):
+        with pytest.raises(SignInError) as other:
+            gateway.check(bearer(guess))
+        assert (other.value.status, other.value.message) == (e.value.status, e.value.message)
 
 
 def test_oversized_token(gateway):
@@ -210,9 +214,32 @@ def test_required_claims(tmp_path):
         assert "required value" in refused(gw, bearer(make_token(rsa_key("a"), "key-1", ISS_A, claims=claims)))
 
 
-def test_required_claims_may_not_be_empty():
-    entry = issuer_entry("platform-a", ISS_A, "/x.json", required_claims={"role": None})
-    assert any("may not be empty" in p for p in signin.settings_problems({"issuers": [entry]}, local))
+@pytest.mark.parametrize("value", [None, [True], {"x": True}, 1.5])
+def test_required_claims_hold_simple_values_only(value):
+    entry = issuer_entry("platform-a", ISS_A, "/x.json", required_claims={"role": value})
+    assert any("required_claims values" in p for p in signin.settings_problems({"issuers": [entry]}, local))
+
+
+@pytest.mark.parametrize(
+    "token_args",
+    [
+        {"now": time.time() - 4000},  # expired
+        {"claims": {"nbf": int(time.time()) + 600}},  # not valid yet
+        {"claims": {"aud": "someone-else"}},  # wrong audience
+    ],
+)
+def test_claim_refusals_after_a_good_signature_name_the_caller(gateway, token_args):
+    with pytest.raises(SignInError) as e:
+        gateway.check(bearer(make_token(rsa_key("a"), "key-1", ISS_A, **token_args)))
+    assert e.value.identity == Identity("platform-a", "report-writer")
+
+
+@pytest.mark.parametrize("app", ["report-writer\ncomptech-gateway: refused (403) caller=platform-b/x", "x" * 65, "a b"])
+def test_malformed_application_claim_is_refused_and_never_named(gateway, app):
+    with pytest.raises(SignInError) as e:
+        gateway.check(bearer(make_token(rsa_key("a"), "key-1", ISS_A, app=app)))
+    assert e.value.identity is None
+    assert "well-formed" in e.value.message
 
 
 def test_refusals_after_the_signature_name_the_caller(gateway):
@@ -575,3 +602,63 @@ def test_bad_addresses_are_plain_refusals():
     entry = issuer_entry("platform-a", "https://[bad", "/x.json")
     problems = signin.settings_problems({"issuers": [entry]}, local)
     assert any("https address" in p for p in problems)
+
+
+def test_refresh_loop_survives_an_error_outside_fetch():
+    """A clock that fails once breaks fetch() before its own error handling; the loop must go on."""
+    async def scenario():
+        calls = []
+
+        class FlakyClock:
+            n = 0
+
+            def __call__(self):
+                FlakyClock.n += 1
+                if FlakyClock.n == 2:
+                    raise RuntimeError("clock broke once")
+                return 1000.0 + FlakyClock.n
+
+        async def get(url):
+            calls.append(url)
+            return 200, json.dumps(jwks(public_jwk(rsa_key("a"), "k"))).encode()
+
+        fetcher = KeyFetcher("p", "http://idp/jwks", KeyStore(), get, FlakyClock(), early_gap=0, refresh_seconds=0.05)
+        task = asyncio.create_task(fetcher.run())
+        for _ in range(400):
+            if len(calls) >= 2:
+                break
+            await asyncio.sleep(0.01)
+        alive = not task.done()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        assert alive and len(calls) >= 2
+
+    asyncio.run(scenario())
+
+
+def test_getter_refuses_compressed_key_sets():
+    import gzip
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    packed = gzip.compress(json.dumps(jwks(public_jwk(rsa_key("a"), "k"))).encode())
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("content-encoding", "gzip")
+            self.send_header("content-length", str(len(packed)))
+            self.end_headers()
+            self.wfile.write(packed)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with pytest.raises(ValueError) as e:
+            asyncio.run(signin.https_getter(None)(f"http://127.0.0.1:{server.server_address[1]}/"))
+        assert "compressed" in str(e.value)
+    finally:
+        server.shutdown()

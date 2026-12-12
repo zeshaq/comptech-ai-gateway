@@ -281,7 +281,7 @@ def test_no_token_or_bad_token_refused(stack):
             assert answer["status"] == status, (path, answer)
             assert ("auth_error" if status == 401 else "permission_error") in answer["body"]
     master = stack.probe_many([stack.gateway_request("POST", "/v1/chat/completions", CHAT, token=stack.master_key)])[0]
-    assert "The token is not valid." in master["body"]  # the same sentence as any bad token
+    assert "The token could not be checked." in master["body"]  # the same answer as any unreadable guess
     assert "a caller sent the master key" in stack.logs()  # only the log says why
     # Refusals are logged with the caller once the signature has passed, and never with token text.
     logs = stack.logs()

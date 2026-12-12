@@ -28,6 +28,7 @@ A refusal is a plain JSON answer; the request never reaches LiteLLM.
 import json
 import math
 import os
+import re
 import sys
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Final
@@ -76,10 +77,26 @@ class _Refusal(Exception):
         self.identity = identity
 
 
+# What the log says for a refusal after sign-in. Fixed words only: the caller's own message
+# (which can quote field names from the body) never reaches the log.
+_LOGGED_REASONS: Final[Mapping[int, str]] = {
+    400: "the request was refused (query string, body form or fields)",
+    405: "wrong method",
+    413: "the request body is too large",
+    415: "the body must be plain JSON",
+}
+_PRINTABLE: Final = re.compile(r"[^\x20-\x7e]")
+
+
+def _clean(text: str, limit: int = 200) -> str:
+    """Printable ASCII only, cut short: nothing a caller sends can forge or flood a log line."""
+    return _PRINTABLE.sub("?", text)[:limit]
+
+
 def _log_refusal(status: int, reason: str, identity) -> None:
     """One line per refusal: the status, the reason, and who, once known. Never any token text."""
-    who = f" caller={identity.name}" if identity is not None else ""
-    print(f"comptech-gateway: refused ({status}){who}: {reason}", file=sys.stderr, flush=True)
+    who = f" caller={_clean(identity.name, 100)}" if identity is not None else ""
+    print(f"comptech-gateway: refused ({status}){who}: {_clean(reason)}", file=sys.stderr, flush=True)
 
 
 def _header(scope: Scope, name: bytes) -> str | None:
@@ -170,11 +187,17 @@ class RequestFilter:
         # Nothing is served until main.py's start-up checks have passed (set there).
         # With uvicorn's lifespan switched off they never run, so every answer stays 503.
         self.ready = False
+        self.stop_reason: str | None = None
         self.max_body_bytes = (
             max_body_bytes
             if max_body_bytes is not None
             else int(os.environ.get("COMPTECH_GW_MAX_BODY_BYTES", DEFAULT_MAX_BODY_BYTES))
         )
+
+    def stop_serving(self, reason: str) -> None:
+        """Answer 503 from now on, with this reason. The probes say so too, so the platform restarts us."""
+        self.stop_reason = reason
+        self.ready = False
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         kind = scope["type"]
@@ -185,13 +208,14 @@ class RequestFilter:
             await self.inner(scope, receive, send)
             return
         if not self.ready:
-            await _send_json(send, 503, {"detail": "The gateway has not finished its start-up checks."})
+            reason = self.stop_reason or "The gateway has not finished its start-up checks."
+            await _send_json(send, 503, {"detail": reason})
             return
         try:
             identity, body = await self._check(scope, receive)
         except _Refusal as refusal:
             if refusal.identity is not None and refusal.status not in (401, 403):  # sign-in refusals log themselves
-                _log_refusal(refusal.status, refusal.message, refusal.identity)
+                _log_refusal(refusal.status, _LOGGED_REASONS.get(refusal.status, "refused"), refusal.identity)
             await _send_refusal(send, refusal)
             return
         headers = [(k, v) for k, v in scope.get("headers", []) if k in ALLOWED_HEADERS and k != b"content-length"]
@@ -287,3 +311,15 @@ def _filter_answer_headers(send: Send) -> Send:
         await send(message)
 
     return filtered
+
+
+def stop_when_ended(task, gateway: "RequestFilter", what: str) -> None:
+    """If this background task ever ends while serving, stop serving and log it once."""
+
+    def ended(finished) -> None:
+        if finished.cancelled() and not gateway.ready:
+            return  # cancelled at shutdown
+        gateway.stop_serving(f"The gateway stopped serving: {what} ended. It needs a restart.")
+        print(f"comptech-gateway: {what} ended; serving stopped.", file=sys.stderr, flush=True)
+
+    task.add_done_callback(ended)

@@ -40,6 +40,7 @@ HEADER_KEY_MEMBERS: Final = frozenset({"jwk", "jku", "x5u", "x5c"})
 APPLICATION_CLAIMS: Final = frozenset({"azp", "client_id"})
 MAX_TOKEN_BYTES: Final = 8192
 LEEWAY_SECONDS: Final = 60
+UNREADABLE: Final = "The token could not be checked."
 MIN_RSA_BITS: Final = 2048
 
 ISSUER_KEYS: Final = frozenset(
@@ -170,8 +171,10 @@ def https_getter(ca_file: str | None, timeout: float = FETCH_TIMEOUT_SECONDS, ma
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, trust_env=False, verify=verify) as client:
             headers = {"accept": "application/json", "accept-encoding": "identity"}
             async with client.stream("GET", url, headers=headers) as response:
+                if response.headers.get("content-encoding", "identity").strip().lower() != "identity":
+                    raise ValueError("The key set was sent compressed; it must be sent plain.")
                 body = bytearray()
-                async for chunk in response.aiter_bytes():
+                async for chunk in response.aiter_raw():
                     body += chunk
                     if len(body) > max_bytes:
                         raise ValueError("The key set is larger than 64 KB.")
@@ -235,8 +238,9 @@ class KeyFetcher:
                 await self.fetch()
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                await asyncio.sleep(1)  # keep going; fetch() already logs its own failures
+            except Exception as e:
+                _log(f"key refresh round for {self.label} failed: {type(e).__name__}; trying again")
+                await asyncio.sleep(1)
 
 
 # ----- settings -----
@@ -305,8 +309,8 @@ def issuer_problems(entry: object, address_problem: Callable[[str], str | None])
     required = entry.get("required_claims", {})
     if not isinstance(required, Mapping) or not all(isinstance(k, str) for k in required):
         problems.append(f"{where}: required_claims must map claim names to values.")
-    elif any(v is None for v in required.values()):
-        problems.append(f"{where}: required_claims values may not be empty.")
+    elif not all(type(v) in (str, int, bool) for v in required.values()):
+        problems.append(f"{where}: required_claims values must be text, a whole number or true/false (not empty, lists or maps).")
     lifetime = entry.get("max_token_lifetime_seconds")
     if isinstance(lifetime, bool) or not isinstance(lifetime, int) or not 60 <= lifetime <= 86400:
         problems.append(f"{where}: max_token_lifetime_seconds must be a whole number from 60 to 86400.")
@@ -371,6 +375,11 @@ def load_settings_file(path: str) -> object:
 
 
 # ----- tokens -----
+def _same(value: object, expected: object) -> bool:
+    """Equal and of the same type: true is not 1, "1" is not 1 (required claims hold text, whole numbers or true/false)."""
+    return type(value) is type(expected) and value == expected
+
+
 class SignIn:
     def __init__(self, issuers: dict[str, Issuer], master_key: str, clock: Callable[[], float] = time.monotonic,
                  wall_clock: Callable[[], float] = time.time) -> None:
@@ -385,7 +394,7 @@ class SignIn:
         except SignInError:
             raise
         except Exception:
-            raise SignInError(401, "The token could not be checked.") from None
+            raise SignInError(401, UNREADABLE) from None
 
     def _check(self, authorization: list[bytes]) -> Identity:
         import hmac
@@ -399,8 +408,8 @@ class SignIn:
             raise SignInError(401, "Sign in: send a token as 'Authorization: Bearer <token>'.")
         raw = value[7:]
         if hmac.compare_digest(raw, self.master_key):
-            # The caller gets the general sentence, so nobody can use this answer to confirm a guess.
-            raise SignInError(401, "The token is not valid.", log="a caller sent the master key; it is never accepted from callers")
+            # The caller gets exactly the answer any unreadable string gets, so nobody can confirm a guess.
+            raise SignInError(401, UNREADABLE, log="a caller sent the master key; it is never accepted from callers")
         if len(raw) > MAX_TOKEN_BYTES:
             raise SignInError(401, "The token is larger than 8 KB.")
         token = raw.decode("ascii")
@@ -428,6 +437,11 @@ class SignIn:
         if key.algorithm_name != alg:
             raise SignInError(401, "The token's algorithm does not match its key.")
 
+        def signed_caller() -> Identity | None:
+            """Only for refusals PyJWT raises after the signature has passed: who the issuer signed for."""
+            app = unverified.get(issuer.application_claim)
+            return Identity(issuer.label, app) if isinstance(app, str) and APPLICATION_ID.fullmatch(app) else None
+
         try:
             claims = jwt.decode(
                 token,
@@ -448,15 +462,16 @@ class SignIn:
                 },
             )
         except jwt.ExpiredSignatureError:
-            raise SignInError(401, "The token has expired.") from None
+            raise SignInError(401, "The token has expired.", signed_caller()) from None
         except jwt.ImmatureSignatureError:
-            raise SignInError(401, "The token is not valid yet.") from None
+            raise SignInError(401, "The token is not valid yet.", signed_caller()) from None
         except jwt.InvalidAudienceError:
-            raise SignInError(401, "The token is not meant for this gateway (audience).") from None
+            raise SignInError(401, "The token is not meant for this gateway (audience).", signed_caller()) from None
         except jwt.InvalidIssuerError:
-            raise SignInError(401, "The token's issuer does not match.") from None
+            raise SignInError(401, "The token's issuer does not match.", signed_caller()) from None
         except jwt.MissingRequiredClaimError as e:
-            raise SignInError(401, f"The token lacks the claim {e.claim}.") from None
+            claim = e.claim if e.claim in ("exp", "iat", "iss", "aud") else "a required claim"
+            raise SignInError(401, f"The token lacks the claim {claim}.", signed_caller()) from None
         except jwt.InvalidSignatureError:
             raise SignInError(401, "The token's signature is not valid.") from None
         except jwt.InvalidTokenError:
@@ -464,15 +479,16 @@ class SignIn:
 
         iat, exp = claims["iat"], claims["exp"]  # PyJWT has checked both are numbers
         application = claims.get(issuer.application_claim)
-        identity_hint = Identity(issuer.label, application) if isinstance(application, str) and application else None
+        well_formed = isinstance(application, str) and APPLICATION_ID.fullmatch(application) is not None
+        identity_hint = Identity(issuer.label, application) if well_formed else None
         if exp - iat > issuer.max_lifetime:
             raise SignInError(401, "The token lives longer than this issuer allows.", identity_hint)
         if iat > self.wall_clock() + LEEWAY_SECONDS:
             raise SignInError(401, "The token was issued in the future.", identity_hint)
         if identity_hint is None:
-            raise SignInError(401, f"The token lacks the application claim {issuer.application_claim}.")
+            raise SignInError(401, f"The token lacks a well-formed application claim {issuer.application_claim}.")
         for name, expected in issuer.required_claims.items():
-            if name not in claims or type(claims[name]) is not type(expected) or claims[name] != expected:
+            if name not in claims or not _same(claims[name], expected):
                 raise SignInError(401, f"The token's claim {name} does not have the required value.", identity_hint)
         if application not in issuer.applications:
             raise SignInError(403, "This application is not registered with the gateway.", identity_hint)

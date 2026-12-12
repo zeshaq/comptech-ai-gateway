@@ -1,0 +1,145 @@
+# Plan: step 1, a data-plane-only image
+
+Written on 12 December 2026. Revised the same day after a read-only Fable review. Status: **draft, for the owner's approval. Nothing is built yet.**
+
+Step 1 of "The order of work" in `CLAUDE.md`: a data-plane-only image from `gateway/main.py`, built without `enterprise/`, offline, with tests that prove both. The contract is in `datamesh-integration.md`, section "1. A data-plane-only image". What we may use is in `feature-licences.md`.
+
+Words used here:
+
+- **Data plane:** the routes that carry calls to models, such as `/v1/chat/completions`. The opposite is the **management plane**: key, user and team admin, settings, the web screens.
+- **Image:** the container image Docker builds from a Dockerfile.
+- **Build context:** the files Docker is allowed to read during a build.
+- **Internal network:** a Docker network made with `--internal`. Containers on it can reach each other but nothing outside.
+
+## What is there today
+
+- `gateway/main.py` takes LiteLLM's full app and, at start-up, drops every route not on the allow-list in `gateway/routes/allowlist.py`. Both are upstream files.
+- `gateway/Dockerfile` is upstream's image for it. It does **not** meet our rules:
+  - it copies `enterprise/` into the image (`COPY … /app/enterprise`), and the `proxy` extra in `pyproject.toml:88` installs the `litellm-enterprise` package;
+  - it copies the whole repository into the build stage (`COPY . .`);
+  - it installs cloud extras we do not need (`extra_proxy`, `semantic-router`, `bedrock-realtime`, `admin-mcp`);
+  - it installs system packages without fixed versions (`apk add` with no versions);
+  - it downloads PgBouncer and builds a Rust extension, both from the internet, at build time.
+- The upstream allow-list is wider than DataMesh allows. It keeps `/docs`, `/openapi.json`, `/redoc`, `/routes`, every `/health/…` path (including `/health/test_connection`, which makes outbound calls, and `/health/drain`), many provider pass-through routes (`/langfuse/`, `/{provider}/`, …), `/v1/a2a/`, `/v1/skills`, `/v1/memory`, `/v1/logs`, `/v1/traces` and `/api/event_logging/batch`.
+- **Trimming once is not enough.** `gateway/main.py:68-69` trims the route table once, at start-up. But LiteLLM registers some features, admin ones included, the first time a request matches their path (`litellm/proxy/_lazy_features.py:325`, `:498-508`). So a dropped route can come back on its first request.
+- **No master key means no sign-in at all.** With no master key and no JWT setting, LiteLLM runs in "no-auth dev mode" and answers anyone (`litellm/proxy/auth/user_api_key_auth.py:3380-3384`).
+- **The licence is read on import.** `proxy_server.py:1109-1110` decides `premium_user` when the module is first imported, so any guard must run before `gateway.main` is imported.
+- Upstream already has an image test that boots on an internal network (`tests/integration/database/image/test_component_image_serves_offline.py`). We borrow its shape, not its names.
+
+## The approach
+
+Leave upstream files alone, so upstream merges stay easy. Add our own files next to them:
+
+- `gateway/comptech/guard.py`: the start-up guard. It runs **before** `gateway.main` is imported, and refuses to start, with a plain sentence, when:
+  - `LITELLM_LICENSE` is in the environment, even empty;
+  - the settings file has `environment_variables.LITELLM_LICENSE` or `general_settings.litellm_license`;
+  - `litellm_enterprise`, `enterprise` or `litellm.proxy.enterprise` can be found by Python;
+  - there is no master key (so "no-auth dev mode" can never happen).
+- `gateway/comptech/main.py`: runs the guard, imports `gateway.main`'s app, then:
+  - wraps it in an **outermost check on every request** that answers 404 for any path not on the Comptech allow-list, so routes that load on first use can never answer;
+  - also trims the route table at start-up, as `gateway.main` does;
+  - after start-up, checks that `proxy_server.premium_user` is false, and stops if not;
+  - writes the final route table to the log.
+- The image sets `LITELLM_DISABLE_LAZY_ROUTES=true`, so features register at start-up and are trimmed there (`_lazy_features.py:531-547`). The per-request check is the real guarantee; this is a second layer.
+- `gateway/comptech/allowlist.py`: the narrower list.
+- `gateway/comptech/requirements.txt`: the pinned package list with hashes, made from `uv.lock` without `litellm-enterprise` (assumption 2).
+- `gateway/comptech/Dockerfile` and `gateway/comptech/Dockerfile.dockerignore`: our image, built without `enterprise/` and with only the files it needs.
+- `gateway/comptech/config.yaml`: a default settings file with no hosted model in it.
+- `tests/comptech/`: our tests.
+- One new section in `BRANDING.md` listing these files.
+
+### The Comptech allow-list (first draft, for review)
+
+Kept:
+
+- `/v1/chat/completions`, `/chat/completions`
+- `/v1/completions`, `/completions`
+- `/v1/embeddings`, `/embeddings`
+- `/v1/models`, `/models`
+- `/health/liveliness`, `/health/liveness`, `/health/readiness` (the probes; no other `/health/…`)
+
+All exact paths, no prefixes. Dropped, with everything else: the web screens, `/docs`, `/openapi.json`, `/redoc`, `/routes`, all pass-through routes, files, batches, fine-tuning, assistants, MCP, agents, `/health/test_connection`, `/health/drain`, `/health/readiness/details`, `/health/license`.
+
+`/metrics` is left out of step 1. It needs `prometheus-client`, which is in the `proxy-runtime` extra, not `proxy` (`pyproject.toml:183`), and the route only exists when a Prometheus callback is set (`proxy_server.py:6784-6791`). It comes back with step 4 if wanted.
+
+More routes (for example `/v1/rerank` or `/v1/audio/`) are added only when a caller needs them, each with a test.
+
+## Assumptions about the tools
+
+Each one is checked in task 1 before anything else is built. If one is wrong, the plan comes back to the owner.
+
+1. **uv can skip the enterprise package** (needed only if the requirements file in assumption 2 does not work). `uv sync --frozen --no-install-package litellm-enterprise --no-install-project --no-default-groups --no-editable --extra proxy` installs everything from `uv.lock` except that package. `--no-install-project` is needed because LiteLLM's own build uses maturin, the Rust build tool (`pyproject.toml:317-319`); `--no-default-groups` keeps out the `dev` group (`:375`). The source is used in place through `PYTHONPATH=/app`, as upstream does (`gateway/Dockerfile:87`, `:138`).
+2. **No byte of `enterprise/` is needed at build time.** The preferred way: commit a requirements file with hashes, made by `uv export --frozen --no-emit-package litellm-enterprise --extra proxy`, and install from it. Then the build needs no uv workspace and never sees `enterprise/`. A test checks the file still matches `uv.lock`. Second choice: a stand-in `enterprise/pyproject.toml` written during the build. Last resort: bind-mount only the real `enterprise/pyproject.toml` (metadata, no code) into the build stage, never the image; the owner decides if that is acceptable.
+3. **The `proxy` extra is enough.** `gateway.main` imports and serves chat calls with `--extra proxy` alone, with no database. The Prisma client (`extra_proxy`) is left out. Step 3 may bring it back if budgets need LiteLLM's database.
+4. **The Rust extension is optional.** `litellm/rust_bridge/loader.py:18-22` returns `None` when it is missing, and LiteLLM falls back to Python. We leave it out of the image: less build-time downloading, a smaller supply chain. Upstream's image asserts it is present; ours does not.
+5. **PgBouncer is not needed.** It pools database connections; step 1 has no database.
+6. **Wolfi packages can be pinned.** The base image is pinned by digest already. We assume `apk add python-3.13=<version>` and so on works, and that Wolfi keeps old versions available long enough. If not, the fall-back is to pin only by base digest and record the package list in the image for comparison.
+7. **Docker on this server can build it.** Docker 29.3 with buildx 0.32 is installed. Builds need the internet (package downloads). Only the running image must be offline.
+8. **Tests need no new images.** The stub model server and the probe are small Python scripts run inside the gateway image itself on the test network.
+10. **The screens can be left out.** The 21 MB of web screens in `litellm/proxy/_experimental/out` are not copied, if the gateway starts without them.
+9. **`LITELLM_LICENSE` unset means no premium and no licence call.** Only unset is safe; empty still calls out (`feature-licences.md`; `litellm/proxy/auth/litellm_license.py:35`, `:122-127`).
+
+## "Done when" points
+
+1. **No enterprise code.** The image holds no file from `enterprise/`, no `litellm_enterprise` package and no `litellm/proxy/enterprise` link, and none of the three names `litellm_enterprise`, `enterprise`, `litellm.proxy.enterprise` can be imported inside it.
+2. **No premium feature answers.** Inside the running gateway `premium_user` is false; a gated feature (built-in JWT sign-in) is refused; and the gateway refuses to start when a licence is offered by any of the three routes (environment, even empty, or either settings-file key), when any enterprise name can be imported, or when there is no master key.
+3. **Data plane only.** Only the routes on the Comptech allow-list answer, at every request, including routes LiteLLM would load on first use. Every management, screen, docs and pass-through route answers 404. A chat call without a key gets 401.
+4. **Offline.** On an internal network, the gateway starts, becomes ready, and answers a chat call through a stub model server. It tries to reach no address except the stub's while doing so. The offline settings in `BRANDING.md` are set in the image by default. The default settings file names no hosted model, and asking for one is refused.
+5. **Pinned.** The base image is pinned by digest, Python packages come from `uv.lock` with `--frozen`, and system packages have fixed versions. Two builds of the same commit give the same lists of installed packages.
+6. **Safe to run on this server.** The image runs as a non-root user, and also as an arbitrary user ID (the way OpenShift runs it). Everything the tests create is named `comptech-gw-…` and removed afterwards by the IDs the test recorded. Nothing is published on a host port during tests. A manual run binds to 127.0.0.1 only, on a free port from 4000 to 4009, checked first, never in 8300 to 8449.
+7. **Written down.** `BRANDING.md` lists the new files; `gateway/comptech/README.md` says how to build, run and test; `feature-licences.md` is current.
+
+## Tests, one or more per point
+
+Image tests run only when `COMPTECH_GW_IMAGE` names a built image, as upstream does with `LITELLM_IMAGE`. Every wait is a poll for a condition with a deadline, never a fixed sleep.
+
+| Point | Test |
+|---|---|
+| 1 | `test_no_enterprise_files`: hash every non-empty file under the repository's `enterprise/` (13 are empty and would match any empty file); hash every file in the image; no hash may match. Also: no path containing `litellm_enterprise`, no `*.dist-info` for it, no `litellm/proxy/enterprise` link, and no text "BerriAI Enterprise license" anywhere in the image. |
+| 1 | `test_enterprise_names_not_importable`: `importlib.util.find_spec` finds none of `litellm_enterprise`, `enterprise`, `litellm.proxy.enterprise` in the image. |
+| 2 | `test_premium_is_false`: in the running gateway, `proxy_server.premium_user` is false (the guard logs it after start-up). |
+| 2 | `test_jwt_sign_in_refused`: with `enable_jwt_auth: true`, a JWT gets 403 and the "enterprise only" message. |
+| 2 | `test_guard_*` (unit): the guard refuses each of: `LITELLM_LICENSE` set, `LITELLM_LICENSE` set but empty, either settings-file key, each enterprise name findable, no master key. Plus one image run with `LITELLM_LICENSE=""` that must exit with a plain message before any network use. |
+| 3 | `test_allowlist_unit`: the Comptech filter keeps exactly the listed paths, with no `gateway.main` import side effects (borrowing upstream's technique in `tests/unit/proxy/test_component_allowlists.py`). |
+| 3 | `test_request_filter_unit`: the per-request check answers 404 for a path added to the app *after* start-up. |
+| 3 | `test_admin_routes_404`: in the image, a fixed list all answer 404: `/key/generate`, `/user/new`, `/team/new`, `/model/new`, `/config/update`, `/ui`, `/docs`, `/openapi.json`, `/routes`, `/health/test_connection`, `/health/drain`, `/health/readiness/details`, `/health/license`, `/mcp`, `/v1/mcp/server`, `/langfuse/x`, `/v1/a2a/x`, `/scim/v2/Users`, `/policies`, `/guardrails/list`, `/config_overrides`, `/lazy/warm/scim`, `/metrics`. The same list is asked twice, and the route table the gateway logs is read before and after, to show nothing loaded on first use. |
+| 3 | `test_no_key_401`: a chat call with no key, and one with a wrong key, both get 401. The master key is made fresh for each test run. |
+| 4 | `test_serves_offline`: gateway, stub model server and probe on an internal network named `comptech-gw-test-<id>-net`. The probe waits until `/health/readiness` answers, then sends a chat call; the stub's answer comes back. |
+| 4 | `test_no_outbound_attempts`: same run, with a small Python audit hook (`sys.addaudithook`, a standard Python way to watch low-level actions). The test mounts it as a `sitecustomize.py` file, which Python loads at start-up; it is never in the image itself. The hook logs every `socket.getaddrinfo` and `socket.connect` destination. After start-up and the chat call, the only destination is the stub. This sees every Python client, whether or not it honours proxy settings (`litellm/llms/custom_httpx/http_handler.py:683` turns them off for httpx). |
+| 4 | `test_offline_settings_baked`: every offline setting from `BRANDING.md` is set in the image's environment. |
+| 4 | `test_hosted_model_refused`: a call naming a hosted model (for example `openai/gpt-4o`) is refused, because the default settings file does not list it. |
+| 5 | `test_pins`: the Dockerfile's `FROM` lines all carry `@sha256:`; every `apk add` names versions; `uv sync` has `--frozen`. Plus a script, `gateway/comptech/check-reproducible.sh`, that builds twice without cache and compares `uv pip freeze` and `apk info -v`. It is slow, so it runs by hand and before each release, not on every test run. |
+| 6 | `test_runs_as_nonroot` and `test_runs_as_arbitrary_uid` (`--user 12345:0`). |
+| 6 | `test_cleanup`: after the suite, every container and network the run recorded is gone. Clean-up removes only the IDs it recorded (not a `--filter name=` match, which matches parts of names), never anything `datamesh-…`, and never uses `prune`. |
+| 7 | `test_branding_lists_files`: every file under `gateway/comptech/` is named in `BRANDING.md`. `test_requirements_match_lock`: the committed requirements file equals a fresh `uv export` of `uv.lock`. The README itself is read by the owner. |
+
+## Tasks
+
+1. **Check the assumptions.** In a scratch build, try assumptions 1 to 6 and 10 one by one. Write what worked into this plan. Stop and ask if 2 or 6 fails.
+2. **Write the tests first** (`tests/comptech/`), so they fail against today's upstream image for the right reasons: enterprise present, wide routes.
+3. **Write `gateway/comptech/guard.py`, `allowlist.py` and `main.py`**: the guard (licence by any route, enterprise names, master key), the per-request 404 check, the start-up trim, the `premium_user` check after start-up, and the route-table log line.
+4. **Write `gateway/comptech/config.yaml`**: one model entry pointing at the stub model server for tests, no hosted model, `telemetry: false`. The master key comes from the environment (`os.environ/LITELLM_MASTER_KEY`), never from the file.
+5. **Write `gateway/comptech/requirements.txt`** (with hashes, from `uv export`, assumption 2), **`gateway/comptech/Dockerfile` and its `.dockerignore`.** Pinned base by digest; pinned `apk` versions; copy only `litellm/` (without `litellm/proxy/enterprise` and, if assumption 10 holds, without `_experimental/out`), `litellm-proxy-extras/`, `gateway/`; install from the requirements file; `PYTHONPATH=/app`; offline settings and `LITELLM_DISABLE_LAZY_ROUTES=true` as `ENV`; non-root user; entry point uvicorn on `gateway.comptech.main:app`, without upstream's ddtrace wrapper. The `.dockerignore` starts from "ignore everything" and lets in only those paths, so `enterprise/`, `.env` and secrets never enter the build context.
+6. **Build** as `comptech-gw:<commit>` and run the unit and image tests until all pass.
+7. **Write `check-reproducible.sh`** and run it once, on the owner's word, at a quiet time: two builds without cache load this shared machine.
+8. **Update `BRANDING.md`, `feature-licences.md`, and write `gateway/comptech/README.md`.**
+9. **Fable review** at `xhigh` of the start-up guard, the allow-list and the Dockerfile, since they decide what reaches a model.
+10. **Commit by naming files.** The owner decides when to push.
+
+## Risks
+
+- **The stand-in for `enterprise/pyproject.toml` may not satisfy uv.** Then even metadata from `enterprise/` would be read at build time. It is not code, but a lawyer may care. The owner decides (assumption 2).
+- **Upstream merges may add new enterprise imports or premium checks,** or new routes under prefixes we keep. Mitigation: the image tests re-run after each merge; the allow-list is exact paths, not broad prefixes.
+- **MIT features that silently turn off without `enterprise/`.** `GenericAPILogger` is one (`feature-licences.md`, section 3). Others may exist. They do not hurt step 1 but could hurt later steps. Each later step tests the feature it uses in the real image.
+- **Proving "no outbound attempt" covers Python only.** The audit hook sees every Python socket, but not a helper program the gateway might start (none is expected without Prisma and PgBouncer). The internal network is the hard guarantee; the audit hook is a second look.
+- **Upstream may add new ways to load routes.** The per-request 404 check covers any route, however it was added, so this risk is small; the 404 test list is extended when upstream adds admin features.
+- **The custom sign-in, budget and allow-list traps** in `feature-licences.md` (empty `models` means every model; per-key budgets not checked on the custom path; limits need `api_key`) do not touch step 1, but steps 2 and 3 must test each one.
+- **Bit-for-bit identical images are hard** (timestamps, compiled `.pyc` files). The "done when" point asks for identical package lists, which is achievable. Identical image digests are a stretch goal.
+- **Wolfi may drop old package versions,** which would break a pinned build later. Mitigation: record versions; if a pin breaks, the build fails loudly rather than quietly changing.
+- **Leaving out the Prisma client** may make some data-plane code paths complain without a database. Assumption 3 checks this; step 3 may add the database back.
+- **Build time and disk.** Builds download several hundred MB. The disk is 79 % full (2.8 TB free), which is enough. Old `comptech-gw` images are removed one by one with `docker image rm comptech-gw:<tag>`; the build cache is not cleared with `prune` or `builder prune`. If cache growth becomes a problem, we ask the owner.
+- **Sharing the server with DataMesh.** Tests use internal networks and no host ports, and every name begins `comptech-gw-`, so they cannot collide with `datamesh-…` labs.
+
+## Not in step 1
+
+Sign-in (step 2), limits (step 3), the call record (step 4), the model-rules check (step 5), the model server (step 6). The image is shaped so each can be added in `gateway/comptech/` without touching upstream files.

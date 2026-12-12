@@ -1,0 +1,115 @@
+# Feature licences: what we may use from LiteLLM
+
+Checked on 12 December 2026, at commit `1b0e38053b`, by reading the code. Reviewed the same day by Fable (read-only, high effort); its corrections are folded in. Line numbers are for that commit; they move when upstream changes, so check again after each upstream merge.
+
+## The three kinds of code
+
+- **Plain MIT code.** Anything outside `enterprise/`. The root `LICENSE` file says so. We may use it.
+- **Enterprise code.** Everything under `enterprise/`, which is under BerriAI's commercial licence (`enterprise/LICENSE.md`). We never use it. It reaches Python under **three names**:
+  - the package `litellm_enterprise` (the `proxy` extra installs it, `pyproject.toml:88`);
+  - the top-level name `enterprise` (`litellm/proxy/hooks/__init__.py:69`; `litellm/proxy/common_utils/callback_utils.py:236`, `:271`, `:300`, `:315`; `litellm/proxy/proxy_server.py:1086-1094`);
+  - `litellm.proxy.enterprise`, which is only a link to `../../enterprise` (`proxy_server.py:1088`).
+- **Gated MIT code.** MIT code that only works when `premium_user` is true. `premium_user` is true only with a paid BerriAI licence key. We treat gated code as not available.
+
+How `premium_user` is decided: `litellm/proxy/proxy_server.py:1109-1110` calls `LicenseCheck().is_premium()` when the module is first imported. That function (`litellm/proxy/auth/litellm_license.py:100-131`) returns false without a network call **only when `LITELLM_LICENSE` is unset**. An empty value is not the same as unset (`:35`, `:122`): it falls through to `_verify`, which calls `https://license.litellm.ai` (`:32`, `:60-78`, `:124-127`). So any value at all, even an empty one, both risks a paid feature and sends a call off the server.
+
+A licence can also arrive from the settings file, in two ways, and is checked again at start-up:
+
+- `environment_variables.LITELLM_LICENSE` (`proxy_server.py:6506-6508`);
+- `general_settings.litellm_license` (`proxy_server.py:7214-7216`);
+- the second check at start-up is `proxy_server.py:1486-1487`.
+
+Our gateway must refuse to start if any of these is present, even empty.
+
+How the enterprise package is picked up: MIT code tries to import `litellm_enterprise` in many places. Each import is wrapped in `try … except`, so the gateway still starts when the package is absent. But some MIT features quietly turn off when it is absent (see "logging" below). Example: `proxy_server.py:1097-1106` loads enterprise routes only if the import works.
+
+## Summary
+
+| Feature | Answer | Where |
+|---|---|---|
+| Built-in JWT sign-in | **Gated.** Refused with 403 without a licence. | `litellm/proxy/auth/user_api_key_auth.py:2251-2264` |
+| Built-in OAuth2 token check | **Gated.** | `user_api_key_auth.py:2235-2245`, `litellm/proxy/auth/oauth2_check.py:129-133` |
+| Custom sign-in hook (`custom_auth`) | **MIT, not gated.** Use this. | `user_api_key_auth.py:2182-2194`, `proxy_server.py:7097-7099` |
+| Per-key requests and tokens per minute | **MIT, not gated.** Counted only if the sign-in sets `api_key`. | `litellm/types/proxy/management_endpoints/request_base.py:39-40`, `litellm/proxy/hooks/parallel_request_limiter_v3.py:849`, `:3709` |
+| Per-key budget and budget period | **MIT, not gated, but not checked on the custom sign-in path** (see section 2). | `request_base.py:33`, `:42`, `litellm/proxy/auth/auth_checks.py:6667` |
+| Per-key budget *per model* (`model_max_budget`) | **Gated.** | `litellm/proxy/management_endpoints/key_management_endpoints.py:8414-8419` |
+| Per-key limits per model, per tag | MIT fields, not on the premium list. Not needed now. | `request_base.py:51-54`, `litellm/proxy/_types.py:4567-4588` |
+| Logging through our own callback class | **MIT, not gated.** Use this. | `litellm/integrations/custom_logger.py:190-193` |
+| The ready-made "generic API" logger | **MIT code, but off without `enterprise/`.** Silently becomes a do-nothing logger. | `litellm/litellm_core_utils/litellm_logging.py:258-275`, `litellm/litellm_core_utils/custom_logger_registry.py:126-150` |
+| Logging settings per key (`logging`) | **Gated.** | `_types.py:4597`, `key_management_endpoints.py:2705-2709` |
+| Turning callbacks off per request or per key | **Gated.** | `litellm/proxy/litellm_pre_call_utils.py:1281-1284` |
+| Request size limit (`max_request_size_mb`) | **Gated.** Silently not checked. | `litellm/proxy/auth/auth_utils.py:1099-1106` |
+| IP allow-list (`allowed_ips`) | **Gated.** Start-up fails if set. | `proxy_server.py:7154-7158` |
+| Pre-call hooks (`async_pre_call_hook`) | **MIT, not gated.** | `custom_logger.py:417` |
+| Model allow-list per key (`models`) | **MIT, not gated.** An empty list means *every* model. | `request_base.py:31`, `auth_checks.py:4892`, `:4988`, `:5485` |
+| Model access group on a wildcard model | **Gated.** | `key_management_endpoints.py:4989-5007` |
+| Presidio masking, switched on for every call | **MIT, not gated.** Needs a separate Presidio service. | `litellm/proxy/guardrails/guardrail_hooks/presidio.py:240`, `:344-362` |
+| Presidio (any guardrail) chosen per key | **Gated.** | `_types.py:4591-4592` |
+| Guardrails chosen by tag | **Off without `enterprise/`.** Fails with an error. | `litellm/integrations/custom_guardrail.py:1217-1225`, `:1246-1254` |
+| Settings sent per request to a guardrail | **Gated.** Ignored with a warning. | `custom_guardrail.py:1314-1322` |
+| Built-in pattern filter (`litellm_content_filter`) | **MIT, not gated.** Can mask by regular expression. | `litellm/proxy/guardrails/guardrail_hooks/litellm_content_filter/content_filter.py:216`, `:302-307` |
+
+## Detail, feature by feature
+
+### 1. Sign-in
+
+- **Built-in JWT sign-in is gated.** A JWT (JSON Web Token) is the signed token an OpenID Connect issuer such as Keycloak hands out. With `enable_jwt_auth: true` and no licence, a JWT gets a 403 that says "JWT Auth is an enterprise only feature" (`user_api_key_auth.py:2251-2264`). The code that reads the token is in `litellm/proxy/auth/handle_jwt.py`; it is MIT, but it only runs after that check.
+- **The built-in OAuth2 check is gated** too (`user_api_key_auth.py:2235-2245`).
+- **The custom sign-in hook is not gated.** The setting `general_settings.custom_auth` names a Python function. `proxy_server.py:7097-7099` loads it. `user_api_key_auth.py:2182-2194` calls it for each request and uses the identity it returns. There is no `premium_user` check on this path. **This is the route for step 2:** our own function in `gateway/` checks the token against the issuer's published keys, using the MIT library PyJWT (already a dependency, `pyproject.toml:76`).
+- **A trap to remember for step 2.** When the custom hook is used, LiteLLM skips its usual checks (model allow-list, budgets) unless `custom_auth_run_common_checks: true` is set (`user_api_key_auth.py:3534-3539`). That setting is not gated. Step 2 must set it, or our hook must do those checks itself, with a test either way.
+- **A second switch.** `litellm.enable_post_custom_auth_checks` decides whether the identity returned by the hook is checked for expiry and similar (`user_api_key_auth.py:2185`, `:4588-4603`). Step 2 sets it, or checks expiry itself, with a test.
+- When `enterprise/` is installed, it wraps the custom hook (`user_api_key_auth.py:193-201`, `:2162-2181`). Without it, the plain path at `:2182` runs. Our image will not have it.
+
+### 2. Limits per application
+
+- **Requests and tokens per minute per key are MIT and not gated.** The fields are `rpm_limit` and `tpm_limit` (`request_base.py:39-40`). The limiter is `parallel_request_limiter_v3.py` (class at `:849`); it refuses with `ProxyRateLimitError`, which is an HTTP 429 (`:3709`, `litellm/proxy/common_utils/proxy_rate_limit_error.py:129`).
+- **Trap:** the limiter counts per key only when the identity has an `api_key` value (`parallel_request_limiter_v3.py:3334-3343`). Our sign-in hook must set one per application (for example from the application's claim), or no limit is counted.
+- The hooks folder has no `premium_user` check, but `litellm/proxy/hooks/dynamic_rate_limiter_v3.py:134` looks at `LITELLM_LICENSE` directly. We do not use that limiter.
+- **A budget and a budget period per key are MIT and not gated** (`max_budget`, `budget_duration`; `request_base.py:33`, `:42`). The check is `virtual_key_max_budget_check` (`auth_checks.py:6667`). (`auth_checks.py:918` is a different check: the budget for the whole gateway, `:909-923`.)
+- **Trap: the custom sign-in path does not run that check.** It is called only at `user_api_key_auth.py:3052` and `:3851`, which the custom path does not reach. On the custom path a budget holds only through a reservation made after the common checks (`:3929`), and only when `custom_auth_run_common_checks` is on. The reservation is skipped when the model costs nothing (`:3975-3993`). **A local model with no price set therefore has no budget at all.** Step 3 must either give local models a cost or check budgets in our own hook, with a test either way.
+- **The budget refusal is HTTP 422 by default, not 429.** `litellm/__init__.py:393` sets `budget_exceeded_status_code = 422`. The contract wants 429; setting `litellm.budget_exceeded_status_code = 429` changes it. Step 3 must do that and test it.
+- **Gated:** budgets per model per key (`key_management_endpoints.py:8414-8419`), and putting tags on keys (`:1667-1670`).
+- **Note:** these limits belong to LiteLLM "keys". With our own sign-in hook, the hook returns the identity and its limits for each call. Budgets need spend to be stored, which normally means LiteLLM's Postgres database. That is a step 3 decision.
+
+### 3. Logging and callbacks
+
+- **Our own callback class is MIT and not gated.** A class that extends `CustomLogger` gets a call after each success and each failure (`custom_logger.py:190-193`). It is listed in `litellm_settings.callbacks`. **This is the route for step 4.**
+- **The ready-made "generic API" logger is MIT code but needs `enterprise/` to load.** Its import sits inside the same `try` block as two enterprise imports (`litellm_logging.py:258-275`, and again in `custom_logger_registry.py:126-150`). Without `enterprise/`, `GenericAPILogger` becomes a plain `CustomLogger` that does nothing, and only a debug line says so. We must not rely on it: a record keeper that silently records nothing breaks the "refuse rather than leave unrecorded" rule.
+- **Gated:** logging settings per key (`logging` is on the premium list, `_types.py:4597`; enforced at `key_management_endpoints.py:2705-2709`), and turning callbacks off per request or key (`litellm_pre_call_utils.py:1281-1284`).
+- **Enterprise only:** PagerDuty and e-mail alerting (`litellm_logging.py:285-298`, `litellm/proxy/utils.py:98-115`).
+- **Off without `enterprise/`:** extra request headers copied into the call record (`requester_custom_headers`, `litellm_logging.py:6621-6625`). Our own logger must take what it needs from the request itself.
+
+### 4. Pre-call hooks
+
+- **MIT and not gated.** `CustomLogger.async_pre_call_hook` (`custom_logger.py:417`) runs before each call and may change or refuse it. **This is the route for step 5**, the model-rules check.
+- Some ready-made hooks are gated or enterprise only: Llama Guard, secret detection, LLM Guard, OpenAI moderation, Google moderation, blocked users, banned keywords (`litellm/proxy/common_utils/callback_utils.py:206-324`). We need none of them.
+
+### 5. Model allow-lists
+
+- **The allow-list per key is MIT and not gated.** The field is `models` (`request_base.py:31`). **Trap:** it defaults to an empty list, and an empty list means every model. Our hook must always return a list that is not empty, or refuse. The check is `_can_object_call_model` (`auth_checks.py:4892`); its refusal reads "not allowed to access model" (`:4988`). `can_key_call_model` is at `:5485`.
+- **Gated:** an access group on a wildcard model (`key_management_endpoints.py:4989-5007`).
+- Step 5 needs more than this list: each model's kind (own or hosted) and each application's allowed kinds. That is our own pre-call hook (see 4).
+
+### 6. Personal-data masking
+
+- **Presidio switched on for every call is MIT and not gated.** The hook is `presidio.py` (class at `:240`). Presidio itself is Microsoft's open-source service, run as two separate containers (an analyzer and an anonymizer). The hook needs their addresses in `PRESIDIO_ANALYZER_API_BASE` and `PRESIDIO_ANONYMIZER_API_BASE` (`:344-362`). Microsoft's Presidio is under the MIT licence, but its images and language models must be checked before use, as with model weights.
+- **Gated:** picking guardrails per key (`guardrails` and `disable_global_guardrails` are on the premium list, `_types.py:4591-4592`), and settings sent per request (`custom_guardrail.py:1314-1322`).
+- **Off without `enterprise/`:** guardrails chosen by tag (a "mode" setting). They fail with "only available in litellm-enterprise" (`custom_guardrail.py:1217-1225`, `:1246-1254`). So we only use guardrails that are on for every call, and decide per application inside our own hook.
+- **An option with no extra service:** the built-in pattern filter `litellm_content_filter` is MIT and has no `premium_user` check. It can mask matches of a regular expression (`content_filter.py:216`). Its bundled patterns cover e-mail, US and Brazilian phone numbers and cards (`patterns.json`), not Bangladeshi account, phone or national ID numbers, so we would add our own. Use it in `pre_call` mode; `during_call` with masking is unreliable (`content_filter.py:302-307`).
+
+## Other gates found on the way
+
+These matter for the data-plane image.
+
+- `max_request_size_mb` is gated. Without a licence the limit is **not checked at all**, with only a warning (`litellm/proxy/auth/auth_utils.py:1099-1106`). The same goes for `max_response_size_mb` (`:1161-1171`). If we want a size limit, we write it ourselves.
+- `admin_only_routes` is gated and ignored (`litellm/proxy/auth/route_checks.py:414-423`).
+- Extra `public_routes` are gated and ignored (`auth_utils.py:883-887`).
+- `allowed_routes` is labelled an enterprise feature (`auth_utils.py:846-852`). The code still enforces it while logging an error, but under rule 1 we treat it as **not available**.
+- `allowed_ips` is **gated**: without a licence the gateway refuses to start when it is set (`proxy_server.py:7154-7158`). The check itself is at `auth_utils.py:832-842`.
+- `DISABLE_ADMIN_ENDPOINTS` and `DISABLE_LLM_API_ENDPOINTS` are **ignored without `enterprise/`**: the check lives in `litellm_enterprise` and its import failure is swallowed (`litellm/proxy/auth/route_checks.py:119-126`). We must not rely on them to hide admin routes.
+- **Routes that load on first use.** LiteLLM registers some features, including admin ones (guardrails, policies, MCP management, config overrides, tools, vector stores, agents), the first time a request matches their path (`litellm/proxy/_lazy_features.py:325`, `:498-508`, list at `:71-208`; attached at `proxy_server.py:21609`). This is not a licence matter, but it means trimming routes once at start-up is not enough. `LITELLM_DISABLE_LAZY_ROUTES=true` makes them all register at start-up instead (`_lazy_features.py:531-547`).
+
+## Next checks
+
+- Re-run these checks after each upstream merge. A simple test can help: count imports of `litellm_enterprise` and `enterprise`, `premium_user` checks and reads of `LITELLM_LICENSE`, and fail when a count changes.
+- Before a bank uses the gateway, a lawyer reads the licence (owner's rule 1).

@@ -85,8 +85,12 @@ def test_two_authorization_headers(gateway):
     assert "exactly one" in refused(gateway, bearer(token) * 2)
 
 
-def test_master_key_refused(gateway):
-    assert "master key is not accepted" in refused(gateway, bearer(MASTER))
+def test_master_key_refused_without_confirming_it(gateway):
+    with pytest.raises(SignInError) as e:
+        gateway.check(bearer(MASTER))
+    assert e.value.status == 401
+    assert e.value.message == "The token is not valid."  # the same sentence as any other bad token
+    assert "master key" in e.value.log  # only the gateway's log says why
 
 
 def test_oversized_token(gateway):
@@ -197,12 +201,27 @@ def test_unregistered_application(gateway):
 def test_required_claims(tmp_path):
     path = write_signin(
         tmp_path,
-        [issuer_entry("platform-a", ISS_A, str(tmp_path / "a.json"), required_claims={"typ": "service"})],
+        [issuer_entry("platform-a", ISS_A, str(tmp_path / "a.json"), required_claims={"typ": "service", "svc": True})],
         {"a.json": jwks(public_jwk(rsa_key("a"), "key-1"))},
     )
     gw = SignIn(signin.build_issuers(signin.load_settings_file(str(path))), master_key=MASTER)
-    gw.check(bearer(make_token(rsa_key("a"), "key-1", ISS_A, claims={"typ": "service"})))
-    assert "required value" in refused(gw, bearer(make_token(rsa_key("a"), "key-1", ISS_A, claims={"typ": "person"})))
+    gw.check(bearer(make_token(rsa_key("a"), "key-1", ISS_A, claims={"typ": "service", "svc": True})))
+    for claims in ({"typ": "person", "svc": True}, {"svc": True}, {"typ": "service", "svc": 1}, {"typ": "service"}):
+        assert "required value" in refused(gw, bearer(make_token(rsa_key("a"), "key-1", ISS_A, claims=claims)))
+
+
+def test_required_claims_may_not_be_empty():
+    entry = issuer_entry("platform-a", ISS_A, "/x.json", required_claims={"role": None})
+    assert any("may not be empty" in p for p in signin.settings_problems({"issuers": [entry]}, local))
+
+
+def test_refusals_after_the_signature_name_the_caller(gateway):
+    with pytest.raises(SignInError) as e:
+        gateway.check(bearer(make_token(rsa_key("a"), "key-1", ISS_A, app="sql-helper")))
+    assert e.value.identity == Identity("platform-a", "sql-helper")
+    with pytest.raises(SignInError) as e:
+        gateway.check(bearer(make_token(rsa_key("other"), "key-1", ISS_A)))
+    assert e.value.identity is None  # a bad signature names nobody
 
 
 def test_garbage_is_a_401_not_a_crash(gateway):
@@ -231,7 +250,7 @@ def test_same_application_id_under_two_issuers_is_two_identities(gateway):
         (lambda k: k.update(alg="HS256"), "algorithm"),
         (lambda k: k.update(d="private"), "private"),
         (lambda k: k.update(k="secret"), "private"),
-        (lambda k: k.update(use="enc"), "signing"),
+        (lambda k: k.update(use="enc"), "no signing keys"),
         (lambda k: k.update(alg="ES256"), "not an EC key"),
     ],
 )
@@ -241,6 +260,19 @@ def test_key_rules(change, text):
     with pytest.raises(ValueError) as e:
         load_jwks(jwks(key))
     assert text in str(e.value)
+
+
+def test_keycloak_shaped_set_keeps_its_signing_key():
+    """Keycloak publishes an encryption key (use: enc, alg: RSA-OAEP) beside its signing key."""
+    encryption = public_jwk(rsa_key("enc"), "enc-1") | {"use": "enc", "alg": "RSA-OAEP"}
+    keys = load_jwks(jwks(encryption, public_jwk(rsa_key("a"), "sig-1")))
+    assert set(keys) == {"sig-1"}
+
+
+def test_private_parts_refused_even_in_an_encryption_key():
+    encryption = public_jwk(rsa_key("enc"), "enc-1") | {"use": "enc", "alg": "RSA-OAEP", "d": "secret"}
+    with pytest.raises(ValueError):
+        load_jwks(jwks(encryption, public_jwk(rsa_key("a"), "sig-1")))
 
 
 def test_short_rsa_key_refused():
@@ -420,3 +452,126 @@ def test_labels_and_issuers_unique():
 @pytest.mark.parametrize("settings", [None, {}, {"issuers": []}, {"issuers": [good_issuer()], "extra": 1}])
 def test_file_shape(settings):
     assert signin.settings_problems(settings, local) != []
+
+
+def test_refresh_loop_fetches_on_an_early_request_and_survives_errors():
+    async def scenario():
+        calls = []
+
+        async def get(url):
+            calls.append(url)
+            if len(calls) == 2:
+                raise RuntimeError("a surprise inside the getter")
+            return 200, json.dumps(jwks(public_jwk(rsa_key("a"), "k"))).encode()
+
+        clock = Clock()
+        fetcher = KeyFetcher("p", "http://idp/jwks", KeyStore(), get, clock, early_gap=0, refresh_seconds=3600)
+        task = asyncio.create_task(fetcher.run())
+        for expected in (1, 2, 3):
+            fetcher.request_early()
+            for _ in range(200):
+                if len(calls) >= expected:
+                    break
+                await asyncio.sleep(0.01)
+            assert len(calls) >= expected
+        assert not task.done()  # the error in round two did not end the loop
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_refresh_loop_fetches_on_its_timer():
+    async def scenario():
+        calls = []
+
+        async def get(url):
+            calls.append(url)
+            return 200, json.dumps(jwks(public_jwk(rsa_key("a"), "k"))).encode()
+
+        fetcher = KeyFetcher("p", "http://idp/jwks", KeyStore(), get, Clock(), refresh_seconds=0.05)
+        task = asyncio.create_task(fetcher.run())
+        for _ in range(200):
+            if len(calls) >= 2:
+                break
+            await asyncio.sleep(0.01)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        assert len(calls) >= 2
+
+    asyncio.run(scenario())
+
+
+# ----- the getter, against a real local HTTP server -----
+@pytest.fixture()
+def key_server():
+    """A local HTTP server answering by path: /ok, /big, /redirect, /slow."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    good = json.dumps(jwks(public_jwk(rsa_key("a"), "k"))).encode()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/redirect":
+                self.send_response(302)
+                self.send_header("location", "/ok")
+                self.end_headers()
+                return
+            if self.path == "/slow":
+                import time as t
+                self.send_response(200)
+                self.end_headers()
+                for _ in range(40):
+                    self.wfile.write(b" ")
+                    self.wfile.flush()
+                    t.sleep(0.1)
+                return
+            body = good if self.path == "/ok" else b"x" * (70 * 1024)
+            self.send_response(200)
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_address[1]}"
+    server.shutdown()
+
+
+def test_getter_reads_a_good_key_set(key_server):
+    status, body = asyncio.run(signin.https_getter(None)(key_server + "/ok"))
+    assert status == 200 and load_jwks(body)
+
+
+def test_getter_does_not_follow_redirects(key_server):
+    status, _ = asyncio.run(signin.https_getter(None)(key_server + "/redirect"))
+    assert status == 302
+
+
+def test_getter_caps_the_size(key_server):
+    with pytest.raises(ValueError):
+        asyncio.run(signin.https_getter(None)(key_server + "/big"))
+
+
+def test_getter_times_out(key_server):
+    import httpx
+
+    with pytest.raises(httpx.TimeoutException):
+        asyncio.run(signin.https_getter(None, timeout=0.05)(key_server + "/slow"))
+
+
+def test_getter_refuses_a_file_that_is_not_a_certificate(tmp_path):
+    bad = tmp_path / "ca.pem"
+    bad.write_text("not a certificate")
+    with pytest.raises(Exception):
+        signin.https_getter(str(bad))
+
+
+def test_bad_addresses_are_plain_refusals():
+    entry = issuer_entry("platform-a", "https://[bad", "/x.json")
+    problems = signin.settings_problems({"issuers": [entry]}, local)
+    assert any("https address" in p for p in problems)

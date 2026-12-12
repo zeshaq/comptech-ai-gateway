@@ -36,6 +36,7 @@ import ipaddress
 import os
 import re
 import socket
+import ssl
 import sys
 import urllib.parse
 from collections.abc import Callable, Iterator, Mapping
@@ -49,6 +50,8 @@ from gateway.comptech.egress import address_allowed, allow_names
 
 MASTER_KEY_ENV: Final = "LITELLM_MASTER_KEY"
 SIGNIN_FILE_ENV: Final = "COMPTECH_GW_SIGNIN_FILE"
+# The shortest gap between early key fetches, in seconds (1 to 3600; 60 when unset).
+EARLY_FETCH_ENV: Final = "COMPTECH_GW_SIGNIN_EARLY_FETCH_SECONDS"
 # LiteLLM's custom_auth setting may name only our own hook (gateway/comptech/signin_hook.py).
 HOOK_PATH: Final = "gateway.comptech.signin_hook.user_api_key_auth"
 MIN_MASTER_KEY_LENGTH: Final = 32
@@ -175,6 +178,9 @@ def check_environment(environ: Mapping[str, str]) -> list[str]:
         )
     if not environ.get(SIGNIN_FILE_ENV):
         problems.append(f"{SIGNIN_FILE_ENV} must name the sign-in file: callers sign in with tokens.")
+    gap = environ.get(EARLY_FETCH_ENV)
+    if gap is not None and not (gap.isdigit() and 1 <= int(gap) <= 3600):
+        problems.append(f"{EARLY_FETCH_ENV} must be a whole number of seconds from 1 to 3600.")
     path = environ.get("CONFIG_FILE_PATH", "")
     if not path:
         problems.append("CONFIG_FILE_PATH must name the settings file.")
@@ -457,6 +463,11 @@ def check_signin_file(path: str, resolve=None) -> list[str]:
         for key in ("jwks_file", "jwks_ca_file"):
             if key in entry and not os.path.isfile(entry[key]):
                 problems.append(f"The issuer {entry['label']!r}: {key} {entry[key]} cannot be found.")
+        if "jwks_ca_file" in entry and os.path.isfile(entry["jwks_ca_file"]):
+            try:
+                ssl.create_default_context(cafile=entry["jwks_ca_file"])
+            except (ssl.SSLError, OSError, ValueError):
+                problems.append(f"The issuer {entry['label']!r}: jwks_ca_file holds no usable certificate.")
         if "jwks_file" in entry and os.path.isfile(entry["jwks_file"]):
             try:
                 with open(entry["jwks_file"], "rb") as f:
@@ -469,9 +480,15 @@ def check_signin_file(path: str, resolve=None) -> list[str]:
 def check_hook_not_shadowed(config_path: str) -> list[str]:
     """LiteLLM looks for the hook as a file next to the settings file before importing it normally."""
     shadow = os.path.join(os.path.dirname(config_path), *HOOK_PATH.split(".")[:-1]) + ".py"
-    if os.path.lexists(shadow):
-        return [f"{shadow} exists. Remove it: LiteLLM would load it in place of the gateway's own sign-in hook."]
-    return []
+    if not os.path.lexists(shadow):
+        return []
+    real = os.path.join(os.path.dirname(os.path.abspath(__file__)), "signin_hook.py")
+    if os.path.exists(real) and os.path.realpath(shadow) == os.path.realpath(real):
+        return [
+            "Move the settings file out of /app: from there LiteLLM would load a second copy of the "
+            "gateway's sign-in hook as a separate module, which the start-up checks cannot vouch for."
+        ]
+    return [f"{shadow} exists. Remove it: LiteLLM would load it in place of the gateway's own sign-in hook."]
 
 
 def collect_problems(environ: Mapping[str, str]) -> list[str]:

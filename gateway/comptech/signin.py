@@ -61,6 +61,13 @@ MAX_KEY_AGE_SECONDS: Final = 3600.0
 LOG_PREFIX: Final = "comptech-signin:"
 
 
+def _log(message: str) -> None:
+    try:
+        print(f"{LOG_PREFIX} {message}", file=sys.stderr, flush=True)
+    except Exception:
+        pass  # a log line that cannot be written must not stop anything
+
+
 @dataclass(frozen=True)
 class Identity:
     """Who called: an application registered under one issuer."""
@@ -74,10 +81,15 @@ class Identity:
 
 
 class SignInError(Exception):
-    def __init__(self, status: int, message: str) -> None:
+    """A refusal. ``message`` goes to the caller; ``log`` (if set) only to the gateway's log;
+    ``identity`` names the caller once the token's signature has passed (for the log only)."""
+
+    def __init__(self, status: int, message: str, identity: "Identity | None" = None, log: str | None = None) -> None:
         super().__init__(message)
         self.status = status
         self.message = message
+        self.identity = identity
+        self.log = log or message
 
 
 # ----- keys -----
@@ -93,20 +105,22 @@ def load_jwks(data: object) -> dict[str, PyJWK]:
     if not isinstance(data, dict) or not isinstance(data.get("keys"), list) or not data["keys"]:
         raise ValueError("The key set must be a JSON object with a non-empty list of keys.")
     keys: dict[str, PyJWK] = {}
+    seen_kids: set[str] = set()
     for raw in data["keys"]:
         if not isinstance(raw, dict):
             raise ValueError("Each key in the set must be a JSON object.")
         kid, alg, kty = raw.get("kid"), raw.get("alg"), raw.get("kty")
-        if not isinstance(kid, str) or not kid:
-            raise ValueError("Each key needs a key id (kid).")
-        if kid in keys:
-            raise ValueError(f"The key id {kid!r} appears twice.")
         if PRIVATE_MEMBERS & set(raw):
             raise ValueError(f"The key {kid!r} holds private or shared-secret parts. Publish public keys only.")
+        if "use" in raw and raw["use"] != "sig":
+            continue  # an encryption key (Keycloak publishes one beside its signing key); never used here
+        if not isinstance(kid, str) or not kid:
+            raise ValueError("Each signing key needs a key id (kid).")
+        if kid in seen_kids:
+            raise ValueError(f"The key id {kid!r} appears twice.")
+        seen_kids.add(kid)
         if alg not in ALGORITHMS:
             raise ValueError(f"The key {kid!r} must name its algorithm (alg), one of {', '.join(sorted(ALGORITHMS))}.")
-        if raw.get("use", "sig") != "sig":
-            raise ValueError(f"The key {kid!r} is not a signing key.")
         if alg in RSA_ALGORITHMS and kty != "RSA":
             raise ValueError(f"The key {kid!r} names {alg} but is not an RSA key.")
         if alg in EC_CURVES and (kty != "EC" or raw.get("crv") != EC_CURVES[alg]):
@@ -118,6 +132,8 @@ def load_jwks(data: object) -> dict[str, PyJWK]:
         if kty == "RSA" and getattr(key.key, "key_size", 0) < MIN_RSA_BITS:
             raise ValueError(f"The key {kid!r} is shorter than {MIN_RSA_BITS} bits.")
         keys[kid] = key
+    if not keys:
+        raise ValueError("The key set holds no signing keys.")
     return keys
 
 
@@ -144,21 +160,20 @@ class KeyStore:
 Getter = Callable[[str], Awaitable[tuple[int, bytes]]]
 
 
-def https_getter(ca_file: str | None) -> Getter:
-    """Fetch a URL with a short timeout, a size cap, no redirects and no proxies."""
+def https_getter(ca_file: str | None, timeout: float = FETCH_TIMEOUT_SECONDS, max_bytes: int = FETCH_MAX_BYTES) -> Getter:
+    """Fetch a URL with a short timeout, a size cap, no redirects, no proxies and no compression."""
     import httpx
 
     verify: ssl.SSLContext | bool = ssl.create_default_context(cafile=ca_file) if ca_file else True
 
     async def get(url: str) -> tuple[int, bytes]:
-        async with httpx.AsyncClient(
-            timeout=FETCH_TIMEOUT_SECONDS, follow_redirects=False, trust_env=False, verify=verify
-        ) as client:
-            async with client.stream("GET", url, headers={"accept": "application/json"}) as response:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, trust_env=False, verify=verify) as client:
+            headers = {"accept": "application/json", "accept-encoding": "identity"}
+            async with client.stream("GET", url, headers=headers) as response:
                 body = bytearray()
                 async for chunk in response.aiter_bytes():
                     body += chunk
-                    if len(body) > FETCH_MAX_BYTES:
+                    if len(body) > max_bytes:
                         raise ValueError("The key set is larger than 64 KB.")
                 return response.status_code, bytes(body)
 
@@ -172,8 +187,11 @@ class KeyFetcher:
     unknown key id, but never sooner than EARLY_FETCH_GAP_SECONDS after the last
     attempt, failed attempts included. A token never waits for a fetch."""
 
-    def __init__(self, label: str, url: str, store: KeyStore, get: Getter, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(self, label: str, url: str, store: KeyStore, get: Getter, clock: Callable[[], float] = time.monotonic,
+                 early_gap: float = EARLY_FETCH_GAP_SECONDS, refresh_seconds: float = REFRESH_SECONDS) -> None:
         self.label = label
+        self.early_gap = early_gap
+        self.refresh_seconds = refresh_seconds
         self.url = url
         self.store = store
         self.get = get
@@ -193,26 +211,32 @@ class KeyFetcher:
                 keys = load_jwks(body)
             except Exception as e:  # a failed fetch keeps the last good keys
                 reason = str(e) if isinstance(e, ValueError) else type(e).__name__
-                print(f"{LOG_PREFIX} key fetch for {self.label} failed: {reason}", file=sys.stderr, flush=True)
+                _log(f"key fetch for {self.label} failed: {reason}")
                 return False
             self.store.replace(keys, self.clock())
             return True
 
     def early_fetch_allowed(self) -> bool:
-        return self.last_attempt is None or self.clock() - self.last_attempt >= EARLY_FETCH_GAP_SECONDS
+        return self.last_attempt is None or self.clock() - self.last_attempt >= self.early_gap
 
     def request_early(self) -> None:
         if self.early_fetch_allowed():
             self._early.set()
 
     async def run(self) -> None:
+        """Runs until cancelled. Nothing inside a round may end it: main.py stops serving if it ever ends."""
         while True:
             try:
-                await asyncio.wait_for(self._early.wait(), timeout=REFRESH_SECONDS)
-            except TimeoutError:
-                pass
-            self._early.clear()
-            await self.fetch()
+                try:
+                    await asyncio.wait_for(self._early.wait(), timeout=self.refresh_seconds)
+                except TimeoutError:
+                    pass
+                self._early.clear()
+                await self.fetch()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                await asyncio.sleep(1)  # keep going; fetch() already logs its own failures
 
 
 # ----- settings -----
@@ -228,6 +252,15 @@ class Issuer:
     store: KeyStore
     fetcher: KeyFetcher | None = None
     jwks_url: str | None = None
+
+
+def _scheme(url: object) -> str:
+    try:
+        parts = urllib.parse.urlsplit(url) if isinstance(url, str) else None
+        _ = parts.port if parts else None
+    except ValueError:
+        return ""  # not a well-formed address: refused below with a plain sentence
+    return parts.scheme if parts and parts.hostname else ""
 
 
 def issuer_problems(entry: object, address_problem: Callable[[str], str | None]) -> list[str]:
@@ -246,7 +279,7 @@ def issuer_problems(entry: object, address_problem: Callable[[str], str | None])
     if "allow_plain_http" in entry and not isinstance(entry["allow_plain_http"], bool):
         problems.append(f"{where}: allow_plain_http must be true or false.")
     issuer = entry.get("issuer")
-    scheme = urllib.parse.urlsplit(issuer).scheme if isinstance(issuer, str) else ""
+    scheme = _scheme(issuer)
     if scheme != "https" and not (scheme == "http" and plain_http):
         problems.append(f"{where}: issuer must be an https address (http only with allow_plain_http: true).")
     if not isinstance(entry.get("audience"), str) or not entry["audience"]:
@@ -258,7 +291,7 @@ def issuer_problems(entry: object, address_problem: Callable[[str], str | None])
         problems.append(f"{where}: jwks_file must be a path.")
     if has_url:
         url = entry["jwks_url"]
-        url_scheme = urllib.parse.urlsplit(url).scheme if isinstance(url, str) else ""
+        url_scheme = _scheme(url)
         if url_scheme != "https" and not (url_scheme == "http" and plain_http):
             problems.append(f"{where}: jwks_url must be an https address (http only with allow_plain_http: true).")
         elif isinstance(url, str):
@@ -272,6 +305,8 @@ def issuer_problems(entry: object, address_problem: Callable[[str], str | None])
     required = entry.get("required_claims", {})
     if not isinstance(required, Mapping) or not all(isinstance(k, str) for k in required):
         problems.append(f"{where}: required_claims must map claim names to values.")
+    elif any(v is None for v in required.values()):
+        problems.append(f"{where}: required_claims values may not be empty.")
     lifetime = entry.get("max_token_lifetime_seconds")
     if isinstance(lifetime, bool) or not isinstance(lifetime, int) or not 60 <= lifetime <= 86400:
         problems.append(f"{where}: max_token_lifetime_seconds must be a whole number from 60 to 86400.")
@@ -303,7 +338,8 @@ def settings_problems(settings: object, address_problem: Callable[[str], str | N
     return problems
 
 
-def build_issuers(settings: Mapping, clock: Callable[[], float] = time.monotonic, getter_factory=https_getter) -> dict[str, Issuer]:
+def build_issuers(settings: Mapping, clock: Callable[[], float] = time.monotonic, getter_factory=https_getter,
+                  early_gap: float = EARLY_FETCH_GAP_SECONDS) -> dict[str, Issuer]:
     """Issuers by their exact iss. Settings must have passed settings_problems. Loads JWKS files now."""
     issuers: dict[str, Issuer] = {}
     for entry in settings["issuers"]:
@@ -321,7 +357,7 @@ def build_issuers(settings: Mapping, clock: Callable[[], float] = time.monotonic
             jwks_url=url,
         )
         if url:
-            issuer.fetcher = KeyFetcher(issuer.label, url, store, getter_factory(entry.get("jwks_ca_file")), clock)
+            issuer.fetcher = KeyFetcher(issuer.label, url, store, getter_factory(entry.get("jwks_ca_file")), clock, early_gap)
         else:
             with open(entry["jwks_file"], "rb") as f:
                 store.replace(load_jwks(f.read()), clock())
@@ -363,7 +399,8 @@ class SignIn:
             raise SignInError(401, "Sign in: send a token as 'Authorization: Bearer <token>'.")
         raw = value[7:]
         if hmac.compare_digest(raw, self.master_key):
-            raise SignInError(401, "The master key is not accepted from callers. Sign in with a token from your issuer.")
+            # The caller gets the general sentence, so nobody can use this answer to confirm a guess.
+            raise SignInError(401, "The token is not valid.", log="a caller sent the master key; it is never accepted from callers")
         if len(raw) > MAX_TOKEN_BYTES:
             raise SignInError(401, "The token is larger than 8 KB.")
         token = raw.decode("ascii")
@@ -425,21 +462,20 @@ class SignIn:
         except jwt.InvalidTokenError:
             raise SignInError(401, "The token is not valid.") from None
 
-        iat, exp = claims["iat"], claims["exp"]
-        if not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (iat, exp)):
-            raise SignInError(401, "The token's times must be numbers.")
-        if exp - iat > issuer.max_lifetime:
-            raise SignInError(401, "The token lives longer than this issuer allows.")
-        if iat > self.wall_clock() + LEEWAY_SECONDS:
-            raise SignInError(401, "The token was issued in the future.")
+        iat, exp = claims["iat"], claims["exp"]  # PyJWT has checked both are numbers
         application = claims.get(issuer.application_claim)
-        if not isinstance(application, str) or not application:
+        identity_hint = Identity(issuer.label, application) if isinstance(application, str) and application else None
+        if exp - iat > issuer.max_lifetime:
+            raise SignInError(401, "The token lives longer than this issuer allows.", identity_hint)
+        if iat > self.wall_clock() + LEEWAY_SECONDS:
+            raise SignInError(401, "The token was issued in the future.", identity_hint)
+        if identity_hint is None:
             raise SignInError(401, f"The token lacks the application claim {issuer.application_claim}.")
         for name, expected in issuer.required_claims.items():
-            if claims.get(name) != expected:
-                raise SignInError(401, f"The token's claim {name} does not have the required value.")
+            if name not in claims or type(claims[name]) is not type(expected) or claims[name] != expected:
+                raise SignInError(401, f"The token's claim {name} does not have the required value.", identity_hint)
         if application not in issuer.applications:
-            raise SignInError(403, "This application is not registered with the gateway.")
+            raise SignInError(403, "This application is not registered with the gateway.", identity_hint)
         return Identity(issuer.label, application)
 
     def fetchers(self) -> list[KeyFetcher]:

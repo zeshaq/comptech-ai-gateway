@@ -492,3 +492,27 @@ def test_signin_key_address_judged_like_model_addresses(tmp_path: Path):
     entry["jwks_url"] = "https://keys.example.com/jwks"
     path = write_signin(tmp_path, [entry], {})
     assert has(guard.check_signin_file(str(path)), "not on the local network")
+
+
+@pytest.mark.parametrize("value", ["0", "3601", "x", "1.5", ""])
+def test_early_fetch_setting_bounds(value):
+    assert has(guard.check_environment(good_env(COMPTECH_GW_SIGNIN_EARLY_FETCH_SECONDS=value)), "COMPTECH_GW_SIGNIN_EARLY_FETCH_SECONDS")
+
+
+def test_early_fetch_setting_accepted():
+    assert guard.check_environment(good_env(COMPTECH_GW_SIGNIN_EARLY_FETCH_SECONDS="1")) == []
+
+
+def test_ca_file_must_hold_a_certificate(tmp_path: Path):
+    bad_ca = tmp_path / "ca.pem"
+    bad_ca.write_text("not a certificate")
+    entry = issuer_entry("platform-a", "https://idp.svc/r", "x")
+    entry.pop("jwks_file")
+    entry.update(jwks_url="https://idp.svc/jwks", jwks_ca_file=str(bad_ca))
+    path = write_signin(tmp_path / "s", [entry], {})
+    assert has(guard.check_signin_file(str(path), lambda host: ["10.0.0.5"]), "no usable certificate")
+
+
+def test_settings_file_beside_the_real_hook_gets_the_right_advice():
+    real_dir = Path(guard.__file__).resolve().parents[2]  # the folder holding gateway/
+    assert has(guard.check_hook_not_shadowed(str(real_dir / "config.yaml")), "Move the settings file")

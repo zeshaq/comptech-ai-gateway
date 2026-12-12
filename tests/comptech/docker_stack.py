@@ -154,7 +154,8 @@ class Stack:
         self.command = command or []
         self.witness = witness
         self.expect_ready = expect_ready
-        self.signin_dir = make_signin_dir(signin_mode)
+        self.signin_mode = signin_mode
+        self.signin_dir: Path | None = None  # made when the stack starts, removed when it closes
         self.user = user
         self.config = config
         self.extra_env = extra_env or {}
@@ -180,6 +181,7 @@ class Stack:
         self.close()
 
     def _start(self) -> None:
+        self.signin_dir = make_signin_dir(self.signin_mode)
         self.networks.append(create_internal_network(f"{self.prefix}-net"))
         self.stub = self._run(
             "stub",
@@ -247,7 +249,8 @@ class Stack:
             result = docker("network", "rm", net, check=False)
             if result.returncode != 0 and "not found" not in result.stderr:
                 failures.append(f"network {net}: {result.stderr.strip()}")
-        shutil.rmtree(self.signin_dir, ignore_errors=True)
+        if self.signin_dir is not None:
+            shutil.rmtree(self.signin_dir, ignore_errors=True)
         if failures:
             raise RuntimeError("clean-up left things behind: " + "; ".join(failures))
 

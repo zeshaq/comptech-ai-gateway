@@ -70,9 +70,16 @@ assert BODY_KINDS.keys() <= COMPTECH_EXACT_PATHS
 
 
 class _Refusal(Exception):
-    def __init__(self, status: int, message: str) -> None:
+    def __init__(self, status: int, message: str, identity=None) -> None:
         self.status = status
         self.message = message
+        self.identity = identity
+
+
+def _log_refusal(status: int, reason: str, identity) -> None:
+    """One line per refusal: the status, the reason, and who, once known. Never any token text."""
+    who = f" caller={identity.name}" if identity is not None else ""
+    print(f"comptech-gateway: refused ({status}){who}: {reason}", file=sys.stderr, flush=True)
 
 
 def _header(scope: Scope, name: bytes) -> str | None:
@@ -183,6 +190,8 @@ class RequestFilter:
         try:
             identity, body = await self._check(scope, receive)
         except _Refusal as refusal:
+            if refusal.identity is not None and refusal.status not in (401, 403):  # sign-in refusals log themselves
+                _log_refusal(refusal.status, refusal.message, refusal.identity)
             await _send_refusal(send, refusal)
             return
         headers = [(k, v) for k, v in scope.get("headers", []) if k in ALLOWED_HEADERS and k != b"content-length"]
@@ -204,6 +213,13 @@ class RequestFilter:
         if scope.get("query_string"):
             raise _Refusal(400, "Query strings are not accepted by this gateway.")
         identity = None if path in PROBE_PATHS else self._sign_in(scope)
+        try:
+            return await self._check_request(scope, receive, path, method, identity)
+        except _Refusal as refusal:
+            refusal.identity = identity
+            raise
+
+    async def _check_request(self, scope: Scope, receive: Receive, path: str, method: str, identity):
         if path in GET_PATHS:
             if method != "GET":
                 raise _Refusal(405, "Method Not Allowed")
@@ -231,9 +247,8 @@ class RequestFilter:
         try:
             return self.signin.check(sent)
         except SignInError as e:
-            reason = e.message
-            print(f"comptech-signin: refused ({e.status}) {reason}", file=sys.stderr, flush=True)
-            raise _Refusal(e.status, reason) from None
+            _log_refusal(e.status, e.log, e.identity)
+            raise _Refusal(e.status, e.message) from None
 
     async def _read_body(self, receive: Receive) -> bytes:
         chunks: list[bytes] = []

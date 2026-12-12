@@ -130,3 +130,21 @@ Changes from the plan:
 - **Point 6 (the identity in LiteLLM's record of the call):** the identity reaches LiteLLM (the hook is tested in the image, and calls succeed through it), but LiteLLM's record of the call can only be seen once step 4 adds the record keeper. The check moves to step 4.
 - Two `Authorization` headers are refused by the sign-in check itself; the image tests cannot send two (urllib joins them), so this is a unit test.
 
+### Fable review at `xhigh` (12 December 2026) and what was done
+
+The review found no token that is wrongly accepted and no way to reach LiteLLM with an identity that was not earned. What it found, and what was done:
+
+| # | Finding | Fix |
+|---|---|---|
+| 1 | A stock Keycloak key set was refused: Keycloak publishes an encryption key (`use: enc`) beside its signing key. | Keys that are not for signing are skipped (private parts are still refused in any key); a Keycloak-shaped test. Key sets without `alg` (for example Microsoft Entra ID) stay refused; the README says so. |
+| 2 | The key-fetch rules were mostly untested: the image test never triggered a fetch; the refresh loop and the getter had no tests. | The early-fetch gap is a setting (`COMPTECH_GW_SIGNIN_EARLY_FETCH_SECONDS`); the image test waits for the early fetch to start, checks a valid call is answered while it hangs, then waits for the logged failure. Unit tests for the loop (early, timer, errors) and the getter against a real local server (size cap, no redirects, timeout, bad certificate file). |
+| 3 | A blank required claim matched a missing claim; `true` equalled `1`. | Empty values are refused in the settings; a required claim must be present, of the same type and equal. |
+| 4 | Nothing watched the key-refresh task. | Errors inside a round no longer end it; if a task ever ends, the gateway stops serving (503), so the platform restarts it. |
+| 5 | The refusal log named nobody; refusals after sign-in were not logged; no test for token text in logs. | Refusals are logged with the caller once the signature has passed; later refusals too; a test that no token text reaches the log. |
+| 6 | Wrong advice when the settings file is in `/app`. | The guard says to move the settings file. |
+| 7 | Bad addresses and a bad certificate file gave tracebacks. | Plain sentences, checked by the guard. |
+| 8 | The master-key refusal confirmed a guess. | The caller gets the same sentence as any bad token; only the log says why. |
+| nits | First key fetch ran before other start-up checks; compressed key sets; tasks not awaited; the test folder made too early; stale lines in `feature-licences.md`; ID tokens. | Fetch only when start-up is otherwise sound; `accept-encoding: identity`; tasks awaited at shutdown; the folder made when a stack starts; lines corrected; README suggests `typ: Bearer`. |
+
+Tests: 655 pass.
+

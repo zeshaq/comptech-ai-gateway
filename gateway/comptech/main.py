@@ -44,13 +44,23 @@ guard.enforce()
 
 MODEL_NAMES: Final = guard.model_names(guard.load_settings(os.environ["CONFIG_FILE_PATH"])[0])
 SIGNIN: Final = SignIn(
-    build_issuers(load_settings_file(os.environ[guard.SIGNIN_FILE_ENV])),
+    build_issuers(
+        load_settings_file(os.environ[guard.SIGNIN_FILE_ENV]),
+        early_gap=float(os.environ.get(guard.EARLY_FETCH_ENV, "60")),
+    ),
     master_key=os.environ[guard.MASTER_KEY_ENV],
 )
 
 
 def route_paths(app: Starlette) -> list[str]:
     return sorted({getattr(r, "path", "?") for r in app.router.routes})
+
+
+def _refresher_ended(task: asyncio.Task) -> None:
+    """A key-refresh task must run for the life of the gateway. If one ever ends, stop serving:
+    the probes answer 503, so the container platform restarts the gateway."""
+    app.ready = False
+    print(f"comptech-gateway: the key refresh task {task.get_name()} ended; serving stopped.", flush=True)
 
 
 _inner_lifespan: Final = litellm_app.router.lifespan_context
@@ -66,14 +76,14 @@ async def _comptech_lifespan(
 
         app_.router.routes = [r for r in app_.router.routes if is_allowed(getattr(r, "path", ""))]
         problems = after_start_up_problems(proxy_server, os.environ, MODEL_NAMES, litellm)
-        # Keys from issuers' addresses: the first fetch must work, then they refresh in the background.
-        for fetcher in SIGNIN.fetchers():
-            if not await fetcher.fetch():
-                problems.append(f"The keys of the issuer {fetcher.label!r} could not be fetched from its address.")
-        refreshers = [asyncio.create_task(f.run()) for f in SIGNIN.fetchers()]
         loop_reason = loop_problem(asyncio.get_running_loop())
         if loop_reason:
             problems.append(loop_reason)
+        # Keys from issuers' addresses: the first fetch must work, then they refresh in the background.
+        if not problems:
+            for fetcher in SIGNIN.fetchers():
+                if not await fetcher.fetch():
+                    problems.append(f"The keys of the issuer {fetcher.label!r} could not be fetched from its address.")
         if problems:
             guard.stop(problems)
         print(
@@ -81,12 +91,17 @@ async def _comptech_lifespan(
             flush=True,
         )
         print("comptech-gateway: callbacks=" + json.dumps(sorted(callback_classes(litellm))), flush=True)
+        refreshers = [asyncio.create_task(f.run(), name=f"keys-{f.label}") for f in SIGNIN.fetchers()]
+        for task in refreshers:
+            task.add_done_callback(_refresher_ended)
         app.ready = True
         try:
             yield state if state is not None else {}
         finally:
             for task in refreshers:
+                task.remove_done_callback(_refresher_ended)
                 task.cancel()
+            await asyncio.gather(*refreshers, return_exceptions=True)
 
 
 litellm_app.router.lifespan_context = _comptech_lifespan

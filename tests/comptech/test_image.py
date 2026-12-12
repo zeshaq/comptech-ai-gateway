@@ -281,7 +281,14 @@ def test_no_token_or_bad_token_refused(stack):
             assert answer["status"] == status, (path, answer)
             assert ("auth_error" if status == 401 else "permission_error") in answer["body"]
     master = stack.probe_many([stack.gateway_request("POST", "/v1/chat/completions", CHAT, token=stack.master_key)])[0]
-    assert "master key is not accepted" in master["body"]
+    assert "The token is not valid." in master["body"]  # the same sentence as any bad token
+    assert "a caller sent the master key" in stack.logs()  # only the log says why
+    # Refusals are logged with the caller once the signature has passed, and never with token text.
+    logs = stack.logs()
+    assert "refused (403) caller=platform-a/not-registered" in logs
+    for token in tokens:
+        if len(token) > 20:
+            assert token not in logs and token.split(".")[-1] not in logs
 
 
 def test_sign_in_end_to_end(stack):
@@ -482,17 +489,28 @@ def test_connection_check_refuses_outside_addresses_in_image():
 
 
 def test_keys_from_the_issuer_address():
-    """Keys fetched from a local address at start-up; a hung key server does not delay a valid call."""
-    with Stack(IMAGE, signin_mode="url") as s:
+    """Keys fetched from a local address at start-up; an unknown key starts an early fetch; while that
+    fetch hangs, a valid call is still answered at once; the hung fetch then fails and is logged."""
+    from tests.comptech.docker_stack import wait_for
+
+    failed = "key fetch for platform-a failed"
+    with Stack(IMAGE, signin_mode="url", extra_env={"COMPTECH_GW_SIGNIN_EARLY_FETCH_SECONDS": "1"}) as s:
         assert s.stub_counts().get("/jwks", 0) >= 1  # fetched at start-up
         assert s.gateway_call("POST", "/v1/chat/completions", CHAT)["status"] == 200
         s.stub_control("hang-jwks")
-        s.gateway_call("POST", "/v1/chat/completions", CHAT, token=s.token(kid="key-new"))  # schedules an early fetch
-        started = time.monotonic()
+        before = s.stub_counts().get("/jwks", 0)
+
+        def early_fetch_started() -> bool:
+            s.gateway_call("POST", "/v1/chat/completions", CHAT, token=s.token(kid="key-new"))  # unknown key
+            return s.stub_counts().get("/jwks", 0) > before
+
+        wait_for(early_fetch_started, 30, "an early key fetch")
         answer = s.gateway_call("POST", "/v1/chat/completions", CHAT)
         assert answer["status"] == 200, answer
-        assert time.monotonic() - started < 3, "a valid call waited for the hung key server"
+        assert failed not in s.logs(), "the valid call was answered only after the hung fetch gave up"
+        wait_for(lambda: failed in s.logs(), 30, "the hung key fetch to time out")
         s.stub_control("serve-jwks")
+        assert s.gateway_call("POST", "/v1/chat/completions", CHAT)["status"] == 200  # last good keys still work
 
 
 def test_public_key_address_stops_start_up(tmp_path):

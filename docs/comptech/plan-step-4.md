@@ -1,106 +1,128 @@
 # Plan: step 4, a record of every call
 
-Written on 12 December 2026, after step 3 was finished (`77b476cd62`). Status: **draft; the recommended choices are taken under the owner's standing rule; to be reviewed by Fable, then built.**
+Written on 12 December 2026, after step 3 was finished (`77b476cd62`). Revised the same day after a Fable review (high effort). Status: **approved under the owner's standing rule to take the recommended choices; being built.**
 
-The contract is `datamesh-integration.md`, section "4. A record of every call". Step 4 also carries out two things left by earlier steps: step 3's events (limit refusals, calls with no count), and step 2's last check (the application's name in LiteLLM's own record of the call).
+The contract is `datamesh-integration.md`, section "4. A record of every call". Step 4 also carries out step 3's events (limit refusals, calls with no count) and step 2's last check (the application's name in LiteLLM's own record of the call).
 
 Words used here:
 
-- **Record keeper:** where records go. When joined, DataMesh's API, which writes them to its audit trail; standalone, a log file.
-- **Fingerprint:** a keyed hash (HMAC-SHA256) of the prompt or the answer, made with a secret key held apart from the records. The same text always gives the same fingerprint, so it can be matched later, but the text cannot be read back from it.
-- **Write-ahead record:** a short record written before a call is forwarded, so that no call can run unrecorded.
+- **Record keeper (keeper):** where entries go. When joined, DataMesh's API, which writes them to its audit trail; standalone, a file.
+- **Entry:** one JSON object sent to a keeper: a call record, a refusal record, an event, or a start or stop note.
+- **Fingerprint:** a keyed hash (HMAC-SHA256) of text, made with a secret key held apart from the records. The same text always gives the same fingerprint, so it can be matched later; the text cannot be read back.
+- **POST, 2xx, bearer token:** an HTTP request that sends data; an answer code from 200 to 299, meaning "done"; a secret sent in the `Authorization` header to prove who is sending.
 
 ## The approach (recommended, taken)
 
-**Each platform has its own record keeper.** Records and events of DataMesh's callers go only to DataMesh's keeper, and digidoc's only to digidoc's. The keeper is set per issuer in the sign-in file, beside the issuer's applications.
+**Each platform (issuer) has its own keeper, queue and gate.** Entries about DataMesh's callers go only to DataMesh's keeper, and digidoc's only to digidoc's. A keeper outage affects only that platform's callers. Nothing about records ever fails the health probes, so the container platform does not restart the gateway (and lose waiting entries) because a keeper is down.
 
-**Two records per call, both required:**
+**Every entry has a unique id:** `<start-up id>-<number>`, where the start-up id is random for each gateway start and the number counts per keeper. The HTTP keeper also gets it as an `Idempotency-Key` header: the keeper must store an id once, even if it arrives twice. Call numbers inside one keeper never reveal another platform's volume.
 
-1. **Before the call (write-ahead):** written by the request filter, after sign-in, limits and the body check, just before the call is handed to LiteLLM: the call's number, the time, the application, the model, its kind, and the prompt's fingerprint. If it cannot be written, the call is refused with 503 and a plain sentence (the default), unless the issuer's settings say `on_keeper_failure: allow`, a recorded choice.
-2. **After the call (final):** written when the call closes (at most 30 seconds after it ends, step 3's close): the outcome (answered, refused by the model, failed, timed out, caller left), the HTTP status, token counts (prompt, answer, total) and cost when known (from LiteLLM's record of the call), how long it took, the answer's fingerprint, and whether LiteLLM's own record named the same application (step 2's last check).
+**A start note opens each keeper.** At start-up the gateway writes a `gateway_started` entry to every keeper, holding the start-up id, the gateway's version, and the platform's settings that matter (`on_keeper_failure`, which applications keep text). If any keeper cannot take it, start-up stops. It also explains write-ahead records left without a final record by a crash.
 
-**Refusals are recorded too.** A call refused after sign-in (limits, body rules) gets one record with outcome `refused` and the reason's category. A call refused at sign-in has no trustworthy identity; it stays a log line (step 2) and is not sent to any platform's keeper.
+**Two records per model call:**
 
-**Events** from step 3 go to the same keeper as records, as their own entries (`"entry": "event"`), through `emit_event()`, re-pointed per issuer.
+1. **Write-ahead,** by the request filter after sign-in, limits and the body check, just before the call goes to LiteLLM: the id, the time, the application, the model, its kind, the prompt's fingerprint. The call waits until the keeper has it (flushed to disk, or a 2xx answer). If the keeper cannot take it:
+   - with `on_keeper_failure: refuse` (the default), the call gets 503 and a plain sentence, the limiter gives back the call's request, minute and day, and a final record `refused (keeper unavailable)` is queued in case the write-ahead was in fact stored;
+   - with `allow`, a recorded choice, the call runs, and an event says so.
+2. **Final,** once the call has ended and LiteLLM has reported, or 30 seconds after the end if no report comes: outcome, HTTP status, token counts, cost if known, how long it took, the answer's fingerprint, and whether LiteLLM's own record named the same application (`true`, `false`, or `null` with no report; `false` also raises an event).
 
-**If the final record cannot be written:** it is kept in memory and retried every few seconds. If records wait for more than 60 seconds, or more than 1,000 are waiting, the gateway stops serving (503, with the reason) until restarted: a gateway that cannot keep its record must not keep answering. Waiting records are written out at shutdown if possible.
+**At shutdown,** the gateway stops taking calls, writes a final record for every open call (outcome `gateway_stopped`), then writes out waiting entries for up to 10 seconds, and writes a `gateway_stopped` note.
 
-**Fingerprints, not text, by default.** The prompt's fingerprint is taken over the body's model-facing content (the `messages`, `prompt` or `input`, in a fixed JSON form); the answer's over the answer text LiteLLM assembled (also for streams). Each issuer has its own key, from an environment setting it names (`COMPTECH_GW_RECORD_KEY_<LABEL>`, at least 32 characters, never the master key). Records name the key by a short label, so keys can be rotated.
+**The queue and gate, per platform:** entries the keeper could not take wait in memory and are retried every few seconds. While any entry has waited more than 60 seconds, or more than 1,000 entries or 50 MB wait, that platform's calls are refused with 503 ("this platform's record keeper cannot be reached"); retries continue and calls resume by themselves once the queue drains. Under `allow`, the oldest waiting entries are dropped past those limits instead, with a count logged and written once the keeper is back.
 
-**Keeping text** is a setting per application (`keep_text: true` under the issuer's `application_settings`), off by default. When on, the record holds the prompt and answer text as well as their fingerprints.
+**Refusals and events** go through the same queue. A call refused after sign-in (limits, body rules) is recorded with outcome `refused` and the reason's category; refusal records are folded like step 3's events (the first of a burst at once, then a count). A call refused at sign-in has no trustworthy identity: it stays a log line and goes to no keeper.
 
-**The model's kind** is `own` for every model today: the guard allows only local model servers. Step 5 makes the kind a setting per model.
+**Outcomes:**
+
+| Outcome | When |
+|---|---|
+| `answered` | 2xx status and LiteLLM reported success |
+| `stream_failed` | 2xx status, but LiteLLM reported a failure (a stream that broke midway) |
+| `caller_left` | the caller disconnected before the answer was complete (seen by the filter) |
+| `timed_out` | 408 |
+| `model_refused` | another 4xx from LiteLLM or the model |
+| `model_failed` | 5xx |
+| `refused` | refused by the gateway after sign-in (limits, body, keeper) |
+| `gateway_stopped` | the gateway shut down during the call |
+| `unknown` | none of the above (for example no status and no report) |
+
+**Fingerprints (version 1):**
+
+- Key: for each application and field, a key derived from the platform's secret: `HMAC-SHA256(platform key, "comptech-fp-v1|" + application + "|" + field)`. One application's fingerprints cannot be tested against another's, even by someone with access to both records.
+- Input: `"comptech-fp-v1\0" + field + "\0"` followed by the canonical JSON of the content: keys sorted, separators `,` and `:`, `ensure_ascii` on (so any odd character becomes an escape and never breaks encoding).
+- Prompt content: for chat, `messages` plus `tools`, `tool_choice` and `response_format` when present; for completions, `prompt` and `suffix`; for embeddings, `input`. Settings such as `temperature`, `max_tokens` or `user` are left out. Text given as a plain string and as text parts fingerprints differently.
+- Answer content: the list of choices LiteLLM assembled (for chat, each choice's `content` and `tool_calls`; for completions, each choice's `text`), so `n` above 1 is covered. Embeddings have no answer fingerprint, and vectors are never kept.
+- Records carry `fingerprint_key_id` from the settings (`key_id`), so keys can be rotated.
+- A small offline tool, `python -m gateway.comptech.fingerprint`, computes a fingerprint from a body, the application, the field and a key, so a bank can match text later.
+
+**Keeping text** is a setting per application (`keep_text: true`), off by default. When on, the record also holds the prompt and answer content.
+
+**What never reaches a record:** records are built from a closed list of keys. Never copied: tokens, keys, headers, LiteLLM's error strings, model addresses, the caller's address or user agent. The model's kind is `own` for every model today (only local model servers are allowed); step 5 makes it a setting.
+
+**Cost** is LiteLLM's `kwargs["response_cost"]` when it is a number; otherwise `null` (LiteLLM's record turns an unknown cost into 0.0).
+
+**LiteLLM settings that would blind the record** are checked after start-up: `litellm.turn_off_message_logging` must be off; "no-log" calls cannot happen (the body rules refuse the field).
 
 **Two kinds of keeper:**
 
-- **File:** one JSON line per entry, appended to a file the issuer names (on a mounted `comptech-gw-` volume), written with `os.write` on a file opened for appending and flushed to disk (`fsync`) before the write counts as done. The guard checks the folder exists and can be written at start-up.
-- **HTTP:** one POST per entry, JSON, to an address on the local network (judged like model addresses, and by the connection check), with a bearer token from an environment setting the issuer names, a 5-second timeout and no redirects. Success is a 2xx answer. DataMesh's milestone 20 points this at DataMesh's API; until then it is tested against the stub.
+- **File:** one JSON line per entry, appended. A writer runs off the event loop and flushes to disk (`fsync`) once per batch; a write-ahead record counts as written only after its batch is flushed. The file is opened for appending, created with mode 0600, never through a symbolic link, regular files only, and reopened if it was moved away (rotation). The image creates `/records`, owned by the gateway's user and writable by group 0, for a mounted volume.
+- **HTTP:** one POST per entry, JSON, to an `https` address on the local network (or `http` with `allow_plain_http: true`, as for sign-in), with a `ca_file` for a bank's own certificate authority, a bearer token from an environment setting, a total time limit of 5 seconds, one pooled connection, no redirects, no query string. Only 2xx counts; any other answer (including 400 or 401) keeps the entry waiting and is logged.
 
 ## Settings
 
-In the sign-in file, per issuer:
+Per issuer in the sign-in file:
 
 ```yaml
     record:
-      file: /records/platform-a.jsonl          # or: url: http://records.platform-a.svc/v1/records
-      # token_env: COMPTECH_GW_RECORD_TOKEN_PLATFORM_A   (url only)
-      key_env: COMPTECH_GW_RECORD_KEY_PLATFORM_A        # the fingerprint key
-      on_keeper_failure: refuse                 # or allow (a recorded choice)
+      file: /records/platform-a.jsonl            # or url: https://records.platform-a.svc/v1/entries
+      # ca_file, allow_plain_http, token_env      (url only; token_env required with url)
+      key_env: COMPTECH_GW_RECORD_KEY_PLATFORM_A  # the fingerprint secret
+      key_id: k1
+      on_keeper_failure: refuse                   # or allow (a recorded choice)
     application_settings:
       report-writer: {keep_text: false}
 ```
 
-Guard rules: `record` required (no platform without a record); exactly one of `file` or `url`; `token_env` only with `url`, and required with it; `key_env` names a `COMPTECH_GW_` setting that is set, at least 32 characters, and not the master key; `on_keeper_failure` `refuse` or `allow`; `application_settings` only for registered applications, only `keep_text`, true or false.
-
-## What a record looks like
-
-```json
-{"entry": "call", "phase": "final", "call": 1834, "caller": "platform-a/report-writer",
- "model": "local-model", "model_kind": "own", "started": "2026-12-12T10:15:03Z", "duration_ms": 812,
- "outcome": "answered", "status": 200, "prompt_tokens": 210, "completion_tokens": 64, "total_tokens": 274,
- "cost": null, "prompt_fingerprint": "hmac-sha256:k1:3f9a…", "answer_fingerprint": "hmac-sha256:k1:a07c…",
- "litellm_named_caller": true}
-```
-
-No token, key, header or address text is ever in a record; text only when `keep_text` is on.
+Guard rules: `record` required; exactly one of `file` or `url`; `file` under `/records`; `token_env` with `url` only; `key_env` a set `COMPTECH_GW_` setting, at least 32 characters, not the master key; files, URLs, tokens and keys all different between platforms; `key_id` short text; `on_keeper_failure` `refuse` or `allow`; `application_settings` only registered applications, only `keep_text`, true or false.
 
 ## "Done when" points
 
-1. **Every model call has a write-ahead record and a final record** with the contract's fields, in its platform's keeper only.
-2. **No call runs unrecorded:** when the keeper cannot take the write-ahead record, the call is refused (503) by default; with `allow`, it runs and an event says so. When final records cannot be written for 60 seconds, the gateway stops serving.
-3. **Fingerprints, not text:** by default no prompt or answer text is in any record; fingerprints match for the same text and differ for different text or keys; `keep_text` adds text for that application only.
-4. **Refusals after sign-in and step 3's events reach the keeper.**
-5. **Step 2's last check:** the final record says whether LiteLLM's own record named the same application, and a test shows it does.
-6. **Both keepers work:** file (appended, flushed) and HTTP (to the stub, with its token, refused when the keeper answers non-2xx or is down).
-7. **Written down and reviewed:** README, BRANDING.md, this plan's results; a Fable review at `xhigh`.
+1. **Every model call has a write-ahead and a final record** with the contract's fields, in its platform's keeper only, with unique ids.
+2. **No call runs unrecorded:** a keeper that cannot take the write-ahead refuses the call (503) by default and gives back its limits; with `allow` the call runs and an event says so; waiting finals gate that platform only and recover by themselves; the probes never fail for records.
+3. **Fingerprints, not text:** no prompt, answer or secret text in any record or log by default; fingerprints match for the same text, differ for different text, application, field or key; the offline tool reproduces them; `keep_text` adds text for that application only.
+4. **Refusals after sign-in and events reach the keeper,** folded.
+5. **Step 2's last check:** the final record says whether LiteLLM named the same application.
+6. **Both keepers work,** including retries stored once, rotation, and a crash leaving an explained orphan.
+7. **Start, shutdown and outcomes** behave as in the tables above.
+8. **Written down and reviewed:** README, BRANDING.md, this plan's results; a Fable review at `xhigh`.
 
 ## Tests
 
 | Point | Test |
 |---|---|
-| 1 | Image: a chat call, a stream, a completion and an embedding each give two records in the file keeper with all fields; a second issuer's keeper gets none of them. |
-| 2 | Image: a keeper file in a folder made read-only (or an HTTP keeper that answers 500) refuses the call with 503; with `allow` the call runs and an event is written; unit: the waiting queue's 60-second and 1,000-record limits stop serving (injected clock). |
-| 3 | Unit: fingerprints (same text, different text, different key, fixed JSON form). Image: records hold no prompt or answer text by default; with `keep_text` on for one application, only its records hold text. |
-| 4 | Image: a limit refusal gives a `refused` record and an event entry in the keeper. |
+| 1 | Image: chat, stream, completion and embedding calls each give two records with all fields in the file keeper; the other platform's keeper gets none (both directions). |
+| 2 | Image: a read-only keeper folder or an HTTP keeper answering 500 refuses calls with 503 and gives back limits; the other platform keeps working; the probes stay 200; with `allow` the call runs with an event. Unit: gate limits (60 seconds, 1,000 entries, 50 MB) with an injected clock, and recovery. |
+| 3 | Unit: fingerprint definition, per-application keys, the offline tool. Image: canary strings in the prompt, answer, `user` field, token and a model error body appear in no keeper entry and no log line; with `keep_text` on, only that application's records hold text. |
+| 4 | Image: a limit refusal flood gives one refusal record and a folded count. |
 | 5 | Image: `litellm_named_caller` is true. |
-| 6 | Unit: file keeper append and flush; HTTP keeper (status, timeout, no redirects, token). Image: the HTTP keeper against the stub. |
+| 6 | Unit: file keeper (append, batch flush, rotation, 0600, no symbolic link); HTTP keeper (2xx only, time limit, no redirects, token, idempotency key). Image: the HTTP keeper against the stub, a retried entry stored once; a killed gateway leaves a write-ahead explained by the next start note. |
+| 7 | Unit: the outcome table. Image: a caller leaving a stream gives `caller_left`; a shutdown gives `gateway_stopped` finals. |
 
 ## Tasks
 
-1. Unit tests first (`tests/comptech/test_records.py`).
-2. `gateway/comptech/records.py`: keepers (file, HTTP), fingerprints, the call ledger (write-ahead, final, refusals), the waiting queue.
-3. Connect: the request filter writes the write-ahead record and the refusal records; the usage recorder adds counts, cost, the answer's fingerprint and LiteLLM's caller name to the ledger; step 3's close writes the final record; `emit_event()` routes per issuer.
-4. Guard rules for `record` and `application_settings`; the guard approves the keeper's host for lookup.
+1. Unit tests first (`tests/comptech/test_records.py`, `test_fingerprint.py`).
+2. `gateway/comptech/records.py` (keepers, queue, gate, entries, outcomes) and `fingerprint.py` (definition and offline tool).
+3. Connect: the filter writes write-ahead and refusal records and notices callers leaving; the usage recorder adds counts, cost, the answer's fingerprint and LiteLLM's caller name; the limiter gains a cancel; finals at report or close; events routed per issuer; start and stop notes.
+4. Guard rules; `checks.py` assertions; `/records` in the Dockerfile.
 5. Image tests; README, BRANDING.md.
-6. Fable review at `xhigh`; fix; commit and push.
+6. Fable review at `xhigh`; fix; commit and push (the owner's standing instruction of 12 December 2026; CLAUDE.md still says the owner decides, and the owner can align it).
 
 ## Risks
 
-- **A slow keeper slows every call:** the write-ahead record is written before each call (5-second limit for HTTP). The README says to keep the keeper on the local network.
-- **Disk flushes cost time** with the file keeper; acceptable at this gateway's scale.
-- **LiteLLM's record of the call** may lack the answer for some streams (a caller who left); the final record then says the answer's fingerprint is missing.
-- **Records in memory are lost** if the process is killed hard while the keeper is down; the 60-second limit bounds how many.
+- **A slow keeper slows calls:** the write-ahead is waited for (5 seconds at most). Keep keepers on the local network.
+- **A hard kill loses waiting entries** (at most 60 seconds' worth while a keeper is down); the next start note explains the orphans.
+- **LiteLLM's report is best effort:** a final record without counts says so (`null`), and step 3's estimate stays charged.
 
 ## Not in step 4
 
-The model kinds per model and the model rules (step 5). Sending records anywhere outside the local network.
+Model kinds per model and the model rules (step 5).

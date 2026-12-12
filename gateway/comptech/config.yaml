@@ -1,0 +1,16 @@
+# Default settings for the Comptech gateway image.
+# No hosted model (OpenAI, Anthropic and the rest) is listed: rule 2 in CLAUDE.md.
+# The one model is a local, OpenAI-compatible server (for example vLLM) whose
+# address comes from the environment. Secrets never go in this file.
+model_list:
+  - model_name: local-model
+    litellm_params:
+      model: hosted_vllm/local-model
+      api_base: os.environ/COMPTECH_GW_MODEL_API_BASE
+      api_key: os.environ/COMPTECH_GW_MODEL_API_KEY
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+
+litellm_settings:
+  telemetry: false

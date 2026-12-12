@@ -81,3 +81,23 @@ The MIT notice (LICENSE/NOTICE) stays in the repo; it is not linked from the UI.
 - **Branded 404** (`app/not-found.tsx`): unknown URLs (e.g. `/ui/settings`, which is only a sidebar group, not a
   page) show the Comptech navbar logo (32px), "Page not found", and links to Home / Router Settings instead of the
   bare Next.js 404. Logo only when `COMPTECH_OFFLINE`.
+
+## Comptech data-plane image (`gateway/comptech/`)
+
+New files only; upstream's `gateway/main.py`, `gateway/routes/allowlist.py` and `gateway/Dockerfile` are untouched.
+Plan: `docs/comptech/plan-step-1.md`. Licence findings: `docs/comptech/feature-licences.md`. Tests: `tests/comptech/`.
+
+| File | Change |
+|---|---|
+| `gateway/comptech/__init__.py` | New package |
+| `gateway/comptech/main.py` | Entry point `gateway.comptech.main:app`: guard, then upstream app, Comptech route trim, per-request 404 filter, `premium_user` check |
+| `gateway/comptech/guard.py` | Start-up guard: no licence (even empty), no enterprise modules, strong master key, offline settings on, one checked settings file |
+| `gateway/comptech/allowlist.py` | Exact data-plane paths and the per-request filter |
+| `gateway/comptech/config.yaml` | Default settings, no hosted model |
+| `gateway/comptech/Dockerfile` | Image built without `enterprise/`, pinned base, packages and hashes |
+| `gateway/comptech/Dockerfile.dockerignore` | Build context limited to `gateway/` and `litellm/` |
+| `gateway/comptech/apk-packages.txt` | Pinned Wolfi packages |
+| `gateway/comptech/requirements.txt` | Hashed Python packages from `uv.lock`, without `litellm-enterprise` |
+| `gateway/comptech/make_requirements.py` | Makes `requirements.txt` |
+| `gateway/comptech/check-reproducible.sh` | Two no-cache builds compared |
+| `gateway/comptech/README.md` | How to build, run and test |

@@ -1,0 +1,12 @@
+# Start from "nothing" and let in only what the image needs.
+# enterprise/, .env files and every other secret stay out of the build context.
+*
+!gateway/
+!litellm/
+litellm/proxy/enterprise
+litellm/proxy/_experimental/out
+gateway/Dockerfile
+**/__pycache__
+**/*.pyc
+**/.env
+**/.env.*

@@ -1,6 +1,6 @@
 # Plan: step 1, a data-plane-only image
 
-Written on 12 December 2026. Revised the same day after a read-only Fable review. Status: **draft, for the owner's approval. Nothing is built yet.**
+Written on 12 December 2026. Revised the same day after a read-only Fable review. Approved by the owner on 12 December 2026. Status: **built; see "Results" at the end.**
 
 Step 1 of "The order of work" in `CLAUDE.md`: a data-plane-only image from `gateway/main.py`, built without `enterprise/`, offline, with tests that prove both. The contract is in `datamesh-integration.md`, section "1. A data-plane-only image". What we may use is in `feature-licences.md`.
 
@@ -143,3 +143,33 @@ Image tests run only when `COMPTECH_GW_IMAGE` names a built image, as upstream d
 ## Not in step 1
 
 Sign-in (step 2), limits (step 3), the call record (step 4), the model-rules check (step 5), the model server (step 6). The image is shaped so each can be added in `gateway/comptech/` without touching upstream files.
+
+## Results (12 December 2026)
+
+### What task 1 found
+
+| Assumption | Result |
+|---|---|
+| 1. uv skips the enterprise package | Not needed: assumption 2's requirements file was used instead. |
+| 2. No byte of `enterprise/` at build time | **Holds.** `requirements.txt` is made from `uv.lock` without `litellm-enterprise`; the build context holds only `gateway/` and `litellm/`. |
+| 3. The `proxy` extra is enough | **Partly wrong.** LiteLLM imports the `prisma` library (Apache 2.0) in its sign-in error path even with no database; without it, a refused key gave a 500. `prisma` and `nodeenv` were added. No database client is generated and no database is used. |
+| 4. The Rust extension is optional | **Holds.** Left out. |
+| 5. PgBouncer is not needed | **Holds.** Left out. |
+| 6. Wolfi packages can be pinned | **Holds.** All 16 packages Python needs are pinned in `apk-packages.txt`. |
+| 7. Docker can build it | **Holds** (about 90 seconds). But Docker's address pools on this server are used up (76 networks, almost all not ours), so test networks name their own small range inside `10.247.0.0/16`, which nothing else used. |
+| 8. Tests need no new images | **Holds.** The stub, the probe and a logging name server all run in the gateway image. |
+| 9. Unset licence means no premium | **Holds.** The start-up line reads `premium_user=False`. |
+| 10. The screens can be left out | **Holds.** LiteLLM logs two "UI may not work" lines; nothing else. |
+
+### Changes from the plan
+
+- **Outbound check.** The audit hook sees connections but not name lookups, because uvicorn's event loop (uvloop) looks names up in C. So the test network also has a logging name server: Docker answers container names itself and passes every other name to it. The test requires it to receive no question at all.
+- **Wrong key.** With no database, LiteLLM refuses a key that is not the master key with 400 "No connected db.", not 401. It is still refused, and the test checks that. Step 2's own sign-in answers 401.
+- **Route table after the probes.** The gateway process cannot be asked for its route table once `/routes` is gone. Instead: the 404 list is asked twice, and a unit test shows the per-request filter blocks a route added after start-up.
+- **The guard does more than planned.** It also refuses `WORKER_CONFIG`, `LITELLM_CONFIG_BUCKET_NAME`, `SERVER_ROOT_PATH`, an `include` or `environment_variables` section in the settings file, a master key written into the file, telemetry not off, and `allow_requests_on_db_unavailable` (which lets calls through without checking who sent them).
+- **Hash test.** Three files in `enterprise/` are shorter than 64 bytes; one, `from . import *`, is also the whole of the MIT file `litellm/integrations/__init__.py`. Files under 64 bytes are skipped, and the three are named in the test so a new one fails it.
+
+### Task status
+
+Tasks 1 to 6 and 8 are done. Task 7: `check-reproducible.sh` is written but not run; it waits for the owner's word. Task 9: the Fable review. Task 10: the commit.
+

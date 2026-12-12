@@ -67,8 +67,8 @@ def python_in_image(*command: str, user: str | None = None) -> str:
 
 def start_and_expect_refusal(env: dict[str, str | None], extra_args: list[str] | None = None) -> str:
     """Start the gateway with this environment; it must stop with exit code 2 before any network use."""
-    merged = {**GOOD_ENV, "LITELLM_MASTER_KEY": TEST_KEY, **env}
-    args = ["--network", "none", "-e", "PYTHONPATH=/audit:/app", "-v", f"{SUPPORT / 'audit'}:/audit:ro"]
+    merged = {**GOOD_ENV, "LITELLM_MASTER_KEY": TEST_KEY, "COMPTECH_GW_EGRESS_LOG": "all", **env}
+    args = ["--network", "none"]
     passed = {}
     for name, value in merged.items():
         if value is not None:
@@ -77,17 +77,13 @@ def start_and_expect_refusal(env: dict[str, str | None], extra_args: list[str] |
     result = run_once(IMAGE, args + (extra_args or []), [], env=passed, timeout=120)
     assert result.returncode == 2, result.stdout[-1000:] + result.stderr[-2000:]
     assert "Comptech AI Gateway will not start" in result.stderr
-    assert "comptech-audit: getaddrinfo" not in result.stderr
-    assert "comptech-audit: connect" not in result.stderr
+    assert "comptech-egress:" not in result.stderr  # no connection was even tried
     return result.stderr
 
 
 @pytest.fixture(scope="module")
 def stack():
-    # Python's own event loop, so the audit hook sees every connection. The other
-    # stacks below run on the image's default loop (uvloop); the name-server record
-    # works for both.
-    with Stack(IMAGE, asyncio_loop=True) as s:
+    with Stack(IMAGE) as s:
         yield s
 
 
@@ -161,6 +157,10 @@ def test_premium_is_false(stack):
         ({"COMPTECH_GW_MODEL_API_BASE": "http://api\u3002openai\u3002com/v1"}, "not on the local network"),
         ({"COMPTECH_GW_MODEL_API_BASE": "http://0xA9FEA9FE/v1"}, "not on the local network"),
         ({"COMPTECH_GW_MODEL_API_BASE": "http://metadata.google.internal/v1"}, "not on the local network"),
+        ({"COMPTECH_GW_MODEL_API_BASE": "http://ws:8000/v1"}, "not on the local network"),
+        ({"COMPTECH_GW_MODEL_API_KEY": "os.environ/oidc/google/x"}, "holds a reference"),
+        ({"COMPTECH_GW_MODEL_API_KEY": TEST_KEY}, "would send the master key"),
+        ({"PYTHONPATH": "/evil:/app"}, "PYTHONPATH must be '/app'"),
     ],
 )
 def test_guard_refuses_in_image(env, message):
@@ -242,17 +242,14 @@ def test_route_table_is_the_allowlist(stack):
     assert {"/v1/chat/completions", "/health/readiness"} <= routes
 
 
-def test_no_key_401_and_wrong_key_refused(stack):
-    answers = stack.probe_many(
-        [stack.gateway_request("POST", "/v1/chat/completions", CHAT, token=t) for t in ("", "wrong-" + "x" * 40, "sk-" + "x" * 40)]
-    )
-    assert answers[0]["status"] == 401, answers[0]
-    # With no database, LiteLLM refuses a key that is not the master key with
-    # 400 "No connected db." (litellm/proxy/auth/user_api_key_auth.py, the
-    # prisma_client-is-None check). Step 2's own sign-in answers 401 instead.
-    for answer in answers[1:]:
-        assert answer["status"] in (400, 401), answer
-        assert STUB_REPLY not in answer["body"]
+def test_no_key_or_wrong_key_401(stack):
+    tokens = ("", "wrong-" + "x" * 40, "sk-" + "x" * 40, stack.master_key + "x")
+    for path, body in (("/v1/chat/completions", CHAT), ("/v1/models", None)):
+        method = "POST" if body else "GET"
+        answers = stack.probe_many([stack.gateway_request(method, path, body, token=t) for t in tokens])
+        for answer in answers:
+            assert answer["status"] == 401, (path, answer)
+            assert "auth_error" in answer["body"]
 
 
 def test_every_provider_choice_refused(stack):
@@ -336,20 +333,66 @@ def test_serves_offline(stack):
     assert not any(h.startswith(("x-litellm", "llm_provider")) for h in answer["headers"]), answer["headers"]
 
 
+def test_redirect_not_followed(stack):
+    """A model server that answers 307 must not make the gateway re-send the prompt elsewhere."""
+    body = {**CHAT, "messages": [{"role": "user", "content": "comptech-redirect-please"}]}
+    answer = stack.gateway_call("POST", "/v1/chat/completions", body)
+    assert answer["status"] != 200, answer
+    assert not any("203.0.113.9" in line for line in stack.egress_lines())
+
+
 def test_no_outbound_attempts(stack):
     """Every call above ran on this gateway. Two independent records must show nothing but the stub:
-    the name server the gateway asks for outside names, and a Python audit hook on every connection.
-    The canary lookup at the end proves the name-server record works."""
+    the name server the gateway asks for outside names, and the gateway's own connection check,
+    which logs every connection and datagram (COMPTECH_GW_EGRESS_LOG=all). The canary lookup at
+    the end proves the name-server record works."""
     stack.gateway_call("POST", "/v1/chat/completions", CHAT)
     stack.send_canary()
     assert set(stack.dns_queries()) == {CANARY}  # asked once per address family
-    stub = f"('{stack.stub_ip()}', 8000)"
-    connects = [l.split(" ", 1)[1] for l in stack.audit_lines() if l.startswith("connect ")]
-    assert stub in connects, "the audit hook did not record the call to the stub"
-    # A connection is a tuple (address, port, ...) or a unix socket path; only the stub is allowed.
-    assert [c for c in connects if c.startswith("(") and c != stub] == []
-    lookups = [l for l in stack.audit_lines() if l.startswith("getaddrinfo ")]
-    assert all(l.split(" ")[1] in ("'stub'", repr(stack.stub_ip())) for l in lookups), lookups
+    stub = f"allowed connect '{stack.stub_ip()}' 8000"
+    lines = stack.egress_lines()
+    assert stub in lines, "the connection record did not show the call to the stub"
+    assert [line for line in lines if line != stub] == []
+
+
+def test_connection_check_refuses_outside_addresses_in_image():
+    code = (
+        "import json, socket\n"
+        "from gateway.comptech import egress\n"
+        "egress.install()\n"
+        "out = {}\n"
+        "for family, address in [(socket.AF_INET, ('203.0.113.9', 80)), (socket.AF_INET, ('169.254.169.254', 80)),\n"
+        "                        (socket.AF_INET6, ('fd00:ec2::254', 80)), (socket.AF_INET, ('api.openai.com', 443))]:\n"
+        "    s = socket.socket(family, socket.SOCK_STREAM)\n"
+        "    try:\n"
+        "        s.connect(address)\n"
+        "        out[address[0]] = 'connected'\n"
+        "    except PermissionError:\n"
+        "        out[address[0]] = 'refused'\n"
+        "    except OSError as e:\n"
+        "        out[address[0]] = 'other: ' + str(e)\n"
+        "    s.close()\n"
+        "u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+        "try:\n"
+        "    u.sendto(b'x', ('8.8.8.8', 53))\n"
+        "    out['sendto'] = 'sent'\n"
+        "except PermissionError:\n"
+        "    out['sendto'] = 'refused'\n"
+        "print(json.dumps(out))\n"
+    )
+    found = json.loads(python_in_image("-c", code).strip().splitlines()[-1])
+    # Python looks a name up before the audit event, so with no network the name fails there;
+    # if it had resolved, the hook would refuse it as a name. Either way nothing connects.
+    name_result = found.pop("api.openai.com")
+    assert name_result == "refused" or "name resolution" in name_result or "not known" in name_result, name_result
+    assert set(found.values()) == {"refused"}, found
+
+
+def test_other_event_loops_refused():
+    with pytest.raises(RuntimeError) as stopped:
+        with Stack(IMAGE, command=["--host", "0.0.0.0", "--port", "4000", "--loop", "uvloop"]):
+            pass
+    assert "Run it with --loop asyncio" in str(stopped.value)
 
 
 def test_offline_settings_baked():

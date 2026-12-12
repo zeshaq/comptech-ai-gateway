@@ -14,6 +14,7 @@ from starlette.websockets import WebSocketDisconnect
 from gateway.comptech.request_filter import ALLOWED_HEADERS, BODY_KINDS, GET_PATHS, RequestFilter
 
 CHAT = {"model": "local-model", "messages": [{"role": "user", "content": "hi"}]}
+KEYS = frozenset({"test-key"})
 
 
 async def echo(request: Request) -> JSONResponse:
@@ -29,7 +30,7 @@ def make_client(max_body_bytes: int = 10_000) -> tuple[Starlette, TestClient]:
     routes.append(Route("/key/generate", echo, methods=["GET", "POST", "OPTIONS"]))
     inner = Starlette(routes=routes)
     client = TestClient(
-        RequestFilter(inner, model_names=frozenset({"local-model"}), max_body_bytes=max_body_bytes),
+        RequestFilter(inner, model_names=frozenset({"local-model"}), keys=KEYS, max_body_bytes=max_body_bytes),
         headers={"authorization": "Bearer test-key"},
     )
     return inner, client
@@ -98,7 +99,7 @@ def test_only_allowed_headers_reach_the_app():
     _, client = make_client()
     headers = {
         "content-type": "application/json",
-        "authorization": "Bearer x",
+        "authorization": "Bearer test-key",
         "x-litellm-model": "openai/gpt-4o",
         "x-litellm-tags": "a",
         "x-litellm-user-id": "someone",
@@ -109,7 +110,7 @@ def test_only_allowed_headers_reach_the_app():
     }
     seen = client.post("/v1/chat/completions", content=json.dumps(CHAT), headers=headers).json()["headers"]
     assert {k.encode() for k in seen} <= ALLOWED_HEADERS
-    assert seen["authorization"] == "Bearer x"
+    assert seen["authorization"] == "Bearer test-key"
 
 
 @pytest.mark.parametrize(
@@ -202,7 +203,7 @@ def test_lifespan_passes_through():
         yield
         events.append("stop")
 
-    with TestClient(RequestFilter(Starlette(lifespan=lifespan), model_names=frozenset({"local-model"}))):
+    with TestClient(RequestFilter(Starlette(lifespan=lifespan), model_names=frozenset({"local-model"}), keys=KEYS)):
         pass
     assert events == ["start", "stop"]
 
@@ -230,27 +231,58 @@ def test_only_allowed_answer_headers_go_back():
     assert answer.headers["content-type"] == "application/json"
 
 
-def test_model_call_without_a_key_refused_before_the_body_is_read():
-    inner = Starlette(routes=[Route(p, echo, methods=["POST"]) for p in BODY_KINDS])
-    client = TestClient(RequestFilter(inner, model_names=frozenset({"local-model"})))
-    for headers in ({}, {"authorization": "  "}):
-        answer = client.post("/v1/chat/completions", content=b"not even json", headers={"content-type": "application/json", **headers})
-        assert answer.status_code == 401
-        assert answer.json()["error"]["type"] == "auth_error"
+@pytest.mark.parametrize("authorization", [None, "  ", "x", "Bearer wrong", "Bearer test-keyx", "test-key", "bearer test-key"])
+@pytest.mark.parametrize(("method", "path"), [("POST", "/v1/chat/completions"), ("GET", "/v1/models")])
+def test_missing_or_wrong_key_refused_before_the_body_is_read(authorization, method, path):
+    """The body is never read: receive() fails the test if it is called."""
+    import asyncio
+
+    async def must_not_receive():
+        raise AssertionError("the body was read before the key was checked")
+
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+
+    headers = [(b"content-type", b"application/json")]
+    if authorization is not None:
+        headers.append((b"authorization", authorization.encode()))
+    scope = {"type": "http", "method": method, "path": path, "query_string": b"", "headers": headers}
+    app = RequestFilter(Starlette(), model_names=frozenset({"local-model"}), keys=KEYS)
+    asyncio.run(app(scope, must_not_receive, send))
+    assert sent[0]["status"] == 401
+    assert json.loads(sent[1]["body"])["error"]["type"] == "auth_error"
 
 
-def test_nesting_beyond_the_limit_refused():
+def test_probes_need_no_key():
+    inner, _ = make_client()
+    client = TestClient(RequestFilter(inner, model_names=frozenset({"local-model"}), keys=KEYS))
+    assert client.get("/health/readiness").status_code == 200
+    assert client.get("/v1/models").status_code == 401
+
+
+def _tool_body(levels: int) -> dict:
+    """A chat body nested exactly `levels` deep: body > tools > tool > function > parameters > ..."""
+    deep: dict = {}
+    for _ in range(levels - 5):
+        deep = {"x": deep}
+    return {**CHAT, "tools": [{"type": "function", "function": {"name": "f", "parameters": deep}}]}
+
+
+@pytest.mark.parametrize(("levels", "status"), [(32, 200), (33, 400)])
+def test_nesting_limit_edge(levels, status):
+    from gateway.comptech.request_filter import MAX_NESTING, _nesting_depth
+
+    assert MAX_NESTING == 32
+    body = _tool_body(levels)
+    assert _nesting_depth(body) == levels
     _, client = make_client(max_body_bytes=1_000_000)
-    deep: dict = {"type": "object"}
-    for _ in range(40):
-        deep = {"type": "object", "properties": {"x": deep}}
-    body = {**CHAT, "tools": [{"type": "function", "function": {"name": "f", "parameters": deep}}]}
     answer = client.post("/v1/chat/completions", content=json.dumps(body), headers={"content-type": "application/json"})
-    assert answer.status_code == 400
-    assert "nested" in answer.json()["error"]["message"]
+    assert answer.status_code == status, answer.text
 
 
-@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
+@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity", "1e999", "-1e999"])
 def test_non_json_numbers_refused(constant):
     _, client = make_client()
     body = '{"model": "local-model", "messages": [{"role": "user", "content": "hi"}], "temperature": %s}' % constant

@@ -4,7 +4,7 @@ This folder builds the Comptech AI Gateway as a container image that:
 
 - answers **model calls only** (chat, completions, embeddings, the model list, and the health probes);
 - holds **no code from `enterprise/`** (BerriAI's commercial licence) and has LiteLLM's paid ("premium") features off;
-- is built to run **offline**: it is meant to reach nothing but the model server it is given. The guard refuses settings known to open a route out, and the tests check every lookup and connection a test run makes. The network the gateway runs on is still the hard guarantee: give it no route out.
+- runs **offline**: its own connection check refuses every connection outside the private address ranges, and the guard refuses settings known to open a route out. The tests check every lookup and connection a test run makes. The network the gateway runs on stays the outer guarantee: give it no route out. The image runs uvicorn with `--loop asyncio`, because uvloop opens connections out of the check's sight; the gateway refuses to start on any other event loop.
 
 The plan and its "done when" points are in `docs/comptech/plan-step-1.md`. What we may use from LiteLLM is in `docs/comptech/feature-licences.md`.
 
@@ -12,7 +12,8 @@ The plan and its "done when" points are in `docs/comptech/plan-step-1.md`. What 
 
 | File | What it is |
 |---|---|
-| `main.py` | The entry point. Runs the guard, loads upstream's `gateway/main.py`, runs the guard again, trims routes, checks once more after start-up, and puts the request filter in front. |
+| `main.py` | The entry point. Installs the connection check, runs the guard, loads upstream's `gateway/main.py`, runs the guard again, trims routes, checks once more after start-up (including that uvicorn runs on Python's own event loop), and puts the request filter in front. |
+| `egress.py` | The connection check: every connection and datagram the process makes is judged by its address. Anything outside the private ranges, a cloud metadata address, or a name instead of an address is refused, whatever caused it (a redirect, a public name, a DNS change). httpx redirects are turned off. `COMPTECH_GW_EGRESS_LOG=all` logs allowed connections too. |
 | `guard.py` | Checks run before LiteLLM loads and again after. The gateway refuses to start if a LiteLLM licence is offered in any way, enterprise code can be found, the master key is missing or weak, an offline setting is not exactly `true`, `LITELLM_MODE` is not `PRODUCTION`, a `.env` file is present, the environment holds a name outside its allow-list (known names and `COMPTECH_GW_*`), the settings file holds anything outside its allow-list or reads the environment other than as `os.environ/COMPTECH_GW_...`, or a model is not a local model server (`hosted_vllm/`) at a local address. |
 | `allowlist.py` | The exact paths the gateway answers. |
 | `request_filter.py` | The outermost layer, at every request: allowed paths and methods only, no websockets or query strings, a short list of request and answer headers, and for model calls a JSON body checked by `body_rules.py`. LiteLLM gets a fresh copy of what was checked. |
@@ -48,7 +49,7 @@ docker run --rm --name comptech-gw-manual -p 127.0.0.1:4000:4000 \
   comptech-gw:<tag>
 ```
 
-Any other environment setting stops the gateway: only the names the image sets, `LITELLM_MASTER_KEY` and `COMPTECH_GW_*` are allowed. On Kubernetes, set `enableServiceLinks: false`, or the service variables it adds will stop the gateway. `.env` here is a file on the host that Docker reads; it is never copied into the image, and the guard refuses to start if one is found inside. It must set `LITELLM_MASTER_KEY` to a random secret of at least 32 characters. To use other settings, mount a file ending in `.yaml` and set `CONFIG_FILE_PATH`; the guard checks it. `COMPTECH_GW_MAX_BODY_BYTES` sets the largest request body (10 MB by default).
+Any other environment setting stops the gateway: only the names the image sets (with their image values for `PATH`, `HOME`, `SSL_CERT_FILE` and `PYTHONPATH`), `LITELLM_MASTER_KEY` and `COMPTECH_GW_*` are allowed. `COMPTECH_GW_*` values must not be references such as `os.environ/...` or `oidc/...`, and the model's key must not be the master key. The model server's host name must resolve, at start-up, to private addresses only, so start the model server first. On Kubernetes, set `enableServiceLinks: false`, or the service variables it adds will stop the gateway. `.env` here is a file on the host that Docker reads; it is never copied into the image, and the guard refuses to start if one is found inside. It must set `LITELLM_MASTER_KEY` to a random secret of at least 32 characters. To use other settings, mount a file ending in `.yaml` and set `CONFIG_FILE_PATH`; the guard checks it. `COMPTECH_GW_MAX_BODY_BYTES` sets the largest request body (10 MB by default).
 
 ## Test
 

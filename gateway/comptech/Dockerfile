@@ -65,4 +65,5 @@ WORKDIR /app
 USER 65532:65532
 EXPOSE 4000/tcp
 ENTRYPOINT ["/app/.venv/bin/python", "-m", "uvicorn", "gateway.comptech.main:app"]
-CMD ["--host", "0.0.0.0", "--port", "4000"]
+# Python's own event loop: uvloop opens connections out of sight of the connection check (egress.py).
+CMD ["--host", "0.0.0.0", "--port", "4000", "--loop", "asyncio"]

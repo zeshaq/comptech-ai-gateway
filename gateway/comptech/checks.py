@@ -8,11 +8,60 @@ from collections.abc import Mapping
 
 from gateway.comptech import guard
 
+# What a clean start-up holds, seen on 12 December 2026. A change after an upstream
+# merge stops the gateway until someone looks at the new callback and adds it here.
+ALLOWED_CALLBACK_CLASSES: frozenset[str] = frozenset(
+    {
+        "litellm._service_logger.ServiceLogging",
+        "litellm.proxy.hooks.cache_control_check._PROXY_CacheControlCheck",
+        "litellm.proxy.hooks.litellm_skills.main.SkillsInjectionHook",
+        "litellm.proxy.hooks.max_budget_per_session_limiter._PROXY_MaxBudgetPerSessionHandler",
+        "litellm.proxy.hooks.max_iterations_limiter._PROXY_MaxIterationsHandler",
+        "litellm.proxy.hooks.model_max_budget_limiter._PROXY_VirtualKeyModelMaxBudgetLimiter",
+        "litellm.proxy.hooks.parallel_request_limiter_v3._PROXY_MaxParallelRequestsHandler_v3",
+        "litellm.proxy.hooks.prompt_cache_prediction.PromptCacheObserver",
+        "litellm.proxy.hooks.responses_id_security.ResponsesIDSecurity",
+        "litellm.proxy.hooks.sensitive_data_routing._PROXY_SensitiveDataRoutingHandler",
+        "litellm.router.Router.async_deployment_callback_on_failure",
+        "litellm.router.Router.deployment_callback_on_failure",
+        "litellm.router.Router.deployment_callback_on_success",
+        "litellm.router.Router.sync_deployment_callback_on_success",
+    }
+)
+# general_settings as LiteLLM holds them after loading ours (it adds some of its own).
+ALLOWED_LOADED_GENERAL_SETTINGS: frozenset[str] = frozenset({"master_key"})
+
 
 CALLBACK_LISTS = (
     "callbacks", "input_callback", "success_callback", "failure_callback", "service_callback",
     "_async_success_callback", "_async_failure_callback",
 )
+
+
+def callback_classes(litellm_module: object) -> set[str]:
+    """Every callback LiteLLM holds, by its class's full name ("str" for a callback named by text)."""
+    found = set()
+    for name in CALLBACK_LISTS:
+        for c in getattr(litellm_module, name, None) or []:
+            if isinstance(c, str):
+                found.add("str:" + c)
+            elif hasattr(c, "__qualname__") and hasattr(c, "__module__"):  # a function or bound method
+                found.add(f"{c.__module__}.{c.__qualname__}")
+            else:
+                found.add(f"{type(c).__module__}.{type(c).__qualname__}")
+    return found
+
+
+def _api_key_problem(value: object, environ: Mapping[str, str]) -> str | None:
+    if isinstance(value, str) and value.startswith("os.environ/"):
+        value = environ.get(value.removeprefix("os.environ/"), "")
+    if not isinstance(value, str) or not value:
+        return None
+    if value.lower().startswith(("os.environ/", "oidc/")):
+        return "it is another reference, which LiteLLM would resolve again"
+    if value == environ.get(guard.MASTER_KEY_ENV):
+        return "it is the master key, which must never leave the gateway"
+    return None
 
 
 def after_start_up_problems(
@@ -26,16 +75,27 @@ def after_start_up_problems(
     if litellm_module is not None:
         if getattr(litellm_module, "cache", None) is not None:
             problems.append("A response cache is set up. Step 1 runs without one.")
-        named = sorted(
-            {c for name in CALLBACK_LISTS for c in (getattr(litellm_module, name, None) or []) if isinstance(c, str)}
-        )
-        if named:
-            problems.append(f"Logging callbacks to outside services are set: {', '.join(named)}.")
+        if getattr(litellm_module, "secret_manager_client", None) is not None:
+            problems.append("A secret manager is set up. Step 1 reads secrets from its environment only.")
+        unknown = sorted(callback_classes(litellm_module) - ALLOWED_CALLBACK_CLASSES)
+        if unknown:
+            problems.append(f"Callbacks beyond the clean start-up set are present: {', '.join(unknown)}.")
     if getattr(proxy_server, "premium_user", None) is not False:
         problems.append("LiteLLM's paid features are on.")
     if getattr(proxy_server, "user_config_file_path", None) != environ.get("CONFIG_FILE_PATH"):
         problems.append("LiteLLM did not load the settings file the guard checked.")
+    if getattr(proxy_server, "open_telemetry_logger", None) is not None:
+        problems.append("OpenTelemetry export is set up. Step 1 sends nothing out.")
+    logging_obj = getattr(proxy_server, "proxy_logging_obj", None)
+    if logging_obj is not None and getattr(logging_obj, "alerting", None):
+        problems.append("Alerting to outside services is set up.")
+    general = getattr(proxy_server, "general_settings", None) or {}
+    extra_general = sorted(set(general) - ALLOWED_LOADED_GENERAL_SETTINGS)
+    if extra_general:
+        problems.append(f"LiteLLM loaded general settings beyond the allow-list: {', '.join(extra_general)}.")
     router = getattr(proxy_server, "llm_router", None)
+    if getattr(getattr(router, "cache", None), "redis_cache", None) is not None:
+        problems.append("The router has a Redis cache. Step 1 runs without one.")
     deployments = getattr(router, "model_list", None) or []
     if not deployments:
         problems.append("No model was loaded from the settings file.")
@@ -50,6 +110,9 @@ def after_start_up_problems(
             problems.append(f"The model {name!r} has an address that is not on the local network after loading: {reason}.")
         if not str(params.get("model", "")).startswith(guard.LOCAL_PROVIDERS):
             problems.append(f"The model {name!r} does not use a model server on our own machines after loading.")
+        key_problem = _api_key_problem(params.get("api_key"), environ)
+        if key_problem:
+            problems.append(f"The model {name!r} has an api_key that cannot be used: {key_problem}.")
     if deployments and loaded != set(expected_models):
         problems.append("LiteLLM loaded different models from the ones the guard checked.")
     return problems

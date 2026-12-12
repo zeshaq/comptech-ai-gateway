@@ -4,7 +4,9 @@ Run with:
     uvicorn gateway.comptech.main:app --host 0.0.0.0 --port 4000
 
 Order matters:
-1. The guard runs first, before LiteLLM is imported (see guard.py).
+0. The connection check (egress.py) is installed before anything else, so every
+   connection from here on is judged by its address.
+1. The guard runs next, before LiteLLM is imported (see guard.py).
 2. ``gateway.main`` (upstream) builds the app and trims its routes at start-up.
    The guard runs again right after that import.
 3. Our own start-up step trims again to the Comptech allow-list, then checks
@@ -14,13 +16,18 @@ Order matters:
    body fields and values are checked at every request, before LiteLLM sees them.
 """
 
+import asyncio
 import json
 import os
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
 from typing import Final
 
-from gateway.comptech import guard
+from gateway.comptech import egress
+
+egress.install()
+
+from gateway.comptech import guard  # noqa: E402
 
 guard.enforce()
 
@@ -28,7 +35,7 @@ from starlette.applications import Starlette  # noqa: E402
 from starlette.types import Lifespan  # noqa: E402
 
 from gateway.comptech.allowlist import is_allowed  # noqa: E402
-from gateway.comptech.checks import after_start_up_problems  # noqa: E402
+from gateway.comptech.checks import after_start_up_problems, callback_classes  # noqa: E402
 from gateway.comptech.request_filter import RequestFilter  # noqa: E402
 from gateway.main import app as litellm_app  # noqa: E402
 
@@ -54,15 +61,22 @@ async def _comptech_lifespan(
 
         app_.router.routes = [r for r in app_.router.routes if is_allowed(getattr(r, "path", ""))]
         problems = after_start_up_problems(proxy_server, os.environ, MODEL_NAMES, litellm)
+        loop = asyncio.get_running_loop()
+        if type(loop).__module__.split(".")[0] != "asyncio":
+            problems.append(
+                f"uvicorn runs on {type(loop).__module__}. Run it with --loop asyncio: other event loops open "
+                "connections out of sight of the connection check."
+            )
         if problems:
             guard.stop(problems)
         print(
             f"comptech-gateway: premium_user={proxy_server.premium_user!r} routes=" + json.dumps(route_paths(app_)),
             flush=True,
         )
+        print("comptech-gateway: callbacks=" + json.dumps(sorted(callback_classes(litellm))), flush=True)
         yield state if state is not None else {}
 
 
 litellm_app.router.lifespan_context = _comptech_lifespan
 
-app: Final = RequestFilter(litellm_app, model_names=MODEL_NAMES)
+app: Final = RequestFilter(litellm_app, model_names=MODEL_NAMES, keys=frozenset({os.environ[guard.MASTER_KEY_ENV]}))

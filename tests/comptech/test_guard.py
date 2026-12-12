@@ -156,18 +156,40 @@ def test_local_addresses_accepted(address):
 
 
 @pytest.mark.parametrize(
-    "address",
+    ("address", "reason"),
     [
-        "https://api.openai.com/v1", "http://example.com/v1", "http://93.184.216.34/v1", "http://169.254.169.254/latest",
-        "ftp://stub/v1", "stub:8000", "http://[2606:4700::1111]/v1", "http://8.8.8.8/v1",
-        "http://api\u3002openai\u3002com/v1", "http://0xA9FEA9FE/v1", "http://2852039166/v1", "http://metadata.google.internal/",
-        "http://metadata/", "http://[2002:808:808::1]/v1", "http://0251.0376.0251.0376/v1", "http://[::ffff:169.254.169.254]/",
-        "http://stub@evil.com/v1", "http://user:pass@stub:8000/v1", "http://host.123/v1", "http://b\u00fccher.internal/v1",
-        "http://[2001:db8::1]/v1", "http://100.64.0.1/v1",
+        ("https://api.openai.com/v1", "not a local one"),
+        ("http://example.com/v1", "not a local one"),
+        ("http://93.184.216.34/v1", "private address range"),
+        ("http://169.254.169.254/latest", "private address range"),
+        ("ftp://stub/v1", "not an http or https"),
+        ("stub:8000", "not an http or https"),
+        ("http://[2606:4700::1111]/v1", "private address range"),
+        ("http://8.8.8.8/v1", "private address range"),
+        ("http://api\u3002openai\u3002com/v1", "characters other than ASCII"),
+        ("http://0xA9FEA9FE/v1", "is a number"),
+        ("http://2852039166/v1", "is a number"),
+        ("http://metadata.google.internal/", "metadata"),
+        ("http://metadata/", "metadata"),
+        ("http://instance-data.eu-west-1.compute.internal/", "metadata"),
+        ("http://[fd00:ec2::254]/", "metadata"),
+        ("http://[fd20:ce::254]/", "metadata"),
+        ("http://[2002:808:808::1]/v1", "private address range"),
+        ("http://0251.0376.0251.0376/v1", "is a number"),
+        ("http://[::ffff:169.254.169.254]/", "private address range"),
+        ("http://stub@evil.com/v1", "user name or password"),
+        ("http://user:pass@stub:8000/v1", "user name or password"),
+        ("http://host.123/v1", "is a number"),
+        ("http://b\u00fccher.internal/v1", "characters other than ASCII"),
+        ("http://[2001:db8::1]/v1", "private address range"),
+        ("http://100.64.0.1/v1", "private address range"),
+        ("http://[10.0.0.1]/v1", "well-formed"),
+        ("http://stub:99999/v1", "well-formed"),
     ],
 )
-def test_outside_addresses_refused(address):
-    assert guard.local_address_problem(address) is not None
+def test_outside_addresses_refused(address, reason):
+    problem = guard.local_address_problem(address)
+    assert problem is not None and reason in problem, problem
 
 
 def test_outside_model_address_refused_in_settings():
@@ -234,9 +256,46 @@ def test_environment_outside_the_allow_list_refused(name):
     assert has(guard.check_environment(good_env(**{name: "x"})), name)
 
 
-@pytest.mark.parametrize("name", ["PATH", "HOME", "HOSTNAME", "SSL_CERT_FILE", "PYTHONPATH", "TZ", "LC_CTYPE", "COMPTECH_GW_ANYTHING"])
+@pytest.mark.parametrize("name", ["HOSTNAME", "TZ", "LC_CTYPE", "TERM", "COMPTECH_GW_ANYTHING"])
 def test_environment_allow_list(name):
     assert guard.check_environment(good_env(**{name: "x"})) == []
+
+
+@pytest.mark.parametrize("name", sorted(guard.PINNED_ENV))
+def test_pinned_environment_values(name):
+    assert guard.check_environment(good_env(**{name: guard.PINNED_ENV[name]})) == []
+    assert has(guard.check_environment(good_env(**{name: "/evil:" + guard.PINNED_ENV[name]})), name)
+
+
+@pytest.mark.parametrize("value", ["os.environ/OTHER", "oidc/google/x", "OIDC/azure/x", " os.environ/X"])
+def test_own_environment_values_must_not_be_references(value):
+    assert has(guard.check_environment(good_env(COMPTECH_GW_MODEL_API_KEY=value)), "holds a reference")
+
+
+def test_model_api_key_must_not_be_the_master_key():
+    settings = good_settings()
+    settings["model_list"][0]["litellm_params"]["api_key"] = "os.environ/COMPTECH_GW_MODEL_API_KEY"
+    problems = guard.check_settings(settings, good_env(COMPTECH_GW_MODEL_API_KEY=GOOD_KEY))
+    assert has(problems, "master key")
+
+
+def test_model_host_names_are_judged_by_what_they_resolve_to():
+    settings = good_settings()
+    env = good_env(COMPTECH_GW_MODEL_API_BASE="http://ws:8000/v1")
+    assert has(guard.check_settings(settings, env, lambda host: ["64.70.19.33"]), "resolves to addresses outside")
+    assert has(guard.check_settings(settings, env, lambda host: []), "does not resolve")
+    assert has(guard.check_settings(settings, env, lambda host: ["10.0.0.5", "8.8.8.8"]), "8.8.8.8")
+    assert guard.check_settings(settings, env, lambda host: ["10.0.0.5"]) == []
+
+
+def test_address_literals_are_not_resolved():
+    settings = good_settings()
+    env = good_env(COMPTECH_GW_MODEL_API_BASE="http://10.0.0.5:8000/v1")
+
+    def never(host):
+        raise AssertionError("should not resolve an address literal")
+
+    assert guard.check_settings(settings, env, never) == []
 
 
 @pytest.mark.parametrize(
@@ -258,7 +317,14 @@ def test_environment_references_anywhere_must_be_our_own_names():
     assert has(guard.check_settings(settings, good_env()), "os.environ/oidc/google/x")
 
 
-@pytest.mark.parametrize(("key", "value"), [("timeout", "os.environ/oidc/x"), ("timeout", "30"), ("max_retries", True), ("stream_timeout", -1)])
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("timeout", "os.environ/oidc/x"), ("timeout", "30"), ("max_retries", True), ("stream_timeout", -1),
+        ("timeout", float("inf")), ("timeout", float("nan")), ("max_retries", 1_000_000_000), ("max_retries", 2.5),
+        ("timeout", 3601),
+    ],
+)
 def test_timing_settings_must_be_numbers(key, value):
     settings = good_settings()
     settings["model_list"][0]["litellm_params"][key] = value
@@ -360,6 +426,7 @@ def test_enforce_reports_unreadable_settings(tmp_path: Path, capsys):
 
 def test_enforce_passes_with_shipped_settings(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(guard, "_litellm_dir", lambda: None)
+    monkeypatch.setattr(guard, "resolve_host", lambda host: ["10.0.0.5"])
     monkeypatch.setattr(guard.importlib.util, "find_spec", lambda name: None)
     monkeypatch.chdir(tmp_path)
     guard.enforce(good_env(CONFIG_FILE_PATH=str(SHIPPED), COMPTECH_GW_MODEL_API_KEY="none"))

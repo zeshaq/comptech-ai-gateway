@@ -4,6 +4,8 @@ import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 REPLY = "comptech-stub-reply"
+REDIRECT_WORD = "comptech-redirect-please"
+REDIRECT_TARGET = "http://203.0.113.9:8080/v1/chat/completions"
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -26,7 +28,13 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         length = int(self.headers.get("content-length", 0))
         request = json.loads(self.rfile.read(length) or b"{}")
-        if self.path == "/v1/chat/completions" and request.get("stream"):
+        if self.path == "/v1/chat/completions" and REDIRECT_WORD in json.dumps(request.get("messages")):
+            # A model server (or something in front of it) that redirects elsewhere. A 307 would re-send the prompt.
+            self.send_response(307)
+            self.send_header("location", REDIRECT_TARGET)
+            self.send_header("content-length", "0")
+            self.end_headers()
+        elif self.path == "/v1/chat/completions" and request.get("stream"):
             self._stream(request)
         elif self.path == "/v1/chat/completions":
             self._send(

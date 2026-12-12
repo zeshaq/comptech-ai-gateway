@@ -104,12 +104,11 @@ class Stack:
         user: str | None = None,
         config: Path | None = None,
         extra_env: dict[str, str] | None = None,
-        asyncio_loop: bool = False,
+        command: list[str] | None = None,
     ) -> None:
-        """asyncio_loop=True runs uvicorn on Python's own event loop instead of uvloop, so the
-        audit hook sees every connection (uvloop opens some sockets in C, out of its sight)."""
+        """command: uvicorn arguments in place of the image's CMD."""
         self.image = image
-        self.asyncio_loop = asyncio_loop
+        self.command = command or []
         self.user = user
         self.config = config
         self.extra_env = extra_env or {}
@@ -154,8 +153,7 @@ class Stack:
             "-e", "LITELLM_MASTER_KEY",
             "-e", "COMPTECH_GW_MODEL_API_BASE=http://stub:8000/v1",
             "-e", "COMPTECH_GW_MODEL_API_KEY=none",
-            "-e", "PYTHONPATH=/audit:/app",
-            "-v", f"{SUPPORT / 'audit'}:/audit:ro",
+            "-e", "COMPTECH_GW_EGRESS_LOG=all",
         ]
         if self.user:
             args += ["--user", self.user]
@@ -163,8 +161,7 @@ class Stack:
             args += ["-v", f"{self.config}:/config/config.yaml:ro", "-e", "CONFIG_FILE_PATH=/config/config.yaml"]
         for name, value in self.extra_env.items():
             args += ["-e", f"{name}={value}"]
-        command = ["--host", "0.0.0.0", "--port", "4000"] + (["--loop", "asyncio"] if self.asyncio_loop else [])
-        self.gateway = self._run("gw", args, command, env={"LITELLM_MASTER_KEY": self.master_key})
+        self.gateway = self._run("gw", args, self.command, env={"LITELLM_MASTER_KEY": self.master_key})
         wait_for(self._gateway_ready_or_dead, 240, "the gateway to start")
         if READY_LINE not in self.logs():
             raise RuntimeError("the gateway stopped during start-up:\n" + self.logs()[-4000:])
@@ -250,5 +247,6 @@ class Stack:
         docker("exec", self.gateway, PYTHON, "-c", code, check=False)
         wait_for(lambda: CANARY in self.dns_queries(), 30, "the canary lookup to reach the name-server logger")
 
-    def audit_lines(self) -> list[str]:
-        return [l.split("comptech-audit: ", 1)[1] for l in self.logs().splitlines() if "comptech-audit: " in l]
+    def egress_lines(self) -> list[str]:
+        """The gateway's own connection record (gateway/comptech/egress.py, COMPTECH_GW_EGRESS_LOG=all)."""
+        return [l.split("comptech-egress: ", 1)[1] for l in self.logs().splitlines() if "comptech-egress: " in l]

@@ -33,8 +33,10 @@ docs/comptech/feature-licences.md for the reasons and line numbers.
 
 import importlib.util
 import ipaddress
+import math
 import os
 import re
+import socket
 import sys
 import urllib.parse
 from collections.abc import Callable, Iterator, Mapping
@@ -42,6 +44,8 @@ from pathlib import Path
 from typing import Final
 
 import yaml
+
+from gateway.comptech.egress import address_allowed
 
 MASTER_KEY_ENV: Final = "LITELLM_MASTER_KEY"
 MIN_MASTER_KEY_LENGTH: Final = 32
@@ -91,9 +95,18 @@ ALLOWED_ENV: Final = frozenset(
     }
 )
 OWN_ENV_PREFIX: Final = "COMPTECH_GW_"
+# Allowed names whose value is fixed: another value could load code or certificates from elsewhere.
+PINNED_ENV: Final[Mapping[str, str]] = {
+    "PATH": "/app/.venv/bin:/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/sbin:/bin",
+    "HOME": "/home/nonroot",
+    "SSL_CERT_FILE": "/etc/ssl/certs/ca-certificates.crt",
+    "PYTHONPATH": "/app",
+}
+REFERENCE_PREFIXES: Final = ("os.environ/", "oidc/")
+TIMING_LIMITS: Final[Mapping[str, float]] = {"timeout": 3600, "stream_timeout": 3600, "max_retries": 10}
 # The only form a settings value may use to read the environment.
 ENV_REFERENCE: Final = re.compile(r"os\.environ/(COMPTECH_GW_[A-Z0-9_]+)")
-NUMBER_MODEL_PARAMS: Final = frozenset({"timeout", "stream_timeout", "max_retries"})
+NUMBER_MODEL_PARAMS: Final = frozenset(TIMING_LIMITS)
 
 # The settings file's allow-list. Anything else is refused. Widen it on purpose, with a test.
 ALLOWED_SECTIONS: Final = frozenset({"model_list", "general_settings", "litellm_settings"})
@@ -137,6 +150,12 @@ def check_environment(environ: Mapping[str, str]) -> list[str]:
     for name in REQUIRED_TRUE_ENV:
         if environ.get(name) != "true":
             problems.append(f'{name} must be exactly "true". It is one of the offline settings.')
+    for name, value in PINNED_ENV.items():
+        if name in environ and environ[name] != value:
+            problems.append(f"{name} must be {value!r}, the image's own value, or unset.")
+    for name in sorted(environ):
+        if name.startswith(OWN_ENV_PREFIX) and environ[name].strip().lower().startswith(REFERENCE_PREFIXES):
+            problems.append(f"{name} holds a reference ({environ[name].split('/', 1)[0]}/...). LiteLLM would resolve it again, for example by fetching a cloud token.")
     for name, value in REQUIRED_EXACT_ENV.items():
         if environ.get(name) != value:
             problems.append(f'{name} must be exactly "{value}", so LiteLLM never reads a .env file.')
@@ -154,10 +173,6 @@ def check_environment(environ: Mapping[str, str]) -> list[str]:
     return problems
 
 
-# Named ranges, not ipaddress's is_private (which also counts 6to4, documentation and other ranges).
-LOCAL_NETWORKS: Final = tuple(
-    ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "fc00::/7", "::1/128")
-)
 METADATA_NAMES: Final = frozenset(
     {"metadata", "metadata.google.internal", "metadata.goog", "instance-data", "instance-data.ec2.internal", "metadata.azure.internal"}
 )
@@ -167,12 +182,17 @@ _NUMBER_LIKE: Final = re.compile(r"(0x[0-9a-f]*|[0-9]+)")
 
 def local_address_problem(url: str) -> str | None:
     """None when the address is on the local network; otherwise the reason it is not."""
-    parts = urllib.parse.urlsplit(url)
-    if parts.scheme not in ("http", "https") or not parts.hostname:
+    try:
+        parts = urllib.parse.urlsplit(url)
+        hostname = parts.hostname
+        _ = parts.port
+    except ValueError:
+        return "it is not a well-formed address"
+    if parts.scheme not in ("http", "https") or not hostname:
         return "it is not an http or https address"
     if parts.username is not None or parts.password is not None:
         return "it holds a user name or password"
-    host = parts.hostname.rstrip(".").lower()
+    host = hostname.rstrip(".").lower()
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
@@ -181,9 +201,9 @@ def local_address_problem(url: str) -> str | None:
         mapped = getattr(ip, "ipv4_mapped", None)
         if mapped is not None:
             ip = mapped
-        if any(ip in network for network in LOCAL_NETWORKS):
+        if address_allowed(str(ip)):
             return None
-        return "it is not in a private address range (10/8, 172.16/12, 192.168/16, 127/8, fc00::/7, ::1)"
+        return "it is not in a private address range (10/8, 172.16/12, 192.168/16, 127/8, fc00::/7, ::1), or it is a cloud metadata address"
     if not host.isascii():
         return "its host name has characters other than ASCII letters, digits, hyphens and dots"
     labels = host.split(".")
@@ -191,11 +211,36 @@ def local_address_problem(url: str) -> str | None:
         return "its host name has characters other than ASCII letters, digits, hyphens and dots"
     if _NUMBER_LIKE.fullmatch(labels[-1]) or all(_NUMBER_LIKE.fullmatch(label) for label in labels):
         return "its host name is a number, which can stand for any address"
-    if host in METADATA_NAMES:
+    if host in METADATA_NAMES or any(label in ("metadata", "instance-data") for label in labels):
         return "it is a cloud metadata address, where cloud machines keep their credentials"
     if len(labels) == 1 or host.endswith(LOCAL_SUFFIXES):
         return None
     return "its host name is not a local one (one word, or ending in " + ", ".join(LOCAL_SUFFIXES) + ")"
+
+
+def resolve_host(host: str) -> list[str]:
+    """The addresses a name resolves to now. An empty list when it does not resolve."""
+    try:
+        return sorted({info[4][0] for info in socket.getaddrinfo(host, None)})
+    except OSError:
+        return []
+
+
+def resolved_address_problem(url: str, resolve) -> str | None:
+    """Judge the addresses a model's host name resolves to, not only how the name is spelt."""
+    host = (urllib.parse.urlsplit(url).hostname or "").rstrip(".")
+    try:
+        ipaddress.ip_address(host)
+        return None  # an address literal was judged already
+    except ValueError:
+        pass
+    addresses = resolve(host)
+    if not addresses:
+        return f"its host name {host!r} does not resolve. Start the model server first"
+    outside = [a for a in addresses if not address_allowed(a)]
+    if outside:
+        return f"its host name {host!r} resolves to addresses outside the local network: {', '.join(outside)}"
+    return None
 
 
 def _resolve(value: object, environ: Mapping[str, str]) -> str:
@@ -219,7 +264,7 @@ def model_names(settings: object) -> frozenset[str]:
     return frozenset(m["model_name"] for m in models if isinstance(m, Mapping) and isinstance(m.get("model_name"), str))
 
 
-def check_model(entry: object, environ: Mapping[str, str]) -> list[str]:
+def check_model(entry: object, environ: Mapping[str, str], resolve=None) -> list[str]:
     if not isinstance(entry, Mapping):
         return ["Each entry in model_list must be a mapping."]
     name = entry.get("model_name")
@@ -247,6 +292,8 @@ def check_model(entry: object, environ: Mapping[str, str]) -> list[str]:
         )
     else:
         reason = local_address_problem(address)
+        if reason is None and resolve is not None:
+            reason = resolved_address_problem(address, resolve)
         if reason:
             problems.append(f"The model {label} has an address that is not on the local network: {reason}.")
     api_key = params.get("api_key")
@@ -255,10 +302,23 @@ def check_model(entry: object, environ: Mapping[str, str]) -> list[str]:
             f"The model {label} must take its api_key from the environment as os.environ/{OWN_ENV_PREFIX}NAME, "
             "never from the file and never the master key."
         )
+    key_value = _resolve(api_key, environ) if isinstance(api_key, str) else ""
+    if key_value and key_value == environ.get(MASTER_KEY_ENV):
+        problems.append(f"The model {label} would send the master key to its model server. Give it its own key.")
     for key in sorted(NUMBER_MODEL_PARAMS & set(params)):
         value = params[key]
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
-            problems.append(f"The model {label} setting {key} must be a positive number.")
+        limit = TIMING_LIMITS[key]
+        whole = key == "max_retries"
+        ok = (
+            not isinstance(value, bool)
+            and isinstance(value, int if whole else (int, float))
+            and math.isfinite(value)
+            and (0 <= value if whole else 0 < value)
+            and value <= limit
+        )
+        if not ok:
+            kind = "a whole number from 0" if whole else "a number above 0"
+            problems.append(f"The model {label} setting {key} must be {kind} up to {limit:g}.")
     return problems
 
 
@@ -273,7 +333,7 @@ def _strings(node: object):
             yield from _strings(item)
 
 
-def check_settings(settings: object, environ: Mapping[str, str]) -> list[str]:
+def check_settings(settings: object, environ: Mapping[str, str], resolve=None) -> list[str]:
     """Check the parsed settings file (config.yaml) against the environment it will run with."""
     if not isinstance(settings, Mapping):
         return ["The settings file must be a YAML mapping."]
@@ -310,7 +370,7 @@ def check_settings(settings: object, environ: Mapping[str, str]) -> list[str]:
         problems.append("model_list must list at least one model.")
         models = []
     for entry in models:
-        problems += check_model(entry, environ)
+        problems += check_model(entry, environ, resolve)
     names = [m.get("model_name") for m in models if isinstance(m, Mapping)]
     if len(names) != len(set(map(str, names))):
         problems.append("Each model in model_list needs its own name.")
@@ -370,7 +430,7 @@ def collect_problems(environ: Mapping[str, str]) -> list[str]:
     path = environ.get("CONFIG_FILE_PATH")
     if path:
         settings, read_problems = load_settings(path)
-        problems += read_problems or check_settings(settings, environ)
+        problems += read_problems or check_settings(settings, environ, resolve_host)
     return problems
 
 

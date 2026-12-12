@@ -76,21 +76,55 @@ def litellm_stub(**changes: object) -> SimpleNamespace:
     return SimpleNamespace(**values)
 
 
-def test_clean_litellm_passes():
-    assert checks.after_start_up_problems(proxy(), ENV, MODELS, litellm_stub(callbacks=[object()])) == []
+class FakeHook:
+    def on_success(self) -> None:
+        pass
+
+
+def test_clean_litellm_passes(monkeypatch):
+    monkeypatch.setattr(checks, "ALLOWED_CALLBACK_CLASSES", frozenset({f"{__name__}.FakeHook"}))
+    assert checks.after_start_up_problems(proxy(), ENV, MODELS, litellm_stub(callbacks=[FakeHook()])) == []
+
+
+def test_unknown_callback_objects_refused():
+    problems = checks.after_start_up_problems(proxy(), ENV, MODELS, litellm_stub(success_callback=[FakeHook()]))
+    assert any("FakeHook" in p for p in problems)
+
+
+def test_callback_methods_are_named_precisely():
+    found = checks.callback_classes(litellm_stub(callbacks=[FakeHook().on_success, FakeHook(), "langsmith"]))
+    assert found == {f"{__name__}.FakeHook.on_success", f"{__name__}.FakeHook", "str:langsmith"}
 
 
 @pytest.mark.parametrize(
-    ("proxy_changes", "litellm_changes", "text"),
+    ("changes", "text"),
     [
-        ({"prisma_client": object()}, {}, "database"),
-        ({"redis_usage_cache": object()}, {}, "Redis"),
-        ({}, {"cache": object()}, "cache"),
-        ({}, {"success_callback": ["langsmith"]}, "langsmith"),
-        ({}, {"_async_failure_callback": ["sentry"]}, "sentry"),
-        ({}, {"callbacks": ["datadog"]}, "datadog"),
+        ({"open_telemetry_logger": object()}, "OpenTelemetry"),
+        ({"proxy_logging_obj": SimpleNamespace(alerting=["slack"])}, "Alerting"),
+        ({"general_settings": {"master_key": "x", "store_model_in_db": True}}, "store_model_in_db"),
+        ({"llm_router": SimpleNamespace(model_list=[], cache=SimpleNamespace(redis_cache=object()))}, "Redis cache"),
     ],
 )
-def test_outside_services_after_start_up_refused(proxy_changes, litellm_changes, text):
-    problems = checks.after_start_up_problems(proxy(**proxy_changes), ENV, MODELS, litellm_stub(**litellm_changes))
+def test_other_outside_services_refused(changes, text):
+    assert any(text in p for p in checks.after_start_up_problems(proxy(**changes), ENV, MODELS))
+
+
+def test_secret_manager_refused():
+    problems = checks.after_start_up_problems(proxy(), ENV, MODELS, litellm_stub(secret_manager_client=object()))
+    assert any("secret manager" in p for p in problems)
+
+
+@pytest.mark.parametrize(
+    ("api_key", "env", "text"),
+    [
+        ("os.environ/COMPTECH_GW_K", {"COMPTECH_GW_K": "oidc/google/x"}, "another reference"),
+        ("oidc/env/LITELLM_MASTER_KEY", {}, "another reference"),
+        ("os.environ/COMPTECH_GW_K", {"COMPTECH_GW_K": "the-master-key"}, "master key"),
+        ("the-master-key", {}, "master key"),
+    ],
+)
+def test_loaded_api_keys_checked(api_key, env, text):
+    deployment = {"model_name": "local-model", "litellm_params": {"model": "hosted_vllm/x", "api_base": "http://stub:8000/v1", "api_key": api_key}}
+    environ = {**ENV, "LITELLM_MASTER_KEY": "the-master-key", **env}
+    problems = checks.after_start_up_problems(proxy(llm_router=SimpleNamespace(model_list=[deployment])), environ, MODELS)
     assert any(text in p for p in problems)

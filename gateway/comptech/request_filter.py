@@ -21,7 +21,9 @@ Every request passes through ``RequestFilter`` before LiteLLM sees it:
 A refusal is a plain JSON answer; the request never reaches LiteLLM.
 """
 
+import hmac
 import json
+import math
 import os
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Final
@@ -45,6 +47,8 @@ BODY_KINDS: Final[Mapping[str, str]] = {
     "/embeddings": "embedding",
 }
 GET_PATHS: Final = COMPTECH_EXACT_PATHS - BODY_KINDS.keys()
+# The probes answer without a key, so the container platform can check the gateway is up.
+PROBE_PATHS: Final = frozenset(p for p in GET_PATHS if p.startswith("/health/"))
 
 # The only request headers LiteLLM is shown. Names are lower case, as ASGI gives them.
 ALLOWED_HEADERS: Final = frozenset(
@@ -74,6 +78,13 @@ def _no_constants(name: str) -> object:
     raise ValueError(f"{name} is not valid JSON")
 
 
+def _finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"{text} is too large")
+    return value
+
+
 def _nesting_depth(data: object) -> int:
     """Deepest nesting of lists and objects, counted without recursion."""
     deepest = 0
@@ -91,7 +102,7 @@ def _nesting_depth(data: object) -> int:
 def check_and_copy(path: str, body: bytes, model_names: frozenset[str]) -> bytes:
     """Raise _Refusal unless the body is acceptable; return a fresh JSON copy of what was checked."""
     try:
-        data = json.loads(body, parse_constant=_no_constants)
+        data = json.loads(body, parse_constant=_no_constants, parse_float=_finite_float)
     except (ValueError, UnicodeDecodeError, RecursionError):
         raise _Refusal(400, "The request body must be valid JSON.") from None
     if _nesting_depth(data) > MAX_NESTING:
@@ -100,7 +111,10 @@ def check_and_copy(path: str, body: bytes, model_names: frozenset[str]) -> bytes
         check_body(BODY_KINDS[path], data, model_names)
     except BodyError as e:
         raise _Refusal(400, str(e)) from None
-    return json.dumps(data, allow_nan=False).encode()
+    try:
+        return json.dumps(data, allow_nan=False).encode()
+    except (ValueError, OverflowError):
+        raise _Refusal(400, "The request body holds a number this gateway cannot pass on.") from None
 
 
 async def _send_json(send: Send, status: int, payload: object) -> None:
@@ -130,9 +144,15 @@ async def _send_refusal(send: Send, refusal: _Refusal) -> None:
 
 
 class RequestFilter:
-    def __init__(self, inner: ASGIApp, model_names: frozenset[str], max_body_bytes: int | None = None) -> None:
+    def __init__(
+        self, inner: ASGIApp, model_names: frozenset[str], keys: frozenset[str], max_body_bytes: int | None = None
+    ) -> None:
+        """keys: the bearer tokens accepted. Step 1 accepts only the master key; step 2 replaces this check."""
+        if not keys or any(not k for k in keys):
+            raise ValueError("RequestFilter needs at least one non-empty key")
         self.inner = inner
         self.model_names = model_names
+        self._bearers = tuple(f"Bearer {k}".encode() for k in keys)
         self.max_body_bytes = (
             max_body_bytes
             if max_body_bytes is not None
@@ -166,6 +186,8 @@ class RequestFilter:
             raise _Refusal(404, "Not Found")
         if scope.get("query_string"):
             raise _Refusal(400, "Query strings are not accepted by this gateway.")
+        if path not in PROBE_PATHS:
+            self._check_key(scope)
         if path in GET_PATHS:
             if method != "GET":
                 raise _Refusal(405, "Method Not Allowed")
@@ -174,9 +196,6 @@ class RequestFilter:
             return None
         if method != "POST":
             raise _Refusal(405, "Method Not Allowed")
-        if not (_header(scope, b"authorization") or "").strip():
-            # Refuse before reading or parsing a body nobody has signed for.
-            raise _Refusal(401, "Authentication Error, No api key passed in.")
         content_type = (_header(scope, b"content-type") or "").split(";")[0].strip().lower()
         if content_type != "application/json":
             raise _Refusal(415, "The request body must be sent as application/json.")
@@ -189,6 +208,14 @@ class RequestFilter:
         body = await self._read_body(receive)
         # Parsing a large body takes time; keep it off the event loop that serves other calls.
         return await run_in_threadpool(check_and_copy, path, body, self.model_names)
+
+    def _check_key(self, scope: Scope) -> None:
+        """Refuse before reading or parsing anything a caller has not signed for."""
+        sent = next((v for k, v in scope.get("headers", []) if k == b"authorization"), b"")
+        if not sent.strip():
+            raise _Refusal(401, "Authentication Error, No api key passed in.")
+        if not any(hmac.compare_digest(sent, bearer) for bearer in self._bearers):
+            raise _Refusal(401, "Authentication Error, the key is not valid.")
 
     async def _read_body(self, receive: Receive) -> bytes:
         chunks: list[bytes] = []

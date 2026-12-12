@@ -98,7 +98,7 @@ Image tests run only when `COMPTECH_GW_IMAGE` names a built image, as upstream d
 | 1 | `test_no_enterprise_files`: hash every non-empty file under the repository's `enterprise/` (13 are empty and would match any empty file); hash every file in the image; no hash may match. Also: no path containing `litellm_enterprise`, no `*.dist-info` for it, no `litellm/proxy/enterprise` link, and no text "BerriAI Enterprise license" anywhere in the image. |
 | 1 | `test_enterprise_names_not_importable`: `importlib.util.find_spec` finds none of `litellm_enterprise`, `enterprise`, `litellm.proxy.enterprise` in the image. |
 | 2 | `test_premium_is_false`: in the running gateway, `proxy_server.premium_user` is false (the guard logs it after start-up). |
-| 2 | `test_jwt_sign_in_refused`: with `enable_jwt_auth: true`, a JWT gets 403 and the "enterprise only" message. |
+| 2 | `test_guard_refuses_settings_in_image`: `enable_jwt_auth: true` stops start-up, like every gated feature. (At first this was `test_jwt_sign_in_refused`, which showed a JWT got 403 "enterprise only"; the guard now refuses the setting before LiteLLM starts.) |
 | 2 | `test_guard_*` (unit): the guard refuses each of: `LITELLM_LICENSE` set, `LITELLM_LICENSE` set but empty, either settings-file key, each enterprise name findable, no master key. Plus one image run with `LITELLM_LICENSE=""` that must exit with a plain message before any network use. |
 | 3 | `test_allowlist_unit`: the Comptech filter keeps exactly the listed paths, with no `gateway.main` import side effects (borrowing upstream's technique in `tests/unit/proxy/test_component_allowlists.py`). |
 | 3 | `test_request_filter_unit`: the per-request check answers 404 for a path added to the app *after* start-up. |
@@ -231,5 +231,21 @@ The request filter held: no body field caused an outside lookup or connection. T
 
 The review also noted that CLAUDE.md says "the owner decides when to push", while pushes now follow the owner's standing instruction (12 December 2026) to commit, push and merge without waiting. CLAUDE.md is left as DataMesh's session wrote it; the owner can add the instruction there.
 
-Tests: 424 pass.
+Tests: 424 pass. Pushed as `d5250be5b6`.
+
+### Fourth Fable review at `xhigh` (12 December 2026) and what was done
+
+| # | Finding | Fix |
+|---|---|---|
+| 1 | LiteLLM's httpx clients follow redirects, so a model server answering 307 made the gateway re-send the prompt to a public address. | New `egress.py`: an audit hook installed before anything else refuses every connection and datagram to an address outside the private ranges, to a cloud metadata address, or to a name. It also turns off httpx redirects. The image runs uvicorn with `--loop asyncio` (uvloop connects out of the hook's sight), and the gateway refuses to start on any other loop. Tested with a stub that redirects. |
+| 2 | The value behind `COMPTECH_GW_MODEL_API_KEY` was never checked: `os.environ/oidc/...` fetched a cloud token, and the master key could be sent to the model server. | `COMPTECH_GW_*` values may not be references; the model key may not be the master key; both are checked again on what LiteLLM loaded. |
+| 3 | A name's spelling does not make it local (`ws`, `cm` resolve publicly; AWS and Google metadata addresses sit inside `fc00::/7`). | Model host names are resolved at start-up and judged by their addresses; `egress.py` judges every connection; AWS and Google IPv6 metadata ranges and `instance-data`/`metadata` names are refused. |
+| 4 | The callback check looked only at named callbacks. | The exact set of callback classes in a clean start-up is pinned; anything else stops the gateway. OpenTelemetry, alerting, a secret manager, a router Redis cache and extra loaded general settings are refused too. |
+| 5 | Any non-blank `Authorization` let the body be read and parsed. | The key is compared with the master key (`hmac.compare_digest`) before the body is read; only the health probes need no key. |
+| 6 | `1e999` gave a 500. | Infinite numbers are refused with a 400. |
+| 7 | `PYTHONPATH`, `PATH`, `HOME`, `SSL_CERT_FILE` could point anywhere. | Their values are pinned to the image's own. The tests' old audit hook (which needed `PYTHONPATH`) is replaced by the gateway's own connection log. |
+| 8 | Tests that could pass with the property broken. | The key test uses a `receive` that fails if called; the nesting limit is tested at 32 and 33; address tests assert the reason; the redirect case is tested. |
+| nits | `http://[10.0.0.1]/` crashed the guard; `.inf`, `.nan` and huge retry counts passed; the plan listed a removed test. | A plain sentence instead; timing settings are bounded (up to 3,600 seconds, up to 10 retries); the test table is corrected. |
+
+Tests: 503 pass.
 

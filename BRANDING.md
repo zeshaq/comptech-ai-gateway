@@ -105,7 +105,7 @@ Plan: `docs/comptech/plan-step-1.md`. Licence findings: `docs/comptech/feature-l
 | `gateway/comptech/records.py` | The record of every call: file and HTTP keepers, per-platform queues and gates, the call ledger |
 | `gateway/comptech/fingerprint.py` | Fingerprints of prompts and answers (version 1), and an offline tool to compute them |
 | `gateway/comptech/logs.py` | Log filters: LiteLLM's and uvicorn's lines without prompt text, addresses, query strings or tracebacks |
-| `gateway/comptech/egress.py` | Connection check: an audit hook judging every connection, datagram and name lookup (private addresses and approved model hosts only; reverse lookups refused), and no redirects in httpx, httpx2 or requests |
+| `gateway/comptech/egress.py` | Connection check: an audit hook judging every connection, datagram and name lookup (private addresses and approved model hosts only, then only the endpoints the rules file names; reverse lookups refused), and no redirects in httpx, httpx2 or requests |
 | `gateway/comptech/config.yaml` | Default settings, no hosted model |
 | `gateway/comptech/Dockerfile` | Image built without `enterprise/`, pinned base, packages and hashes |
 | `gateway/comptech/Dockerfile.dockerignore` | Build context limited to `gateway/` and `litellm/`, without upstream's sample settings files |
@@ -115,3 +115,16 @@ Plan: `docs/comptech/plan-step-1.md`. Licence findings: `docs/comptech/feature-l
 | `gateway/comptech/make_requirements.py` | Makes `requirements.txt` |
 | `gateway/comptech/check-reproducible.sh` | Two no-cache builds compared |
 | `gateway/comptech/README.md` | How to build, run and test |
+
+## Comptech model server (`model-server/`, step 6)
+
+New files only, outside `gateway/` so they never enter the gateway image. Plan: `docs/comptech/plan-step-6.md`.
+
+| File | Change |
+|---|---|
+| `model-server/compose.yaml` | The stack: gateway, weights check and vLLM on two internal networks (the models network isolated), fixed addresses, no published port |
+| `model-server/fetch_weights.py` | Downloads exactly the lock file's files, or checks a download; standard library only |
+| `model-server/make_lock.py` | Writes the lock file from Hugging Face's record of one revision; standard library only |
+| `model-server/key_guard.py` | Middleware loaded into vLLM: a key on every route except `GET /health` |
+| `model-server/licences/Apache-2.0.txt`, `MIT.txt` | The standard licence texts a model's licence file is compared with |
+| `model-server/env.example` | The settings `model-server/.env` needs (never committed) |

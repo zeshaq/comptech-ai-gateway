@@ -26,6 +26,13 @@ Limits, by design and checked elsewhere:
   code on the model path does this; it resolves first, through ``getaddrinfo``.
 - Another program started by the gateway would not carry the hook. None is.
 
+Narrowed after start-up reads the rules (step 6): ``restrict_to`` names the only
+hosts and ports the gateway may connect to, which are the model servers and record keepers
+in the rules file, and the key-set addresses of its issuers. After that, every other
+address is refused, even a private one such as the server's own address on a Docker
+network. Loopback stays allowed. For a host given as a name, the addresses that Python's
+own lookup (``socket.getaddrinfo``) returns for that name are allowed with its ports.
+
 ``COMPTECH_GW_EGRESS_LOG=all`` also logs allowed connections (the tests use it).
 """
 
@@ -33,6 +40,8 @@ import ipaddress
 import os
 import socket
 import sys
+import threading
+from collections.abc import Iterable
 from typing import Final
 
 ALLOWED_NETWORKS: Final = tuple(
@@ -44,6 +53,11 @@ LOG_PREFIX: Final = "comptech-egress:"
 
 _installed = False
 _allowed_names: set[str] = set()
+# Set by restrict_to(): the only (address, port) pairs and names the gateway may connect to.
+_narrowed = False
+_allowed_endpoints: set[tuple[str, int]] = set()
+_name_ports: dict[str, frozenset[int]] = {}
+_lock = threading.Lock()
 CONNECT_EVENTS: Final = ("socket.connect", "socket.sendto", "socket.sendmsg")
 LOOKUP_EVENTS: Final = ("socket.getaddrinfo", "socket.gethostbyname")
 REVERSE_LOOKUP_EVENTS: Final = ("socket.gethostbyaddr", "socket.getnameinfo")
@@ -90,9 +104,81 @@ def address_allowed(host: object) -> bool:
     return any(ip in network for network in ALLOWED_NETWORKS)
 
 
-def _refuse(what: str, detail: str) -> None:
+def _address_key(host: object) -> str | None:
+    """One spelling of an address (zone removed, IPv4 mapped into IPv6 written as IPv4); None for a name."""
+    if not isinstance(host, str):
+        return None
+    text = host.strip("[]")
+    text = text.split("%", 1)[0] if ":" in text else text
+    try:
+        ip = ipaddress.ip_address(text)
+    except ValueError:
+        return None
+    mapped = getattr(ip, "ipv4_mapped", None)
+    return str(mapped) if mapped is not None else ip.compressed
+
+
+def endpoint_allowed(host: object, port: object) -> bool:
+    """After restrict_to(): only loopback and the named endpoints. Before it: any local address."""
+    if not address_allowed(host):
+        return False
+    if not _narrowed:
+        return True
+    key = _address_key(host)
+    if key is None:
+        return False
+    if ipaddress.ip_address(key).is_loopback:
+        return True
+    with _lock:
+        return isinstance(port, int) and (key, port) in _allowed_endpoints
+
+
+def restrict_to(endpoints: Iterable[tuple[str, int]]) -> None:
+    """From now on, connect only to these (host, port) pairs, and to loopback. Called once, after the rules
+    file is read; a second call is refused, so nothing later can widen the list."""
+    global _narrowed
+    pairs = [(str(host), int(port)) for host, port in endpoints]
+    with _lock:
+        if _narrowed:
+            raise RuntimeError("The connection check was already narrowed; it cannot be changed again.")
+        names: dict[str, set[int]] = {}
+        for host, port in pairs:
+            key = _address_key(host)
+            if key is not None:
+                _allowed_endpoints.add((key, port))
+            else:
+                names.setdefault(_normal(host), set()).add(port)
+        _name_ports.update({name: frozenset(ports) for name, ports in names.items()})
+        _allowed_names.update(names)
+        _wrap_lookup()
+        _narrowed = True
+
+
+def _wrap_lookup() -> None:
+    """Allow the addresses that Python's own lookup returns for a named endpoint, with that name's ports.
+    asyncio, httpx and aiohttp's default resolver all call socket.getaddrinfo by its module name."""
+    original = socket.getaddrinfo
+    if getattr(original, "_comptech_records_addresses", False):
+        return
+
+    def getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+        answers = original(host, port, family, type, proto, flags)
+        ports = _name_ports.get(_normal(host)) if host is not None else None
+        if ports:
+            with _lock:
+                for answer in answers:
+                    key = _address_key(answer[4][0]) if answer[4] else None
+                    if key is not None and address_allowed(key):
+                        _allowed_endpoints.update((key, p) for p in ports)
+        return answers
+
+    getaddrinfo._comptech_records_addresses = True  # type: ignore[attr-defined]
+    socket.getaddrinfo = getaddrinfo  # type: ignore[assignment]
+
+
+def _refuse(what: str, detail: str, reason: str = "it is not on the local network") -> None:
     print(f"{LOG_PREFIX} refused {what} {detail}", file=sys.stderr, flush=True)
-    raise PermissionError(f"Comptech AI Gateway refuses {what} {detail}: it is not on the local network.")
+    raise PermissionError(f"Comptech AI Gateway refuses {what} {detail}: {reason}.")
 
 
 def _hook(event: str, args: tuple) -> None:
@@ -118,6 +204,8 @@ def _hook(event: str, args: tuple) -> None:
     kind = event.split(".", 1)[1]
     if not address_allowed(host):
         _refuse(kind, f"{host!r} {port!r}")
+    if not endpoint_allowed(host, port):
+        _refuse(kind, f"{host!r} {port!r}", "it is not a model server, record keeper or key-set address in the rules file")
     if os.environ.get("COMPTECH_GW_EGRESS_LOG") == "all":
         print(f"{LOG_PREFIX} allowed {kind} {host!r} {port!r}", file=sys.stderr, flush=True)
 

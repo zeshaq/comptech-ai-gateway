@@ -75,12 +75,14 @@ def new_name(role: str) -> str:
     return f"comptech-gw-test-{uuid.uuid4().hex[:8]}-{role}"
 
 
-def create_internal_network(name: str) -> str:
-    """Create an internal network on a random free /28 inside TEST_SUBNET_POOL; return its ID."""
+def create_internal_network(name: str, isolated: bool = False) -> str:
+    """Create an internal network on a random free /28 inside TEST_SUBNET_POOL; return its ID.
+    isolated: the server itself gets no address on it either (step 6, the models network)."""
     subnets = list(TEST_SUBNET_POOL.subnets(new_prefix=28))
+    options = ["--ipv6=false"] + (["-o", "com.docker.network.bridge.gateway_mode_ipv4=isolated"] if isolated else [])
     last_error = ""
     for subnet in random.sample(subnets, k=min(20, len(subnets))):
-        result = docker("network", "create", "--internal", "--subnet", str(subnet), name, check=False)
+        result = docker("network", "create", "--internal", *options, "--subnet", str(subnet), name, check=False)
         if result.returncode == 0:
             return result.stdout.strip()
         last_error = result.stderr.strip()
@@ -193,6 +195,8 @@ class Stack:
         self.stub = ""
         self.dns = ""
         self.gateway = ""
+        self.caller = ""  # the container that calls the gateway: the stub here, a caller on the front network in step 6
+        self.gateway_url = "http://gateway:4000"
 
     # ----- life cycle -----
     def __enter__(self) -> "Stack":
@@ -226,13 +230,19 @@ class Stack:
             ["/support/dns_logger.py"],
         )
         wait_for(lambda: "dns-logger: ready" in docker("logs", self.dns, check=False).stdout, 60, "the name-server logger")
+        self.caller = self.stub
         wait_for(lambda: self.probe("GET", "http://127.0.0.1:8000/health")["status"] == 200, 60, "the stub model server")
+        self._start_gateway(["--network", self.networks[0], "--network-alias", "gateway", "--dns", self._ip(self.dns)],
+                            "http://stub:8000/v1", {"COMPTECH_GW_MODEL_API_KEY": "none"})
+
+    def _start_gateway(self, network_args: list[str], api_base: str, more_env: Mapping[str, str]) -> None:
+        """Start the gateway on these networks, calling the model at api_base; wait until it serves."""
         args = [
-            "--network-alias", "gateway",
-            "--dns", self._ip(self.dns),
+            *network_args,
+            "--sysctl", "net.ipv4.ip_forward=0",  # the gateway checks that it forwards nothing (step 6)
             "-e", "LITELLM_MASTER_KEY",
-            "-e", "COMPTECH_GW_MODEL_API_BASE=http://stub:8000/v1",
-            "-e", "COMPTECH_GW_MODEL_API_KEY=none",
+            "-e", f"COMPTECH_GW_MODEL_API_BASE={api_base}",
+            "-e", "COMPTECH_GW_MODEL_API_KEY",
             "-e", "COMPTECH_GW_EGRESS_LOG=all",
             "-e", "COMPTECH_GW_SIGNIN_FILE=/signin/signin.yaml",
             "-v", f"{self.signin_dir}:/signin:ro",
@@ -254,7 +264,8 @@ class Stack:
             "LITELLM_MASTER_KEY": self.master_key,
             "COMPTECH_GW_RECORD_KEY_PLATFORM_A": self.record_key,
             "COMPTECH_GW_RECORD_TOKEN_PLATFORM_A": "record-token-" + self.run_id + "x" * 8,
-        })
+            **more_env,
+        }, network_args=[])
         if not self.expect_ready:
             wait_for(lambda: self.gateway_call("GET", "/health/readiness")["status"] != -1, 240, "the gateway to answer")
             return
@@ -263,11 +274,14 @@ class Stack:
             raise RuntimeError("the gateway stopped during start-up:\n" + self.logs()[-4000:])
         wait_for(lambda: self.gateway_call("GET", "/health/readiness")["status"] == 200, 60, "the gateway to answer")
 
-    def _run(self, role: str, args: list[str], command: list[str], env: Mapping[str, str] | None = None) -> str:
-        """Start a container. Its exact name is recorded first, so clean-up finds it even if docker run fails."""
+    def _run(self, role: str, args: list[str], command: list[str], env: Mapping[str, str] | None = None,
+             network_args: list[str] | None = None, image: str | None = None) -> str:
+        """Start a container. Its exact name is recorded first, so clean-up finds it even if docker run fails.
+        network_args: where it is attached (the stack's first network when None; [] when args say)."""
         name = f"{self.prefix}-{role}"
         self.containers.append(name)
-        docker("run", "-d", "--name", name, "--network", self.networks[0], *args, self.image, *command, env=env)
+        network_args = ["--network", self.networks[0]] if network_args is None else network_args
+        docker("run", "-d", "--name", name, *network_args, *args, image or self.image, *command, env=env)
         return name
 
     def _gateway_ready_or_dead(self) -> bool:
@@ -300,15 +314,17 @@ class Stack:
         result = docker("logs", self.gateway, check=False)
         return result.stdout + result.stderr
 
-    def probe_many(self, requests: list[dict]) -> list[dict]:
-        result = docker("exec", "-i", self.stub, PYTHON, "/support/probe.py", stdin=json.dumps(requests), check=False)
+    def probe_many(self, requests: list[dict], via: str | None = None) -> list[dict]:
+        """Send requests from inside a container: the stub unless via names another."""
+        result = docker("exec", "-i", via or self.stub, PYTHON, "/support/probe.py", stdin=json.dumps(requests), check=False)
         if result.returncode != 0:
             return [{"status": -1, "body": result.stderr[-2000:], "headers": {}} for _ in requests]
         return json.loads(result.stdout)
 
-    def probe(self, method: str, url: str, body: object | None = None, token: str = "", headers: dict | None = None) -> dict:
+    def probe(self, method: str, url: str, body: object | None = None, token: str = "", headers: dict | None = None,
+              via: str | None = None) -> dict:
         payload = json.dumps(body) if body is not None else None
-        return self.probe_many([{"method": method, "url": url, "body": payload, "token": token, "headers": headers}])[0]
+        return self.probe_many([{"method": method, "url": url, "body": payload, "token": token, "headers": headers}], via=via)[0]
 
     def token(self, app: str = "report-writer", **kwargs) -> str:
         """A valid token from the stack's own issuer (see tests.comptech.tokens.make_token)."""
@@ -322,7 +338,7 @@ class Stack:
         """One request for probe_many(): a valid application token unless another token is given."""
         return {
             "method": method,
-            "url": f"http://gateway:4000{path}",
+            "url": f"{self.gateway_url}{path}",
             "body": json.dumps(body) if body is not None else None,
             "token": self.token() if token is None else token,
             "headers": headers,
@@ -331,7 +347,7 @@ class Stack:
     def gateway_call(
         self, method: str, path: str, body: object | None = None, token: str | None = None, headers: dict | None = None
     ) -> dict:
-        return self.probe_many([self.gateway_request(method, path, body, token, headers)])[0]
+        return self.probe_many([self.gateway_request(method, path, body, token, headers)], via=self.caller)[0]
 
     @staticmethod
     def _ip(container: str) -> str:
@@ -395,3 +411,156 @@ class Stack:
     def egress_lines(self) -> list[str]:
         """The gateway's own connection record (gateway/comptech/egress.py, COMPTECH_GW_EGRESS_LOG=all)."""
         return [l.split("comptech-egress: ", 1)[1] for l in self.logs().splitlines() if "comptech-egress: " in l]
+
+
+# ----- step 6: two networks, the model server reachable only through the gateway -----
+ROOT = Path(__file__).resolve().parents[2]
+COMPOSE_FILE = ROOT / "model-server" / "compose.yaml"
+IDLE = "import signal\nsignal.pause()\n"  # a container that waits, to run probes in; not a timed wait
+
+
+def network_subnet(network: str) -> ipaddress.IPv4Network:
+    return ipaddress.ip_network(docker("network", "inspect", "-f", "{{range .IPAM.Config}}{{.Subnet}}{{end}}", network).stdout.strip())
+
+
+def vllm_settings() -> dict:
+    """The model service of model-server/compose.yaml, so that the GPU tests run vLLM exactly as the stack does."""
+    import yaml
+
+    return yaml.safe_load(COMPOSE_FILE.read_text())["services"]["model"]
+
+
+class TwoNetworkStack(Stack):
+    """The stack of model-server/compose.yaml, in test form.
+
+    - "front": internal. The gateway and a caller container (``self.caller``) that sends every gateway call.
+    - "models": internal and isolated. The gateway and the model server, nothing else.
+    - The model server (the stub, or vLLM with model="vllm") is on "models" only, at a fixed address
+      (``self.model_ip``) that the gateway's settings and the rules file name. No name server logger.
+    - The key between the gateway and the model server is a random one, passed by name.
+    """
+
+    def __init__(self, image: str, *, model: str = "stub", weights_volume: str = "comptech-gw-weights", **kwargs) -> None:
+        super().__init__(image, **kwargs)
+        self.model = model
+        self.weights_volume = weights_volume
+        self.model_key = secrets.token_urlsafe(32)
+        self.front_net = self.models_net = ""
+        self.model_ip = self.gateway_front_ip = self.gateway_models_ip = ""
+        self.model_container = ""
+
+    def _start(self) -> None:
+        self.networks.append(create_internal_network(f"{self.prefix}-front"))
+        self.networks.append(create_internal_network(f"{self.prefix}-models", isolated=True))
+        self.front_net, self.models_net = self.networks
+        front_hosts, model_hosts = list(network_subnet(self.front_net).hosts()), list(network_subnet(self.models_net).hosts())
+        self.gateway_front_ip, self.gateway_models_ip, self.model_ip = str(front_hosts[9]), str(model_hosts[9]), str(model_hosts[10])
+        self.signin_dir = make_signin_dir(self.signin_mode, limits=self.limits, record_mode=self.record_mode,
+                                          keep_text=self.keep_text, model_host=f"{self.model_ip}:8000", models=self.models,
+                                          issuer_changes=self.issuer_changes)
+        self.records_dir = Path(tempfile.mkdtemp(prefix="comptech-gw-test-records-"))
+        self.records_dir.chmod(0o733)
+        on_models = ["--network", f"name={self.models_net},ip={self.model_ip}"]
+        if self.model == "stub":
+            self.stub = self._run("stub", ["-v", f"{SUPPORT}:/support:ro", "--entrypoint", PYTHON], ["/support/stub_model.py"],
+                                  network_args=on_models)
+            self.model_container = self.stub
+            wait_for(lambda: self.probe("GET", "http://127.0.0.1:8000/health")["status"] == 200, 60, "the stub model server")
+        else:
+            self.model_container = self._start_vllm(on_models)
+        self.caller = self._run("caller", ["-v", f"{SUPPORT}:/support:ro", "--entrypoint", PYTHON], ["-c", IDLE],
+                                network_args=["--network", self.front_net])
+        self.gateway_url = f"http://{self.gateway_front_ip}:4000"
+        self._start_gateway(
+            ["--network", f"name={self.front_net},ip={self.gateway_front_ip}",
+             "--network", f"name={self.models_net},ip={self.gateway_models_ip}"],
+            f"http://{self.model_ip}:8000/v1", {"COMPTECH_GW_MODEL_API_KEY": self.model_key},
+        )
+
+    def _start_vllm(self, network_args: list[str]) -> str:
+        """vLLM with the stack file's image, user, limits, settings and flags; the GPU through CDI."""
+        service = vllm_settings()
+        args = ["--user", service["user"], "--read-only", "--shm-size", service["shm_size"], "--memory", service["mem_limit"],
+                "--cpus", str(service["cpus"]), "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true"]
+        args += [a for tmpfs in service["tmpfs"] for a in ("--tmpfs", tmpfs)]
+        args += [a for device in service["devices"] for a in ("--device", device)]
+        for name, value in service["environment"].items():
+            args += ["-e", "VLLM_API_KEY"] if name == "VLLM_API_KEY" else ["-e", f"{name}={value}"]
+        args += ["-v", f"{self.weights_volume}:/weights:ro", "-v", f"{ROOT / 'model-server' / 'key_guard.py'}:/comptech/key_guard.py:ro"]
+        name = self._run("model", args, service["command"], env={"VLLM_API_KEY": self.model_key}, network_args=network_args,
+                         image=service["image"])
+        return name
+
+    # ----- use -----
+    def connect_from(self, container: str, attempts: list) -> list[str]:
+        """Try connections and lookups from a fresh process inside container (support/connect_probe.py)."""
+        python = "python3" if container == self.model_container and self.model != "stub" else PYTHON
+        script = (SUPPORT / "connect_probe.py").read_text()
+        result = docker("exec", "-i", container, python, "-c", script, stdin=json.dumps(attempts), timeout=120)
+        return json.loads(result.stdout)
+
+    def inspect(self, container: str) -> dict:
+        return json.loads(docker("inspect", container).stdout)[0]
+
+    def network(self, network: str) -> dict:
+        return json.loads(docker("network", "inspect", network).stdout)[0]
+
+    def bridge_address(self, network: str) -> str:
+        """The server's own address on a network: Docker's gateway address for it ("" when isolated)."""
+        return docker("network", "inspect", "-f", "{{range .IPAM.Config}}{{.Gateway}}{{end}}", network).stdout.strip()
+
+
+def server_snapshot() -> dict:
+    """What must not change while the tests run: each datamesh- container's start time, by container ID, and
+    Docker's own start time. Listing and reading only; nothing is changed."""
+    ids = docker("ps", "-aq", "--no-trunc", "--filter", "name=^datamesh-").stdout.split()
+    starts = {}
+    if ids:
+        out = docker("inspect", "-f", "{{.Id}} {{.Name}} {{.State.StartedAt}} {{.RestartCount}}", *ids, check=False).stdout
+        starts = {line.split()[0]: tuple(line.split()[1:]) for line in out.splitlines() if line.strip()}
+    daemon = subprocess.run(["systemctl", "show", "docker", "-p", "ActiveEnterTimestamp"], capture_output=True, text=True).stdout.strip()
+    return {"containers": starts, "docker": daemon}
+
+
+def restarted_since(before: dict) -> list[str]:
+    """datamesh- containers that existed before and after and were started again in between; Docker itself if it
+    restarted. Not counted, because they are DataMesh's own doing: a container its sessions created or removed
+    meanwhile, and one that Docker restarted under its own restart policy after it failed (its restart count
+    went up; one of DataMesh's lab containers does this every minute). A DataMesh session restarting its own
+    container by hand during the run would still be reported here; the message names it, for a person to judge."""
+    after = server_snapshot()
+    changed = []
+    for cid, (name, old, count) in before["containers"].items():
+        if cid in after["containers"]:
+            _, new, new_count = after["containers"][cid]
+            if new != old and int(new_count) == int(count):
+                changed.append(f"{name} started {old} then {new}")
+    if after["docker"] != before["docker"]:
+        changed.append(f"Docker itself: {before['docker']} then {after['docker']}")
+    return changed
+
+
+def leftovers() -> list[str]:
+    """comptech-gw-test- containers and networks still on the server (listing only)."""
+    containers = docker("ps", "-a", "--format", "{{.Names}}", "--filter", "name=^comptech-gw-test-").stdout.split()
+    networks = docker("network", "ls", "--format", "{{.Name}}", "--filter", "name=^comptech-gw-test-").stdout.split()
+    return containers + networks
+
+
+def probe_from(container: str, requests: list[dict], python: str = PYTHON) -> list[dict]:
+    """support/probe.py run inside any container, read from the test's own copy (nothing is mounted)."""
+    script = (SUPPORT / "probe.py").read_text()
+    result = docker("exec", "-i", container, python, "-c", script, stdin=json.dumps(requests), timeout=300)
+    return json.loads(result.stdout)
+
+
+def gpu_ready() -> str | None:
+    """Why the GPU tests cannot run here, or None when they can: the GPU through CDI, the weights volume and the
+    vLLM image must all be present already. The tests never pull an image or download weights."""
+    if "nvidia.com/gpu" not in docker("info", "-f", "{{json .CDISpecDirs}} {{json .DiscoveredDevices}}", check=False).stdout:
+        return "needs the GPU through CDI (NVIDIA's container toolkit; plan-step-6.md, decision 2)"
+    if docker("volume", "inspect", "comptech-gw-weights", check=False).returncode != 0:
+        return "needs the weights volume comptech-gw-weights (plan-step-6.md, decision 1 and task 2)"
+    if docker("image", "inspect", vllm_settings()["image"], check=False).returncode != 0:
+        return "needs the vLLM image, pulled by its fingerprint (plan-step-6.md, task 3)"
+    return None

@@ -8,7 +8,9 @@ Order matters:
    connection from here on is judged by its address.
 1. The guard runs next, before LiteLLM is imported (see guard.py).
 2. ``gateway.main`` (upstream) builds the app and trims its routes at start-up.
-   The guard runs again right after that import.
+   The guard runs again right after that import. Then the settings and rules
+   files are read once and checked again, traffic forwarding must be off, and
+   the connection check is narrowed to the hosts those files name (step 6).
 3. Our own start-up step trims again to the Comptech allow-list, then checks
    what LiteLLM actually loaded (checks.py). It logs the real premium flag and
    the route table.
@@ -88,8 +90,11 @@ guard.enforce()
 _SETTINGS, _read_problems = guard.load_settings(os.environ["CONFIG_FILE_PATH"])
 RULES_FILE, _rules_read_problems = guard.load_signin_file(os.environ[guard.SIGNIN_FILE_ENV])
 _problems = _read_problems + _rules_read_problems or guard.check_loaded(_SETTINGS, RULES_FILE, os.environ)
+_problems += guard.forwarding_problems()
 if _problems:
     guard.stop(_problems)
+# From here on the gateway connects only to the model servers, key sets and record keepers just checked (step 6).
+egress.restrict_to(guard.outgoing_endpoints(_SETTINGS, RULES_FILE, os.environ))
 MODEL_NAMES: Final = guard.model_names(_SETTINGS)
 # Which models each application may call (step 5), worked out once.
 RULES: Final = ModelRules(RULES_FILE)

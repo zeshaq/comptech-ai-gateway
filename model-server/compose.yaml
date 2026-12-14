@@ -1,0 +1,125 @@
+# The Comptech AI Gateway with its model server (docs/comptech/plan-step-6.md).
+#
+# Start it from this folder, after the weights are in the volume comptech-gw-weights (README, "The model
+# server"):   docker compose up -d
+# Every name begins with comptech-gw-. No port is published: callers on this server reach the gateway at
+# its fixed address on the front network, http://10.248.0.10:4000. Secrets come from .env here, never this file.
+name: comptech-gw
+
+x-logging: &logging
+  driver: json-file
+  options: {max-size: 10m, max-file: "3"}
+
+x-hardened: &hardened
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+services:
+  gateway:
+    <<: *hardened
+    image: ${COMPTECH_GW_IMAGE:?set COMPTECH_GW_IMAGE in .env to the gateway image, for example comptech-gw:<commit>}
+    container_name: comptech-gw-gateway
+    restart: unless-stopped
+    sysctls: {net.ipv4.ip_forward: "0"}  # it joins two networks and must pass nothing between them
+    env_file: [.env]  # the master key, the model server's key, each platform's record keys
+    environment:
+      COMPTECH_GW_MODEL_API_BASE: http://10.248.1.20:8000/v1  # the model server's fixed address, never a name
+      COMPTECH_GW_MODEL_API_KEY: ${COMPTECH_GW_MODEL_API_KEY:?set COMPTECH_GW_MODEL_API_KEY in .env (at least 32 characters)}
+      COMPTECH_GW_SIGNIN_FILE: /signin/signin.yaml
+    volumes:
+      - ${COMPTECH_GW_SIGNIN_DIR:?set COMPTECH_GW_SIGNIN_DIR in .env to the folder holding signin.yaml}:/signin:ro
+      - comptech-gw-records:/records
+    networks:
+      front: {ipv4_address: 10.248.0.10}
+      models: {ipv4_address: 10.248.1.10}
+    logging: *logging
+
+  # Before every start of the model server: the weights in the volume must be exactly the lock file's.
+  weights-check:
+    <<: *hardened
+    image: ${COMPTECH_GW_IMAGE:?set COMPTECH_GW_IMAGE in .env}
+    container_name: comptech-gw-weights-check
+    network_mode: none
+    user: "65532:65532"
+    read_only: true
+    entrypoint: [/app/.venv/bin/python, -I, /model-server/fetch_weights.py]
+    command: [check, --lock, /model-server/weights.lock, --dest, /weights]
+    volumes:
+      - ./fetch_weights.py:/model-server/fetch_weights.py:ro
+      - ./weights.lock:/model-server/weights.lock:ro
+      - ./licences:/model-server/licences:ro
+      - comptech-gw-weights:/weights:ro
+    restart: "no"
+    logging: *logging
+
+  model:
+    <<: *hardened
+    # vLLM 0.35.0, the x86_64 image, pinned by its fingerprint (plan-step-6.md, decision 1 taken).
+    image: vllm/vllm-openai@sha256:2bc6605febd23ee04e059289f098f85346c403fb43c674df16279ed1aeb7d9ff
+    container_name: comptech-gw-model
+    restart: unless-stopped
+    depends_on:
+      weights-check: {condition: service_completed_successfully}
+    user: "65532:65532"
+    read_only: true
+    tmpfs: ["/tmp:size=8g,mode=1777"]  # vLLM's caches; nothing else is writable
+    shm_size: 2gb  # its own shared memory, never the host's (no ipc: host)
+    devices: ["nvidia.com/gpu=all"]  # through CDI (plan-step-6.md, decision 2)
+    mem_limit: 32g
+    cpus: 8
+    environment:
+      VLLM_API_KEY: ${COMPTECH_GW_MODEL_API_KEY:?set COMPTECH_GW_MODEL_API_KEY in .env (at least 32 characters)}
+      HOME: /tmp/home
+      XDG_CACHE_HOME: /tmp/cache
+      HF_HOME: /tmp/hf
+      VLLM_CACHE_ROOT: /tmp/vllm
+      PYTHONPATH: /comptech
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      VLLM_NO_USAGE_STATS: "1"
+      DO_NOT_TRACK: "1"
+    volumes:
+      - comptech-gw-weights:/weights:ro
+      - ./key_guard.py:/comptech/key_guard.py:ro
+    command:
+      - /weights/model
+      - --served-model-name=local-model
+      - --host=0.0.0.0
+      - --port=8000
+      - --max-model-len=32768
+      - --gpu-memory-utilization=0.85
+      - --no-enable-prefix-caching  # no shared memory of earlier calls between applications
+      - --language-model-only  # text only
+      - '--default-chat-template-kwargs={"enable_thinking": false}'  # thinking off: callers cannot switch it
+      - --disable-fastapi-docs
+      - --middleware=key_guard.KeyGuard  # a key on every route except /health
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"]
+      interval: 15s
+      timeout: 10s
+      retries: 3
+      start_period: 15m
+    networks:
+      models: {ipv4_address: 10.248.1.20}
+    logging: *logging
+
+networks:
+  front:
+    name: comptech-gw-front
+    internal: true  # no route out; callers on this server reach the gateway at 10.248.0.10
+    enable_ipv6: false
+    ipam: {config: [{subnet: 10.248.0.0/24}]}
+  models:
+    name: comptech-gw-models
+    internal: true
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated  # the server itself has no address here
+    ipam: {config: [{subnet: 10.248.1.0/24}]}
+
+volumes:
+  comptech-gw-weights:
+    name: comptech-gw-weights
+    external: true  # filled once by fetch_weights.py; the stack never downloads
+  comptech-gw-records:
+    name: comptech-gw-records

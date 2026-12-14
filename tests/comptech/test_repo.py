@@ -87,7 +87,8 @@ def test_shipped_settings_and_readme_example_have_one_own_model():
     readme = (COMPTECH / "README.md").read_text()
     block = readme.split("## The model rules (step 5)", 1)[1].split("```yaml", 1)[1].split("```", 1)[0]
     example = model_rules.loads_strict(block)
-    assert example["models"] == {"local-model": {"kind": "own", "host": "vllm:8000"}}  # the hosted line is commented out
+    # The hosted line is commented out; the model server is named by its fixed address in the stack (step 6).
+    assert example["models"] == {"local-model": {"kind": "own", "host": "10.248.1.20:8000"}}
     assert "hosted" not in example["issuers"][0]["default_model_kinds"]
 
 
@@ -98,3 +99,14 @@ def test_main_builds_the_rules_from_the_objects_it_checked():
     assert "ModelRules(RULES_FILE)" in main and "build_issuers(\n        RULES_FILE," in main
     assert "load_settings_file(" not in main  # no second, unchecked read of the rules file
     assert main.index("guard.check_loaded(") < main.index("ModelRules(RULES_FILE)")
+
+
+def test_main_narrows_the_connection_check_after_the_checks():
+    """Step 6: forwarding off, then the connection check narrowed to the checked files' endpoints, before the
+    sign-in, the record keepers or LiteLLM's start-up can connect anywhere."""
+    main = (COMPTECH / "main.py").read_text()
+    checked = main.index("guard.check_loaded(_SETTINGS, RULES_FILE, os.environ)")
+    forwarding = main.index("_problems += guard.forwarding_problems()")
+    stop = main.index("    guard.stop(_problems)", forwarding)
+    narrowed = main.index("egress.restrict_to(guard.outgoing_endpoints(_SETTINGS, RULES_FILE, os.environ))")
+    assert checked < forwarding < stop < narrowed < main.index("SIGNIN: Final = SignIn(") < main.index("app: Final = RequestFilter(")

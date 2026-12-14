@@ -4,7 +4,7 @@ This folder builds the Comptech AI Gateway as a container image that:
 
 - answers **model calls only** (chat, completions, embeddings, the model list, and the health probes);
 - holds **no code from `enterprise/`** (BerriAI's commercial licence) and has LiteLLM's paid ("premium") features off;
-- runs **offline**: its own connection check refuses every connection outside the private address ranges, and the guard refuses settings known to open a route out. The tests check every lookup and connection a test run makes. The network the gateway runs on stays the outer guarantee: give it no route out. The image runs uvicorn with `--loop asyncio`, because uvloop opens connections out of the check's sight; the gateway refuses to start on any other event loop.
+- runs **offline**: its own connection check refuses every connection outside the private address ranges, and, once the rules file is read, every connection except to the model servers, key sets and record keepers it names (step 6); the guard refuses settings known to open a route out. The tests check every lookup and connection a test run makes. The network the gateway runs on stays the outer guarantee: give it no route out. The image runs uvicorn with `--loop asyncio`, because uvloop opens connections out of the check's sight; the gateway refuses to start on any other event loop.
 
 The plan and its "done when" points are in `docs/comptech/plan-step-1.md`. What we may use from LiteLLM is in `docs/comptech/feature-licences.md`.
 
@@ -13,7 +13,7 @@ The plan and its "done when" points are in `docs/comptech/plan-step-1.md`. What 
 | File | What it is |
 |---|---|
 | `main.py` | The entry point. Installs the connection check, runs the guard, loads upstream's `gateway/main.py`, runs the guard again, trims routes, checks once more after start-up (including that uvicorn runs on Python's own event loop), and puts the request filter in front. |
-| `egress.py` | The connection check: every connection, datagram (`sendto`, `sendmsg`) and name lookup the process makes is judged. Connections must go to a private address that is not a cloud metadata address; lookups may only ask for the model hosts the guard approved. Sockets other than internet and unix sockets are refused. Redirects are off in httpx, httpx2 and requests. `COMPTECH_GW_EGRESS_LOG=all` logs allowed connections too. |
+| `egress.py` | The connection check: every connection, datagram (`sendto`, `sendmsg`) and name lookup the process makes is judged. Connections must go to a private address that is not a cloud metadata address, and after start-up has read the rules only to the hosts and ports that `config.yaml` and the rules file name (and loopback); lookups may only ask for the host names the guard approved. Sockets other than internet and unix sockets are refused. Redirects are off in httpx, httpx2 and requests. `COMPTECH_GW_EGRESS_LOG=all` logs allowed connections too. |
 | `guard.py` | Checks run before LiteLLM loads and again after. The gateway refuses to start if a LiteLLM licence is offered in any way, enterprise code can be found, the master key is missing or weak, an offline setting is not exactly `true`, `LITELLM_MODE` is not `PRODUCTION`, a `.env` file is present, the environment holds a name outside its allow-list (known names and `COMPTECH_GW_*`), the settings file holds anything outside its allow-list or reads the environment other than as `os.environ/COMPTECH_GW_...`, or a model is not a local model server (`hosted_vllm/`) at a local address. |
 | `allowlist.py` | The exact paths the gateway answers. |
 | `request_filter.py` | The outermost layer, at every request (answering 503 until the start-up checks have passed): allowed paths and methods only, no websockets or query strings, a short list of request and answer headers, and for model calls a JSON body checked by `body_rules.py`. LiteLLM gets a fresh copy of what was checked. |
@@ -44,13 +44,16 @@ Pick a free port from 4000 to 4009 first (`ss -ltn`), never one from 8300 to 844
 
 ```sh
 docker run --rm --name comptech-gw-manual -p 127.0.0.1:4000:4000 \
+  --sysctl net.ipv4.ip_forward=0 \
   --env-file .env \
   -v /path/to/signin:/signin:ro \
   -e COMPTECH_GW_SIGNIN_FILE=/signin/signin.yaml \
   -e COMPTECH_GW_MODEL_API_BASE=http://<model-server>:8000/v1 \
-  -e COMPTECH_GW_MODEL_API_KEY=none \
+  -e COMPTECH_GW_MODEL_API_KEY \
   comptech-gw:<tag>
 ```
+
+The `.env` file holds `LITELLM_MASTER_KEY` and `COMPTECH_GW_MODEL_API_KEY` (the key the model server expects; at least 32 characters for the step 6 model server). The gateway refuses to start unless traffic forwarding is off inside its container (`--sysctl net.ipv4.ip_forward=0`; Docker turns it on by default). A published port like this one needs a network with a route out; the step 6 stack (`model-server/compose.yaml`, below) publishes none.
 
 ## Sign-in (step 2)
 
@@ -134,7 +137,7 @@ The rules file (the sign-in file, `COMPTECH_GW_SIGNIN_FILE`) also says which mod
 
 ```yaml
 models:
-  local-model: {kind: own, host: "vllm:8000"}      # own: on the bank's own machines
+  local-model: {kind: own, host: "10.248.1.20:8000"}   # own: on the bank's own machines (the model server's fixed address)
   # relay-model: {kind: hosted, host: "relay.models.svc:8000"}   # hosted: an outside company, through a relay
 issuers:
   - label: platform-a
@@ -155,6 +158,49 @@ issuers:
 - **LiteLLM calls the checked model:** the gateway refuses to start if LiteLLM loaded any alias, fallback, wildcard or default model, or a model or address override for every call (and if one of those settings can no longer be found, after an upstream merge). Each final record says whether LiteLLM's record names the checked model at that model's host and port (`litellm_model_matches`: `true`, `false`, or `null` when the record gives no address, as for some failures). `false` raises an event and stays `false` for that call; a mismatch reported after the final record still raises the event. Within one host and port, LiteLLM's deployment id must be the model's own.
 - The rules file is read at start-up, and strictly: a key written twice is an error, not "the last one wins"; aliases (`*name`) are refused; a file that is not UTF-8 or is nested too deeply is refused with a sentence. The gateway checks the very copy it builds the rules from, so a file rewritten during start-up cannot slip through; still, replace the file in one step (write a new file, then rename it). Changing the rules needs a restart.
 
+## The model server (step 6)
+
+The plan is `docs/comptech/plan-step-6.md`. The model server is vLLM (Apache 2.0), in its own container, on a network that only the gateway joins. Its files are in `model-server/` at the top of the repository, not under `gateway/`, so they are not copied into the gateway image.
+
+| File | What it is |
+|---|---|
+| `model-server/compose.yaml` | The stack: the gateway, the model server and the weights check, on two internal networks. `comptech-gw-models` (10.248.1.0/24) is also isolated: only the gateway (10.248.1.10) and the model server (10.248.1.20) are on it, and the server itself has no address there. `comptech-gw-front` (10.248.0.0/24) is the callers' side: the gateway is at 10.248.0.10, port 4000. No port is published. |
+| `model-server/fetch_weights.py` | Downloads exactly the lock file's files (`fetch`), or checks a download (`check`). Standard library only. |
+| `model-server/make_lock.py` | Writes the lock file once, from Hugging Face's own record of one revision. Standard library only. |
+| `model-server/weights.lock` | The lock file: source, revision, every file with its size and SHA-256, model type, licence. Written after the owner chooses the model; it is the owner's word. |
+| `model-server/key_guard.py` | Loaded into vLLM: the key on every route except `GET /health`. |
+| `model-server/licences/` | The standard Apache 2.0 and MIT texts that a model's licence file is compared with. |
+| `model-server/env.example` | The settings the stack needs in `model-server/.env` (never committed). |
+
+**What the stack guarantees.**
+
+- **Only the gateway reaches the model server**, by its fixed address, never by a name (a container named like it on another network cannot answer instead). Programs on the server and other containers cannot reach it.
+- **No route out** for either container. The gateway passes nothing between its two networks (`net.ipv4.ip_forward=0`, checked at start). The front network cannot be isolated, since callers on the server must reach the gateway, so the gateway's own connection check refuses every address that the rules file does not name, the server's own included.
+- **A key on every route** of the model server (`COMPTECH_GW_MODEL_API_KEY` in `.env`, at least 32 characters; vLLM refuses to start otherwise). vLLM's own key setting leaves `/invocations`, `/tokenize`, `/detokenize` and `/metrics` open; `key_guard.py` closes them.
+- **The weights are the named ones**, checked before every start of the model server (the `weights-check` service, with no network).
+- **vLLM runs hardened and pinned:** its image by fingerprint, user 65532, read-only, no extra Linux powers, its own shared memory, at most 32 GB of memory, 8 processor cores and 85% of the GPU, logs of at most 3 × 10 MB. Prefix caching (shared memory of earlier calls between applications) is off; reading images is off; the model's "thinking" is off; prompts are not logged; no code that came with the weights is run.
+
+**Getting the weights, once** (after the owner's word on the model; plan-step-6.md, decision 1):
+
+```sh
+python3 model-server/make_lock.py --repo <owner>/<model> --revision <40 characters> --licence apache-2.0 \
+  --out model-server/weights.lock          # prints the lock file's fingerprint for the owner's word
+docker volume create comptech-gw-weights
+docker network create comptech-gw-fetch-net   # a short-lived network with a route out, for this download only
+docker run --rm --name comptech-gw-fetch --network comptech-gw-fetch-net --user 65532 \
+  --cap-drop ALL --security-opt no-new-privileges:true \
+  -v "$PWD/model-server/fetch_weights.py:/model-server/fetch_weights.py:ro" \
+  -v "$PWD/model-server/weights.lock:/model-server/weights.lock:ro" \
+  -v "$PWD/model-server/licences:/model-server/licences:ro" -v comptech-gw-weights:/weights \
+  --entrypoint /app/.venv/bin/python comptech-gw:<tag> -I /model-server/fetch_weights.py fetch \
+  --lock /model-server/weights.lock --dest /weights
+docker network rm comptech-gw-fetch-net
+```
+
+The volume must be writable by user 65532 the first time (`docker run --rm --user 0 -v comptech-gw-weights:/weights --network none --entrypoint chown comptech-gw:<tag> 65532 /weights`). Only the three things the program needs are mounted, never the folder, which holds `.env`.
+
+**Starting the stack** (after the GPU is reachable through CDI; plan-step-6.md, decision 2): copy `model-server/env.example` to `model-server/.env`, fill it in, then from `model-server/` run `docker compose up -d`. Callers on this server use `http://10.248.0.10:4000`. The rules file names the model server as `local-model: {kind: own, host: "10.248.1.20:8000"}`.
+
 ## Test
 
 Tests live in `tests/comptech/`. Unit and repository tests need only Python with `pytest`, `starlette`, `httpx` and `pyyaml`:
@@ -169,7 +215,7 @@ The image tests run when `COMPTECH_GW_IMAGE` names a built image:
 COMPTECH_GW_IMAGE=comptech-gw:<tag> pytest tests/comptech
 ```
 
-They start containers on an internal Docker network (no route out) with a stub model server, a logging name server and a probe. Every name begins `comptech-gw-test-`. No host port is used. Each run removes exactly what it made, never by name filter and never with `prune`. Docker's own address pools are used up on this server, so test networks take a small range inside `10.247.0.0/16` (set `COMPTECH_GW_TEST_SUBNET_POOL` to change it).
+They start containers on an internal Docker network (no route out) with a stub model server, a logging name server and a probe. `test_model_server_image.py` builds the step 6 stack instead (two networks, the stub in vLLM's place), and checks that no `datamesh-` container or Docker itself restarted during the run. `test_model_server_gpu.py` runs vLLM with the real model, as the stack file does; it is skipped, with the reason, until the GPU is reachable through CDI, the weights volume exists and the vLLM image is present (it never pulls or downloads). Every name begins `comptech-gw-test-`. No host port is used. Each run removes exactly what it made, never by name filter and never with `prune`. Docker's own address pools are used up on this server, so test networks take a small range inside `10.247.0.0/16` (set `COMPTECH_GW_TEST_SUBNET_POOL` to change it).
 
 ## Remaking `requirements.txt`
 

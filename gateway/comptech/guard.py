@@ -404,6 +404,64 @@ def config_model_hosts(settings: object, environ: Mapping[str, str]) -> dict[str
     return hosts
 
 
+def _endpoint(url: object) -> tuple[str, int] | None:
+    """The host (as a client asks for it) and port of an address; None if it has neither."""
+    if not isinstance(url, str):
+        return None
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port if parts.port is not None else {"http": 80, "https": 443}.get(parts.scheme.lower())
+    except ValueError:
+        return None
+    return (parts.hostname, port) if parts.hostname and port is not None else None
+
+
+def outgoing_endpoints(settings: object, rules: object, environ: Mapping[str, str]) -> set[tuple[str, int]]:
+    """Every host and port the gateway needs to connect to (step 6): each model's address in config.yaml after
+    reading the environment, and each issuer's key-set address and record keeper in the rules file.
+    main.py narrows the connection check (egress.py) to these, after the checks above have passed."""
+    urls: list[object] = []
+    models = settings.get("model_list") if isinstance(settings, Mapping) else None
+    for m in models if isinstance(models, list) else []:
+        if isinstance(m, Mapping) and isinstance(m.get("litellm_params"), Mapping):
+            urls.append(_resolve(m["litellm_params"].get("api_base"), environ))
+    issuers = rules.get("issuers") if isinstance(rules, Mapping) else None
+    for entry in issuers if isinstance(issuers, list) else []:
+        if isinstance(entry, Mapping):
+            urls.append(entry.get("jwks_url"))
+            record = entry.get("record")
+            if isinstance(record, Mapping):
+                urls.append(record.get("url"))
+    return {e for e in map(_endpoint, urls) if e is not None}
+
+
+FORWARDING_FILES: Final = ("/proc/sys/net/ipv4/ip_forward", "/proc/sys/net/ipv6/conf/all/forwarding")
+
+
+def forwarding_problems(read: Callable[[str], str] | None = None) -> list[str]:
+    """The gateway joins two networks; it must not pass traffic between them (step 6). Docker turns IPv4
+    forwarding on inside containers, so the gateway is started with --sysctl net.ipv4.ip_forward=0."""
+    def _read(path: str) -> str:
+        with open(path, encoding="ascii") as f:
+            return f.read()
+
+    read = read or _read
+    problems = []
+    for path in FORWARDING_FILES:
+        try:
+            value = read(path).strip()
+        except FileNotFoundError:
+            value = "0" if "ipv6" in path else "missing"  # no IPv6 in this kernel: nothing to forward
+        except OSError:
+            value = "unreadable"
+        if value != "0":
+            problems.append(
+                f"Traffic forwarding must be off inside the gateway ({path} is {value!r}): start it with "
+                f"--sysctl {path.removeprefix('/proc/sys/').replace('/', '.')}=0."
+            )
+    return problems
+
+
 def check_models_match(settings: object, rules: object, environ: Mapping[str, str]) -> list[str]:
     """The rules file's models section against config.yaml (step 5): the same names, each on its host."""
     if not isinstance(rules, Mapping) or not isinstance(rules.get("models"), Mapping):

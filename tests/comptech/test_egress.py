@@ -118,3 +118,81 @@ def test_async_redirects_are_not_followed():
             return (await client.post("http://model/x", json={}, follow_redirects=True)).status_code
 
     assert asyncio.run(run()) == 307
+
+
+# ----- narrowed to the rules file's endpoints (step 6) -----
+@pytest.fixture
+def narrowed(monkeypatch):
+    """Undo restrict_to() after each test: the module keeps its state for the life of the process."""
+    monkeypatch.setattr(egress, "_narrowed", False)
+    monkeypatch.setattr(egress, "_allowed_endpoints", set())
+    monkeypatch.setattr(egress, "_name_ports", {})
+    monkeypatch.setattr(egress, "_allowed_names", set())
+    monkeypatch.setattr(socket, "getaddrinfo", socket.getaddrinfo)
+
+    def restrict(endpoints, answers=None):
+        """answers: what the name server would say, so no real lookup is made."""
+        if answers is not None:
+            def fake(host, port, family=0, type=0, proto=0, flags=0):
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (a, port or 0)) for a in answers.get(host, [])]
+            monkeypatch.setattr(socket, "getaddrinfo", fake)
+        egress.restrict_to(endpoints)
+
+    return restrict
+
+
+def connect(host, port, family=socket.AF_INET):
+    egress._hook("socket.connect", (fake_socket(family), (host, port)))
+
+
+def test_before_narrowing_any_local_address_is_allowed(narrowed):
+    connect("10.248.0.1", 22)
+
+
+def test_after_narrowing_only_named_endpoints_and_loopback(narrowed, capsys):
+    narrowed([("10.248.1.20", 8000), ("fd00:1::5", 443)])
+    connect("10.248.1.20", 8000)
+    connect("::ffff:10.248.1.20", 8000, socket.AF_INET6)  # the same address, written another way
+    connect("fd00:1:0::5", 443, socket.AF_INET6)
+    connect("127.0.0.1", 4000)
+    connect("::1", 4000, socket.AF_INET6)
+    for host, port in [("10.248.1.20", 22), ("10.248.0.1", 8000), ("10.248.0.1", 22), ("192.168.1.9", 8000), ("fd00:1::6", 443)]:
+        with pytest.raises(PermissionError, match="not a model server, record keeper or key-set address"):
+            connect(host, port, socket.AF_INET6 if ":" in host else socket.AF_INET)
+    assert "comptech-egress: refused connect '10.248.0.1' 22" in capsys.readouterr().err
+
+
+def test_after_narrowing_outside_addresses_still_refused_as_before(narrowed):
+    narrowed([("203.0.113.9", 80)])  # an outside address can never be made allowed
+    with pytest.raises(PermissionError, match="not on the local network"):
+        connect("203.0.113.9", 80)
+
+
+def test_named_endpoint_allowed_at_the_addresses_its_lookup_returned(narrowed):
+    narrowed([("vllm", 8000), ("keeper.svc", 443)], answers={"vllm": ["10.248.1.20"], "keeper.svc": ["10.9.9.9", "8.8.8.8"]})
+    with pytest.raises(PermissionError):
+        connect("10.248.1.20", 8000)  # not looked up yet
+    egress._hook("socket.getaddrinfo", ("vllm", 8000, 0, 0, 0, 0))  # the name is approved for lookups
+    socket.getaddrinfo("vllm", 8000)
+    socket.getaddrinfo("keeper.svc", 443)
+    connect("10.248.1.20", 8000)
+    connect("10.9.9.9", 443)
+    with pytest.raises(PermissionError):
+        connect("10.248.1.20", 443)  # the name's own port only
+    with pytest.raises(PermissionError):
+        connect("8.8.8.8", 443)  # an outside answer is never allowed
+
+
+def test_lookups_of_other_names_do_not_widen(narrowed):
+    narrowed([("vllm", 8000)], answers={"other": ["10.248.0.1"]})
+    socket.getaddrinfo("other", 8000)
+    with pytest.raises(PermissionError):
+        connect("10.248.0.1", 8000)
+
+
+def test_restrict_to_cannot_be_called_twice(narrowed):
+    narrowed([("10.248.1.20", 8000)])
+    with pytest.raises(RuntimeError):
+        egress.restrict_to([("10.248.0.1", 22)])
+    with pytest.raises(PermissionError):
+        connect("10.248.0.1", 22)

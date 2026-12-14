@@ -83,7 +83,7 @@ def start_and_expect_refusal(env: dict[str, str | None], extra_args: list[str] |
     signin_dir = make_signin_dir(model_host="10.247.0.2:8000", issuer_changes=issuer_changes)
     records_dir = tempfile.mkdtemp(prefix="comptech-gw-test-records-")
     os.chmod(records_dir, 0o733)
-    args = ["--network", "none", "-v", f"{signin_dir}:/signin:ro"]
+    args = ["--network", "none", "--sysctl", "net.ipv4.ip_forward=0", "-v", f"{signin_dir}:/signin:ro"]
     if records_volume:
         args += ["-v", f"{records_dir}:/records"]
     passed = {}
@@ -685,7 +685,8 @@ def test_more_than_one_process_refused_in_image():
     try:
         result = run_once(
             IMAGE,
-            ["--network", "none", "-e", "LITELLM_MASTER_KEY", "-e", "COMPTECH_GW_MODEL_API_BASE=http://10.247.0.2:8000/v1",
+            ["--network", "none", "--sysctl", "net.ipv4.ip_forward=0", "-e", "LITELLM_MASTER_KEY",
+             "-e", "COMPTECH_GW_MODEL_API_BASE=http://10.247.0.2:8000/v1",
              "-e", "COMPTECH_GW_MODEL_API_KEY=none", "-e", "COMPTECH_GW_SIGNIN_FILE=/signin/signin.yaml",
              "-e", "COMPTECH_GW_RECORD_KEY_PLATFORM_A", "-v", f"{signin_dir}:/signin:ro", "-v", f"{records_dir}:/records"],
             ["--host", "0.0.0.0", "--port", "4000", "--loop", "asyncio", "--workers", "2"],

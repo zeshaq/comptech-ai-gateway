@@ -546,3 +546,40 @@ def test_records_need_a_mounted_volume(monkeypatch):
     monkeypatch.setattr(guard, "_separate_volume", lambda folder: False)
     env = {"COMPTECH_GW_RECORD_KEY_PLATFORM_A": "r" * 40}
     assert has(guard._record_environment_problems(entry, env), "no volume is mounted")
+
+
+# ----- step 6: where the gateway may connect, and no forwarding -----
+def test_outgoing_endpoints_from_both_files():
+    settings = {"model_list": [
+        {"model_name": "local-model", "litellm_params": {"api_base": "os.environ/COMPTECH_GW_MODEL_API_BASE"}},
+        {"model_name": "other", "litellm_params": {"api_base": "https://Relay.svc/v1"}},
+    ]}
+    rules = {"issuers": [
+        {"jwks_url": "https://keycloak:8443/realms/a/certs", "record": {"url": "http://keeper.svc/records"}},
+        {"jwks_file": "/signin/b.json", "record": {"file": "/records/b.jsonl"}},
+    ], "models": {}}
+    endpoints = guard.outgoing_endpoints(settings, rules, {"COMPTECH_GW_MODEL_API_BASE": "http://10.248.1.20:8000/v1"})
+    assert endpoints == {("10.248.1.20", 8000), ("relay.svc", 443), ("keycloak", 8443), ("keeper.svc", 80)}
+
+
+def test_outgoing_endpoints_ignore_odd_values():
+    assert guard.outgoing_endpoints({"model_list": [{"litellm_params": {"api_base": 5}}, "x"]}, {"issuers": ["x", {"record": "x"}]}, {}) == set()
+
+
+def test_forwarding_must_be_off():
+    values = {"/proc/sys/net/ipv4/ip_forward": "0\n", "/proc/sys/net/ipv6/conf/all/forwarding": "0\n"}
+    assert guard.forwarding_problems(values.__getitem__) == []
+    problems = guard.forwarding_problems({**values, "/proc/sys/net/ipv4/ip_forward": "1\n"}.__getitem__)
+    assert problems == ["Traffic forwarding must be off inside the gateway (/proc/sys/net/ipv4/ip_forward is '1'): "
+                        "start it with --sysctl net.ipv4.ip_forward=0."]
+
+
+def test_forwarding_unreadable_is_a_problem_but_no_ipv6_is_not():
+    def read(path):
+        if "ipv6" in path:
+            raise FileNotFoundError(path)
+        raise PermissionError(path)
+
+    assert guard.forwarding_problems(read) == [
+        "Traffic forwarding must be off inside the gateway (/proc/sys/net/ipv4/ip_forward is 'unreadable'): "
+        "start it with --sysctl net.ipv4.ip_forward=0."]

@@ -120,6 +120,13 @@ Not licence gates, but behaviour of MIT code that decides what reaches a model. 
 - **Disguised addresses.** Host names with non-ASCII dots, numbers written as host names (`0xA9FEA9FE`, `2852039166`) and cloud metadata names all reach outside or metadata addresses. So addresses are checked strictly.
 - **`prisma` is imported even with no database.** It is the database library (Apache 2.0); without it a refused key becomes a 500.
 
+## The model server (step 6, checked 14 and 15 December 2026)
+
+- **vLLM** is a separate program in its own container, under **Apache 2.0** (its image label and source say so). The gateway reaches it over HTTP with LiteLLM's `hosted_vllm` provider (MIT, not gated, above). No LiteLLM feature beyond that is used, and no vLLM code enters the gateway image.
+- **The vLLM image (`vllm/vllm-openai:v0.35.0`, pinned by fingerprint) also holds NVIDIA's CUDA libraries**, under NVIDIA's own licence (the CUDA end-user licence agreement), not an open-source one. That licence lets some of its parts be passed on with an application; which parts, and on what terms, is for the lawyer to read with the rest. This repository does not hold or ship the image: it names it by fingerprint, and each server pulls it from vLLM's own registry.
+- **Model weights** are a separate decision of the owner's (rule 4): Apache 2.0 or MIT only, named in `model-server/weights.lock` with their source, revision, size and licence. `fetch_weights.py` compares the licence file with the standard texts in `model-server/licences/`.
+- **NVIDIA's container toolkit** (Apache 2.0), if the owner allows it on the host, is used only to hand the GPU to the container.
+
 ## Licences of third-party packages in the image, for the lawyer
 
 - `soundfile` bundles `libsndfile` under **LGPL-2.1**. LiteLLM imports it at start-up (`litellm/proxy/pass_through_endpoints/llm_provider_handlers/transcribe_passthrough_logging_handler.py:16`), so it cannot be left out without changing upstream code. It is loaded as a separate shared library, not built into our code.

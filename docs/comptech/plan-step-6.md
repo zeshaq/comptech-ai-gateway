@@ -1,6 +1,6 @@
 # Plan: step 6, a model server behind the gateway
 
-Written on 14 December 2026, after step 5 was finished (`57836c16f3`). Revised on 15 December 2026 after a Fable review at `xhigh` (table at the end). Status: **plan, waiting for the owner's two decisions** (below). The parts that need neither decision can be built first.
+Written on 14 December 2026, after step 5 was finished (`57836c16f3`). Revised on 15 December 2026 after a Fable review at `xhigh` (table at the end). Status: **task 1 built** ("Built so far", below); **waiting for the owner's two decisions** for the rest.
 
 The contract is `datamesh-integration.md`, section "7. A model server behind it", and DataMesh's milestone 20 point 3: "The model server cannot be reached around the gateway."
 
@@ -145,6 +145,25 @@ Tests wait for a condition (an answer, a log line, a container's state), never f
 3. **After decision 2:** the toolkit and CDI file (by the owner, or by this session with the owner's "yes"), with the checked step; pull vLLM by fingerprint; check that it offers the thinking-off setting; start the stack.
 4. The GPU tests; record the GPU memory used and the time to the first answer.
 5. Fable review at `xhigh` of the build; fix; commit and push; this plan's results.
+
+## Built so far (task 1, 15 December 2026)
+
+Task 1 is built: everything that needs neither of the owner's decisions. Nothing was downloaded, no image was pulled, the host was not changed and the GPU was not used.
+
+- **The gateway's connection check is narrowed** (`egress.py`, wired in `main.py`): after the rules are read, only the hosts and ports that `config.yaml` and the rules file name (models, key sets, record keepers) and loopback. For a host given as a name, the addresses Python's own lookup returned for it. `restrict_to` can be called once only. The gateway also refuses to start unless traffic forwarding is off in its container; every way the tests start it now passes `--sysctl net.ipv4.ip_forward=0`.
+- **`model-server/`**: `make_lock.py`, `fetch_weights.py`, `key_guard.py`, `compose.yaml`, `licences/` (the Apache Software Foundation's own text, and MIT's), `env.example`.
+- **Tests:** unit tests for all of it against a local stand-in for Hugging Face (`tests/comptech/support/fake_hub.py`); image tests of the two-network stack with the stub in vLLM's place (`test_model_server_image.py`); GPU tests (`test_model_server_gpu.py`), skipped with the reason until the GPU, the weights and the vLLM image are present.
+
+Decided while building, and why:
+
+1. **The download and the weights check run in the gateway's own image** (user 65532, standard-library Python, its certificate list), not a separate Python image. Nothing more is pulled, and the image is already pinned.
+2. **The download's network** is a short-lived ordinary network, `comptech-gw-fetch-net`, made and removed by hand around the download (README). It is the only time anything here has a route out.
+3. **The licence comparison** ignores spacing and quotation marks. For Apache 2.0, only the appendix's copyright line may differ: a year and a name of at most 60 letters, digits and simple punctuation; the appendix may also be left out. For MIT, a title line, copyright lines, and a short line that is part of a copyright holder's name (Phi's "Microsoft." above "Copyright (c) Microsoft Corporation.") are allowed above the standard text. A sentence could still be hidden in a copyright line's name, so a person reads the licence too, and the lock file fixes its fingerprint.
+4. **The key guard** refuses to start without a key of 32 characters or more, so the stack cannot start with the README's old `none`. The gateway itself still accepts any key, so earlier set-ups keep working.
+5. **The thinking-off setting** is vLLM's `--default-chat-template-kwargs`, found in vLLM 0.35.0's source. Whether the chosen model's chat template reads `enable_thinking` is checked by the GPU tests (no `<think>` in an answer).
+6. **The GPU tests' route list** is written out from vLLM 0.35.0's source, because the documentation pages that list routes are switched off. It includes `/openapi.json` and `/docs`, which must answer 401 too.
+7. **The restart check** counts a `datamesh-` container that was started again during the run, by container ID, unless Docker restarted it under its own restart policy (its restart count went up). One of DataMesh's lab containers fails and is restarted every minute on its own.
+8. **Still to confirm when the GPU is reachable:** that Docker Compose passes `devices: ["nvidia.com/gpu=all"]` as a CDI device, and that vLLM runs as user 65532 with a read-only file system and its caches in `/tmp`.
 
 ## Risks
 

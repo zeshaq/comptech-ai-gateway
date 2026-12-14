@@ -166,11 +166,15 @@ class Stack:
         keep_text: tuple = (),
         models: dict | None = None,
         issuer_changes: dict | None = None,
+        forwarding_off: bool = True,
+        expect_stop: bool = False,
     ) -> None:
         """command: uvicorn arguments in place of the image's CMD.
         witness: start the gateway under the test's own audit hook (WITNESS).
         expect_ready: when False, only wait until the gateway answers at all (a gateway
-        that must refuse to serve)."""
+        that must refuse to serve).
+        forwarding_off: start the gateway with --sysctl net.ipv4.ip_forward=0 (step 6).
+        expect_stop: wait only until the gateway's container has stopped (a gateway that must refuse to start)."""
         self.image = image
         self.command = command or []
         self.witness = witness
@@ -181,6 +185,9 @@ class Stack:
         self.keep_text = keep_text
         self.models = models  # the rules file's models section (step 5); local-model on host stub when None
         self.issuer_changes = issuer_changes
+        self.forwarding_off = forwarding_off
+        self.expect_stop = expect_stop
+        self.gateway_args: list[str] = []  # more docker run settings for the gateway (TwoNetworkStack: the stack file's)
         self.record_key = secrets.token_urlsafe(32)
         self.records_dir: Path | None = None  # mounted at /records, writable
         self.signin_dir: Path | None = None  # made when the stack starts, removed when it closes
@@ -239,7 +246,9 @@ class Stack:
         """Start the gateway on these networks, calling the model at api_base; wait until it serves."""
         args = [
             *network_args,
-            "--sysctl", "net.ipv4.ip_forward=0",  # the gateway checks that it forwards nothing (step 6)
+            # A gateway on two networks checks that it forwards nothing (step 6).
+            *(["--sysctl", "net.ipv4.ip_forward=0"] if self.forwarding_off else []),
+            *self.gateway_args,
             "-e", "LITELLM_MASTER_KEY",
             "-e", f"COMPTECH_GW_MODEL_API_BASE={api_base}",
             "-e", "COMPTECH_GW_MODEL_API_KEY",
@@ -266,6 +275,10 @@ class Stack:
             "COMPTECH_GW_RECORD_TOKEN_PLATFORM_A": "record-token-" + self.run_id + "x" * 8,
             **more_env,
         }, network_args=[])
+        if self.expect_stop:
+            wait_for(lambda: docker("inspect", "-f", "{{.State.Running}}", self.gateway, check=False).stdout.strip() != "true",
+                     240, "the gateway to stop")
+            return
         if not self.expect_ready:
             wait_for(lambda: self.gateway_call("GET", "/health/readiness")["status"] != -1, 240, "the gateway to answer")
             return
@@ -415,7 +428,8 @@ class Stack:
 
 # ----- step 6: two networks, the model server reachable only through the gateway -----
 ROOT = Path(__file__).resolve().parents[2]
-COMPOSE_FILE = ROOT / "model-server" / "compose.yaml"
+MODEL_SERVER = ROOT / "model-server"
+COMPOSE_FILE = MODEL_SERVER / "compose.yaml"
 IDLE = "import signal\nsignal.pause()\n"  # a container that waits, to run probes in; not a timed wait
 
 
@@ -423,11 +437,64 @@ def network_subnet(network: str) -> ipaddress.IPv4Network:
     return ipaddress.ip_network(docker("network", "inspect", "-f", "{{range .IPAM.Config}}{{.Subnet}}{{end}}", network).stdout.strip())
 
 
-def vllm_settings() -> dict:
-    """The model service of model-server/compose.yaml, so that the GPU tests run vLLM exactly as the stack does."""
+def compose_service(name: str) -> dict:
+    """One service of model-server/compose.yaml, so that the tests run the containers exactly as the stack does."""
     import yaml
 
-    return yaml.safe_load(COMPOSE_FILE.read_text())["services"]["model"]
+    return yaml.safe_load(COMPOSE_FILE.read_text())["services"][name]
+
+
+def vllm_settings() -> dict:
+    return compose_service("model")
+
+
+def hardened_args(service: dict) -> list[str]:
+    """docker run settings for a service's user, file system, powers and limits, as the stack file sets them."""
+    args = ["--cap-drop", "ALL", "--security-opt", "no-new-privileges:true"]
+    if service.get("read_only"):
+        args.append("--read-only")
+    args += [a for tmpfs in service.get("tmpfs", []) for a in ("--tmpfs", tmpfs)]
+    for key, flag in (("user", "--user"), ("shm_size", "--shm-size"), ("mem_limit", "--memory"), ("cpus", "--cpus"),
+                      ("pids_limit", "--pids-limit")):
+        if key in service:
+            args += [flag, str(service[key])]
+    return args
+
+
+def server_addresses() -> dict[str, str]:
+    """The server's own addresses that a container might try: docker0's, and its main one (reading only)."""
+    found = {}
+    docker0 = subprocess.run(["ip", "-4", "-o", "addr", "show", "docker0"], capture_output=True, text=True).stdout.split()
+    if "inet" in docker0:
+        found["docker0"] = docker0[docker0.index("inet") + 1].split("/")[0]
+    route = subprocess.run(["ip", "-4", "route", "get", "1.1.1.1"], capture_output=True, text=True).stdout.split()
+    if "src" in route:
+        found["main"] = route[route.index("src") + 1]
+    return found
+
+
+def no_route(results: list[str]) -> bool:
+    """True only when every attempt ended with no route, no such address family, a silent drop or a failed
+    lookup. "refused" means a machine answered: there is a route, so it does not count."""
+    return all(r == "timeout" or r.startswith(("unreachable:", "lookup failed:")) for r in results)
+
+
+def vllm_run(weights_volume: str = "comptech-gw-weights") -> tuple[list[str], list[str], str]:
+    """docker run settings, command and image for vLLM as the stack file runs it: its entry point (the key and
+    weights check, then vllm serve), user, limits, settings and files, and the GPU through CDI. The key is
+    passed by name (VLLM_API_KEY in the docker client's environment)."""
+    service = vllm_settings()
+    args = hardened_args(service)
+    args += [a for device in service["devices"] for a in ("--device", device)]
+    for name, value in service["environment"].items():
+        args += ["-e", "VLLM_API_KEY"] if name == "VLLM_API_KEY" else ["-e", f"{name}={value}"]
+    for volume in service["volumes"]:
+        source, target, mode = volume.split(":")
+        source = weights_volume if source == "comptech-gw-weights" else str(MODEL_SERVER / source.removeprefix("./"))
+        args += ["-v", f"{source}:{target}:{mode}"]
+    entrypoint = service["entrypoint"]
+    args += ["--entrypoint", entrypoint[0]]
+    return args, [*entrypoint[1:], *service["command"]], service["image"]
 
 
 class TwoNetworkStack(Stack):
@@ -437,17 +504,20 @@ class TwoNetworkStack(Stack):
     - "models": internal and isolated. The gateway and the model server, nothing else.
     - The model server (the stub, or vLLM with model="vllm") is on "models" only, at a fixed address
       (``self.model_ip``) that the gateway's settings and the rules file name. No name server logger.
+    - The gateway runs with the stack file's settings: read-only, limits, and listening on its front address only.
     - The key between the gateway and the model server is a random one, passed by name.
     """
 
-    def __init__(self, image: str, *, model: str = "stub", weights_volume: str = "comptech-gw-weights", **kwargs) -> None:
+    def __init__(self, image: str, *, model: str = "stub", weights_volume: str = "comptech-gw-weights",
+                 model_key: str | None = None, **kwargs) -> None:
         super().__init__(image, **kwargs)
         self.model = model
         self.weights_volume = weights_volume
-        self.model_key = secrets.token_urlsafe(32)
+        self.model_key = model_key if model_key is not None else secrets.token_urlsafe(32)
         self.front_net = self.models_net = ""
         self.model_ip = self.gateway_front_ip = self.gateway_models_ip = ""
         self.model_container = ""
+        self.gateway_args = hardened_args(compose_service("gateway"))
 
     def _start(self) -> None:
         self.networks.append(create_internal_network(f"{self.prefix}-front"))
@@ -471,6 +541,9 @@ class TwoNetworkStack(Stack):
         self.caller = self._run("caller", ["-v", f"{SUPPORT}:/support:ro", "--entrypoint", PYTHON], ["-c", IDLE],
                                 network_args=["--network", self.front_net])
         self.gateway_url = f"http://{self.gateway_front_ip}:4000"
+        if not self.command:  # the stack file's command, with this run's front address
+            self.command = [self.gateway_front_ip if part == "10.248.0.10" else part
+                            for part in compose_service("gateway")["command"]]
         self._start_gateway(
             ["--network", f"name={self.front_net},ip={self.gateway_front_ip}",
              "--network", f"name={self.models_net},ip={self.gateway_models_ip}"],
@@ -478,18 +551,9 @@ class TwoNetworkStack(Stack):
         )
 
     def _start_vllm(self, network_args: list[str]) -> str:
-        """vLLM with the stack file's image, user, limits, settings and flags; the GPU through CDI."""
-        service = vllm_settings()
-        args = ["--user", service["user"], "--read-only", "--shm-size", service["shm_size"], "--memory", service["mem_limit"],
-                "--cpus", str(service["cpus"]), "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true"]
-        args += [a for tmpfs in service["tmpfs"] for a in ("--tmpfs", tmpfs)]
-        args += [a for device in service["devices"] for a in ("--device", device)]
-        for name, value in service["environment"].items():
-            args += ["-e", "VLLM_API_KEY"] if name == "VLLM_API_KEY" else ["-e", f"{name}={value}"]
-        args += ["-v", f"{self.weights_volume}:/weights:ro", "-v", f"{ROOT / 'model-server' / 'key_guard.py'}:/comptech/key_guard.py:ro"]
-        name = self._run("model", args, service["command"], env={"VLLM_API_KEY": self.model_key}, network_args=network_args,
-                         image=service["image"])
-        return name
+        """vLLM as the stack file runs it (vllm_run). Returns at once; vLLM loads the model later."""
+        args, command, image = vllm_run(self.weights_volume)
+        return self._run("model", args, command, env={"VLLM_API_KEY": self.model_key}, network_args=network_args, image=image)
 
     # ----- use -----
     def connect_from(self, container: str, attempts: list) -> list[str]:
@@ -509,32 +573,228 @@ class TwoNetworkStack(Stack):
         """The server's own address on a network: Docker's gateway address for it ("" when isolated)."""
         return docker("network", "inspect", "-f", "{{range .IPAM.Config}}{{.Gateway}}{{end}}", network).stdout.strip()
 
+    def model_logs(self) -> str:
+        """Both of the model server's output streams."""
+        result = docker("logs", self.model_container, check=False)
+        return result.stdout + result.stderr
+
+
+class ComposeStack:
+    """model-server/compose.yaml itself, started with docker compose, with the stub model server in vLLM's place.
+
+    A second file (written here, for this run only) changes only what a test run must: every name (to
+    comptech-gw-test-...), the two networks' ranges (free ones from the tests' pool), the fixed addresses that
+    follow from them, the gateway's rules file and records folder, and the model service's image, entry point and
+    files (the stub needs no GPU, weights or check). Everything else (internal and isolated networks, no published
+    port, read-only, powers, limits, the gateway's command and forwarding setting) is the stack file's own.
+    Secrets come from this process's environment by name, never a file; the stack's own .env is not read.
+    Clean-up is "docker compose down" for this run's own project name, which removes that project's containers and
+    networks only; no volume is made (both of the stack file's volumes are renamed and left unused).
+    """
+
+    def __init__(self, image: str) -> None:
+        self.image = image
+        self.run_id = uuid.uuid4().hex[:8]
+        self.prefix = f"comptech-gw-test-{self.run_id}"
+        self.master_key = secrets.token_urlsafe(32)
+        self.model_key = secrets.token_urlsafe(32)
+        self.record_key = secrets.token_urlsafe(32)
+        self.folder = Path(tempfile.mkdtemp(prefix="comptech-gw-test-compose-"))
+        self.signin_dir: Path | None = None
+        self.records_dir: Path | None = None
+        self.gateway, self.model, self.caller = f"{self.prefix}-gateway", f"{self.prefix}-model", f"{self.prefix}-caller"
+        self.front_net, self.models_net = f"{self.prefix}-front", f"{self.prefix}-models"
+        self.started = False
+
+    def _env(self) -> dict[str, str]:
+        return {**os.environ, "COMPTECH_GW_IMAGE": self.image, "LITELLM_MASTER_KEY": self.master_key,
+                "COMPTECH_GW_MODEL_API_KEY": self.model_key, "COMPTECH_GW_RECORD_KEY_PLATFORM_A": self.record_key,
+                "COMPTECH_GW_SIGNIN_DIR": str(self.signin_dir)}
+
+    def compose(self, *args: str, check: bool = True, timeout: float = 600) -> subprocess.CompletedProcess:
+        command = ["docker", "compose", "-p", self.prefix, "--env-file", str(self.folder / "empty.env"),
+                   "-f", str(COMPOSE_FILE), "-f", str(self.folder / "test.yaml"), *args]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=timeout, env=self._env())
+        if check and result.returncode != 0:
+            raise RuntimeError(f"docker compose {' '.join(args)} failed:\n{result.stderr[-4000:]}")
+        return result
+
+    def _free_subnets(self) -> tuple[ipaddress.IPv4Network, ipaddress.IPv4Network]:
+        used = []
+        for network in docker("network", "ls", "-q").stdout.split():
+            subnets = docker("network", "inspect", "-f", "{{range .IPAM.Config}}{{.Subnet}} {{end}}", network, check=False).stdout.split()
+            used += [ipaddress.ip_network(s) for s in subnets if "." in s]
+        free = [s for s in TEST_SUBNET_POOL.subnets(new_prefix=28) if not any(s.overlaps(u) for u in used)]
+        first, second = random.sample(free, k=2)
+        return first, second
+
+    def _override(self, front: ipaddress.IPv4Network, models: ipaddress.IPv4Network) -> str:
+        """The second compose file. !override replaces a value of the stack file; !reset removes it."""
+        import yaml
+
+        class Tagged:
+            def __init__(self, tag: str, value: object) -> None:
+                self.tag, self.value = tag, value
+
+        def represent(dumper: yaml.SafeDumper, data: Tagged):
+            if isinstance(data.value, dict):
+                return dumper.represent_mapping(data.tag, data.value)
+            return dumper.represent_sequence(data.tag, data.value)
+
+        class Dumper(yaml.SafeDumper):
+            pass
+
+        Dumper.add_representer(Tagged, represent)
+        front_hosts, model_hosts = list(front.hosts()), list(models.hosts())
+        self.gateway_front_ip, self.gateway_models_ip, self.model_ip = str(front_hosts[9]), str(model_hosts[9]), str(model_hosts[10])
+        command = [self.gateway_front_ip if part == "10.248.0.10" else part for part in compose_service("gateway")["command"]]
+        override = {
+            "services": {
+                "gateway": {
+                    "container_name": self.gateway,
+                    "env_file": Tagged("!reset", []),
+                    "command": Tagged("!override", command),
+                    "environment": {
+                        "LITELLM_MASTER_KEY": "${LITELLM_MASTER_KEY}",
+                        "COMPTECH_GW_RECORD_KEY_PLATFORM_A": "${COMPTECH_GW_RECORD_KEY_PLATFORM_A}",
+                        "COMPTECH_GW_MODEL_API_BASE": f"http://{self.model_ip}:8000/v1",
+                        "COMPTECH_GW_EGRESS_LOG": "all",
+                    },
+                    "volumes": Tagged("!override", [f"{self.signin_dir}:/signin:ro", f"{self.records_dir}:/records"]),
+                    "networks": {"front": {"ipv4_address": self.gateway_front_ip},
+                                 "models": {"ipv4_address": self.gateway_models_ip}},
+                },
+                "model": {
+                    "container_name": self.model,
+                    "image": self.image,
+                    "entrypoint": Tagged("!override", [PYTHON, "/support/stub_model.py"]),
+                    "command": Tagged("!reset", []),
+                    "devices": Tagged("!reset", []),
+                    "volumes": Tagged("!override", [f"{SUPPORT}:/support:ro"]),
+                    "healthcheck": {"disable": True},
+                    "networks": {"models": {"ipv4_address": self.model_ip}},
+                },
+            },
+            "networks": {
+                "front": {"name": self.front_net, "ipam": Tagged("!override", {"config": [{"subnet": str(front)}]})},
+                "models": {"name": self.models_net, "ipam": Tagged("!override", {"config": [{"subnet": str(models)}]})},
+            },
+            "volumes": {"comptech-gw-weights": {"name": f"{self.prefix}-weights-unused"},
+                        "comptech-gw-records": {"name": f"{self.prefix}-records-unused"}},
+        }
+        return yaml.dump(override, Dumper=Dumper, sort_keys=False)
+
+    def __enter__(self) -> "ComposeStack":
+        try:
+            self.signin_dir = make_signin_dir("file", model_host="MODEL_HOST_PLACEHOLDER")
+            self.records_dir = Path(tempfile.mkdtemp(prefix="comptech-gw-test-records-"))
+            self.records_dir.chmod(0o733)
+            (self.folder / "empty.env").write_text("")
+            front, models = self._free_subnets()
+            (self.folder / "test.yaml").write_text(self._override(front, models))
+            rules = self.signin_dir / "signin.yaml"
+            rules.write_text(rules.read_text().replace("MODEL_HOST_PLACEHOLDER", f"{self.model_ip}:8000"))
+            self.started = True
+            self.compose("up", "-d", "--no-build", "--pull", "never")
+            docker("run", "-d", "--name", self.caller, "--network", self.front_net, "-v", f"{SUPPORT}:/support:ro",
+                   "--entrypoint", PYTHON, self.image, "-c", IDLE)
+            wait_for(lambda: READY_LINE in self.logs() or self._gateway_stopped(), 240, "the gateway to start")
+            if READY_LINE not in self.logs():
+                raise RuntimeError("the gateway stopped during start-up:\n" + self.logs()[-4000:])
+        except BaseException:
+            self.close()
+            raise
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def _gateway_stopped(self) -> bool:
+        return docker("inspect", "-f", "{{.State.Running}}", self.gateway, check=False).stdout.strip() != "true"
+
+    def logs(self) -> str:
+        result = docker("logs", self.gateway, check=False)
+        return result.stdout + result.stderr
+
+    def close(self) -> None:
+        failures = []
+        result = docker("rm", "-f", self.caller, check=False)
+        if result.returncode != 0 and "No such container" not in result.stderr:
+            failures.append(f"container {self.caller}: {result.stderr.strip()}")
+        if self.started:
+            result = self.compose("down", "--timeout", "30", check=False)  # this project's containers and networks only
+            if result.returncode != 0:
+                failures.append(f"docker compose down: {result.stderr.strip()[-2000:]}")
+        for path in (self.signin_dir, self.records_dir, self.folder):
+            if path is not None:
+                if path == self.records_dir:
+                    path.chmod(0o733)
+                shutil.rmtree(path, ignore_errors=True)
+        if failures:
+            raise RuntimeError("clean-up left things behind: " + "; ".join(failures))
+
+    def connect_from(self, container: str, attempts: list) -> list[str]:
+        script = (SUPPORT / "connect_probe.py").read_text()
+        return json.loads(docker("exec", "-i", container, PYTHON, "-c", script, stdin=json.dumps(attempts), timeout=120).stdout)
+
+    def call(self, token: str) -> dict:
+        request = {"method": "POST", "url": f"http://{self.gateway_front_ip}:4000/v1/chat/completions",
+                   "body": json.dumps({"model": "local-model", "messages": [{"role": "user", "content": "hello"}]}),
+                   "token": token, "headers": None}
+        result = docker("exec", "-i", self.caller, PYTHON, "/support/probe.py", stdin=json.dumps([request]), check=False)
+        return json.loads(result.stdout)[0] if result.returncode == 0 else {"status": -1, "body": result.stderr}
+
+    def token(self, app: str = "report-writer") -> str:
+        from tests.comptech.tokens import make_token, rsa_key
+
+        return make_token(rsa_key(STACK_KEY), "key-1", ISSUER, app=app)
+
+
+def _started_seconds_ago(started_at: str) -> float:
+    from datetime import datetime, timezone
+
+    try:
+        started = datetime.strptime(started_at[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return float("inf")
+    return (datetime.now(timezone.utc) - started).total_seconds()
+
+
+ALREADY_RESTARTING_SECONDS = 15 * 60
+
 
 def server_snapshot() -> dict:
-    """What must not change while the tests run: each datamesh- container's start time, by container ID, and
-    Docker's own start time. Listing and reading only; nothing is changed."""
+    """What must not change while the tests run: each datamesh- container's start time and restart count, by
+    container ID, whether Docker was already restarting it then, and Docker's own start time. Listing and
+    reading only; nothing is changed."""
     ids = docker("ps", "-aq", "--no-trunc", "--filter", "name=^datamesh-").stdout.split()
     starts = {}
     if ids:
-        out = docker("inspect", "-f", "{{.Id}} {{.Name}} {{.State.StartedAt}} {{.RestartCount}}", *ids, check=False).stdout
-        starts = {line.split()[0]: tuple(line.split()[1:]) for line in out.splitlines() if line.strip()}
+        out = docker("inspect", "-f", "{{.Id}} {{.Name}} {{.State.StartedAt}} {{.RestartCount}} {{.State.Restarting}}", *ids,
+                     check=False).stdout
+        for line in out.splitlines():
+            if not line.strip():
+                continue
+            cid, name, started, count, restarting = line.split()
+            already = restarting == "true" or (int(count) > 0 and _started_seconds_ago(started) < ALREADY_RESTARTING_SECONDS)
+            starts[cid] = (name, started, int(count), already)
     daemon = subprocess.run(["systemctl", "show", "docker", "-p", "ActiveEnterTimestamp"], capture_output=True, text=True).stdout.strip()
     return {"containers": starts, "docker": daemon}
 
 
 def restarted_since(before: dict) -> list[str]:
-    """datamesh- containers that existed before and after and were started again in between; Docker itself if it
-    restarted. Not counted, because they are DataMesh's own doing: a container its sessions created or removed
-    meanwhile, and one that Docker restarted under its own restart policy after it failed (its restart count
-    went up; one of DataMesh's lab containers does this every minute). A DataMesh session restarting its own
-    container by hand during the run would still be reported here; the message names it, for a person to judge."""
+    """datamesh- containers that existed before and after and were started again in between, and Docker itself
+    if it restarted. One exception: a container that was already restarting under its own restart policy at the
+    first snapshot (Docker was restarting it, or it had restarted within the last 15 minutes) may go on doing so.
+    Any other restart is reported, by name, for a person to judge: even one by Docker's restart policy, since
+    this run's load could have caused it."""
     after = server_snapshot()
     changed = []
-    for cid, (name, old, count) in before["containers"].items():
+    for cid, (name, old, count, already) in before["containers"].items():
         if cid in after["containers"]:
-            _, new, new_count = after["containers"][cid]
-            if new != old and int(new_count) == int(count):
-                changed.append(f"{name} started {old} then {new}")
+            _, new, new_count, _ = after["containers"][cid]
+            if (new != old or new_count != count) and not already:
+                changed.append(f"{name} started {old} then {new} (restarts {count} then {new_count})")
     if after["docker"] != before["docker"]:
         changed.append(f"Docker itself: {before['docker']} then {after['docker']}")
     return changed
@@ -555,10 +815,12 @@ def probe_from(container: str, requests: list[dict], python: str = PYTHON) -> li
 
 
 def gpu_ready() -> str | None:
-    """Why the GPU tests cannot run here, or None when they can: the GPU through CDI, the weights volume and the
-    vLLM image must all be present already. The tests never pull an image or download weights."""
+    """Why the GPU tests cannot run here, or None when they can: the GPU through CDI, the lock file, the weights
+    volume and the vLLM image must all be present already. The tests never pull an image or download weights."""
     if "nvidia.com/gpu" not in docker("info", "-f", "{{json .CDISpecDirs}} {{json .DiscoveredDevices}}", check=False).stdout:
         return "needs the GPU through CDI (NVIDIA's container toolkit; plan-step-6.md, decision 2)"
+    if not (MODEL_SERVER / "weights.lock").is_file():
+        return "needs model-server/weights.lock (plan-step-6.md, decision 1 and task 2)"
     if docker("volume", "inspect", "comptech-gw-weights", check=False).returncode != 0:
         return "needs the weights volume comptech-gw-weights (plan-step-6.md, decision 1 and task 2)"
     if docker("image", "inspect", vllm_settings()["image"], check=False).returncode != 0:

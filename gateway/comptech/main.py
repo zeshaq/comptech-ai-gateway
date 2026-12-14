@@ -95,6 +95,11 @@ if _problems:
     guard.stop(_problems)
 # From here on the gateway connects only to the model servers, key sets and record keepers just checked (step 6).
 egress.restrict_to(guard.outgoing_endpoints(_SETTINGS, RULES_FILE, os.environ))
+# Prove it: an unlisted private address must be refused (a UDP connect sends nothing). Then log the list.
+_egress_problem = egress.self_test()
+if _egress_problem:
+    guard.stop([_egress_problem])
+print(egress.summary(), file=_sys.stderr, flush=True)
 MODEL_NAMES: Final = guard.model_names(_SETTINGS)
 # Which models each application may call (step 5), worked out once.
 RULES: Final = ModelRules(RULES_FILE)

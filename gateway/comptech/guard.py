@@ -438,13 +438,27 @@ def outgoing_endpoints(settings: object, rules: object, environ: Mapping[str, st
 FORWARDING_FILES: Final = ("/proc/sys/net/ipv4/ip_forward", "/proc/sys/net/ipv6/conf/all/forwarding")
 
 
-def forwarding_problems(read: Callable[[str], str] | None = None) -> list[str]:
-    """The gateway joins two networks; it must not pass traffic between them (step 6). Docker turns IPv4
-    forwarding on inside containers, so the gateway is started with --sysctl net.ipv4.ip_forward=0."""
+def network_interfaces() -> list[str] | None:
+    """The container's network interfaces other than loopback; None when they cannot be read."""
+    try:
+        return sorted(n for n in os.listdir("/sys/class/net") if n != "lo")
+    except OSError:
+        return None
+
+
+def forwarding_problems(read: Callable[[str], str] | None = None, interfaces: list[str] | None = None) -> list[str]:
+    # interfaces: the container's network interfaces other than loopback (read from /sys/class/net when None).
+    """A gateway that joins two networks must not pass traffic between them (step 6). Docker turns IPv4
+    forwarding on inside containers, so such a gateway is started with --sysctl net.ipv4.ip_forward=0. With one
+    network there is nothing to pass traffic to, and the check does not apply: Kubernetes and OpenShift treat
+    that setting as unsafe and would refuse it."""
     def _read(path: str) -> str:
         with open(path, encoding="ascii") as f:
             return f.read()
 
+    interfaces = network_interfaces() if interfaces is None else interfaces
+    if interfaces is not None and len(interfaces) <= 1:
+        return []  # one network (when the list cannot be read, forwarding must be off, to be safe)
     read = read or _read
     problems = []
     for path in FORWARDING_FILES:

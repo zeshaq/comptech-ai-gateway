@@ -53,7 +53,7 @@ docker run --rm --name comptech-gw-manual -p 127.0.0.1:4000:4000 \
   comptech-gw:<tag>
 ```
 
-The `.env` file holds `LITELLM_MASTER_KEY` and `COMPTECH_GW_MODEL_API_KEY` (the key the model server expects; at least 32 characters for the step 6 model server). The gateway refuses to start unless traffic forwarding is off inside its container (`--sysctl net.ipv4.ip_forward=0`; Docker turns it on by default). A published port like this one needs a network with a route out; the step 6 stack (`model-server/compose.yaml`, below) publishes none.
+The `.env` file holds `LITELLM_MASTER_KEY` and `COMPTECH_GW_MODEL_API_KEY` (the key the model server expects; at least 32 characters for the step 6 model server). A gateway that joins more than one network refuses to start unless traffic forwarding is off inside its container (`--sysctl net.ipv4.ip_forward=0`; Docker turns it on by default). With one network, as here, the setting does not matter; it is shown so that the command also works on two. A published port like this one needs a network with a route out; the step 6 stack (`model-server/compose.yaml`, below) publishes none.
 
 ## Sign-in (step 2)
 
@@ -164,11 +164,12 @@ The plan is `docs/comptech/plan-step-6.md`. The model server is vLLM (Apache 2.0
 
 | File | What it is |
 |---|---|
-| `model-server/compose.yaml` | The stack: the gateway, the model server and the weights check, on two internal networks. `comptech-gw-models` (10.248.1.0/24) is also isolated: only the gateway (10.248.1.10) and the model server (10.248.1.20) are on it, and the server itself has no address there. `comptech-gw-front` (10.248.0.0/24) is the callers' side: the gateway is at 10.248.0.10, port 4000. No port is published. |
+| `model-server/compose.yaml` | The stack: the gateway and the model server, on two internal networks. Needs Docker 28 or later, since older versions may ignore the "isolated" setting without a word. `comptech-gw-models` (10.248.1.0/24) is also isolated: only the gateway (10.248.1.10) and the model server (10.248.1.20) are on it, and the server itself has no address there. `comptech-gw-front` (10.248.0.0/24) is the callers' side: the gateway is at 10.248.0.10, port 4000. No port is published. |
 | `model-server/fetch_weights.py` | Downloads exactly the lock file's files (`fetch`), or checks a download (`check`). Standard library only. |
 | `model-server/make_lock.py` | Writes the lock file once, from Hugging Face's own record of one revision. Standard library only. |
 | `model-server/weights.lock` | The lock file: source, revision, every file with its size and SHA-256, model type, licence. Written after the owner chooses the model; it is the owner's word. |
-| `model-server/key_guard.py` | Loaded into vLLM: the key on every route except `GET /health`. |
+| `model-server/launch_model.py` | The model server's entry point. At every start, whoever starts it, it checks the key's length and the weights against the lock file, with no network, and only then becomes `vllm serve`. |
+| `model-server/key_guard.py` | Loaded into vLLM as a "middleware" (a small piece of code vLLM's web server runs on every request before its own): the key on every route except `GET /health`. |
 | `model-server/licences/` | The standard Apache 2.0 and MIT texts that a model's licence file is compared with. |
 | `model-server/env.example` | The settings the stack needs in `model-server/.env` (never committed). |
 
@@ -176,8 +177,10 @@ The plan is `docs/comptech/plan-step-6.md`. The model server is vLLM (Apache 2.0
 
 - **Only the gateway reaches the model server**, by its fixed address, never by a name (a container named like it on another network cannot answer instead). Programs on the server and other containers cannot reach it.
 - **No route out** for either container. The gateway passes nothing between its two networks (`net.ipv4.ip_forward=0`, checked at start). The front network cannot be isolated, since callers on the server must reach the gateway, so the gateway's own connection check refuses every address that the rules file does not name, the server's own included.
-- **A key on every route** of the model server (`COMPTECH_GW_MODEL_API_KEY` in `.env`, at least 32 characters; vLLM refuses to start otherwise). vLLM's own key setting leaves `/invocations`, `/tokenize`, `/detokenize` and `/metrics` open; `key_guard.py` closes them.
-- **The weights are the named ones**, checked before every start of the model server (the `weights-check` service, with no network).
+- **A key on every route** of the model server (`COMPTECH_GW_MODEL_API_KEY` in `.env`, at least 32 characters; the model server's entry point stops before vLLM starts otherwise). vLLM's own key setting leaves `/invocations`, `/tokenize`, `/detokenize` and `/metrics` open; `key_guard.py` closes them.
+- **The weights are the named ones**, checked at every start of the model server by its entry point, with no network: after `docker compose up`, after a crash and after a reboot alike. Anything else in the volume, such as a folder left by a stopped download, stops it too.
+- **The gateway listens on its front address only**, so the model server finds nothing to call on the gateway. The gateway is read-only too, with limits on memory, processor cores and processes.
+- **The gateway proves its narrowed connection check at start:** it tries an unlisted private address in a way that sends nothing, stops unless that is refused, and then logs the list it may connect to. A host in the rules file given as a name is looked up once, at start; a later answer with any other address is refused and logged.
 - **vLLM runs hardened and pinned:** its image by fingerprint, user 65532, read-only, no extra Linux powers, its own shared memory, at most 32 GB of memory, 8 processor cores and 85% of the GPU, logs of at most 3 × 10 MB. Prefix caching (shared memory of earlier calls between applications) is off; reading images is off; the model's "thinking" is off; prompts are not logged; no code that came with the weights is run.
 
 **Getting the weights, once** (after the owner's word on the model; plan-step-6.md, decision 1):
@@ -197,9 +200,9 @@ docker run --rm --name comptech-gw-fetch --network comptech-gw-fetch-net --user 
 docker network rm comptech-gw-fetch-net
 ```
 
-The volume must be writable by user 65532 the first time (`docker run --rm --user 0 -v comptech-gw-weights:/weights --network none --entrypoint chown comptech-gw:<tag> 65532 /weights`). Only the three things the program needs are mounted, never the folder, which holds `.env`.
+The volume must be writable by user 65532 the first time (`docker run --rm --name comptech-gw-chown --user 0 -v comptech-gw-weights:/weights --network none --entrypoint chown comptech-gw:<tag> 65532 /weights`). Only the three things the program needs are mounted, never the folder, which holds `.env`.
 
-**Starting the stack** (after the GPU is reachable through CDI; plan-step-6.md, decision 2): copy `model-server/env.example` to `model-server/.env`, fill it in, then from `model-server/` run `docker compose up -d`. Callers on this server use `http://10.248.0.10:4000`. The rules file names the model server as `local-model: {kind: own, host: "10.248.1.20:8000"}`.
+**Starting the stack** (after the GPU is reachable through CDI, the Container Device Interface: a small file that tells Docker how to hand the GPU to a container; plan-step-6.md, decision 2): copy `model-server/env.example` to `model-server/.env`, fill it in, then from `model-server/` run `docker compose up -d`. Callers on this server use `http://10.248.0.10:4000`. The rules file names the model server as `local-model: {kind: own, host: "10.248.1.20:8000"}`.
 
 ## Test
 
@@ -215,7 +218,7 @@ The image tests run when `COMPTECH_GW_IMAGE` names a built image:
 COMPTECH_GW_IMAGE=comptech-gw:<tag> pytest tests/comptech
 ```
 
-They start containers on an internal Docker network (no route out) with a stub model server, a logging name server and a probe. `test_model_server_image.py` builds the step 6 stack instead (two networks, the stub in vLLM's place), and checks that no `datamesh-` container or Docker itself restarted during the run. `test_model_server_gpu.py` runs vLLM with the real model, as the stack file does; it is skipped, with the reason, until the GPU is reachable through CDI, the weights volume exists and the vLLM image is present (it never pulls or downloads). Every name begins `comptech-gw-test-`. No host port is used. Each run removes exactly what it made, never by name filter and never with `prune`. Docker's own address pools are used up on this server, so test networks take a small range inside `10.247.0.0/16` (set `COMPTECH_GW_TEST_SUBNET_POOL` to change it).
+They start containers on an internal Docker network (no route out) with a stub model server, a logging name server and a probe. `test_model_server_image.py` builds the step 6 stack instead (two networks, the stub in vLLM's place), starts `model-server/compose.yaml` itself with `docker compose` (with a second file that renames everything for the test run), and checks that no `datamesh-` container or Docker itself restarted during the run. `test_model_server_gpu.py` runs vLLM with the real model, as the stack file does; it is skipped, with the reason, until the GPU is reachable through CDI, the lock file and the weights volume exist and the vLLM image is present (it never pulls or downloads). Every name begins `comptech-gw-test-`. No host port is used. Each run removes exactly what it made, never by name filter and never with `prune`. Docker's own address pools are used up on this server, so test networks take a small range inside `10.247.0.0/16` (set `COMPTECH_GW_TEST_SUBNET_POOL` to change it).
 
 ## Remaking `requirements.txt`
 

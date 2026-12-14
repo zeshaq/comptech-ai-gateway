@@ -127,14 +127,19 @@ def narrowed(monkeypatch):
     monkeypatch.setattr(egress, "_narrowed", False)
     monkeypatch.setattr(egress, "_allowed_endpoints", set())
     monkeypatch.setattr(egress, "_name_ports", {})
+    monkeypatch.setattr(egress, "_fixed", {})
     monkeypatch.setattr(egress, "_allowed_names", set())
     monkeypatch.setattr(socket, "getaddrinfo", socket.getaddrinfo)
 
     def restrict(endpoints, answers=None):
-        """answers: what the name server would say, so no real lookup is made."""
+        """answers: what the name server would say, so no real lookup is made. The dict may be changed later,
+        to play a name server whose answer changes. A name it does not hold fails to resolve."""
         if answers is not None:
             def fake(host, port, family=0, type=0, proto=0, flags=0):
-                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (a, port or 0)) for a in answers.get(host, [])]
+                if host not in answers:
+                    raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+                return [(socket.AF_INET6 if ":" in a else socket.AF_INET, socket.SOCK_STREAM, 6, "", (a, port or 0))
+                        for a in answers[host]]
             monkeypatch.setattr(socket, "getaddrinfo", fake)
         egress.restrict_to(endpoints)
 
@@ -168,19 +173,73 @@ def test_after_narrowing_outside_addresses_still_refused_as_before(narrowed):
         connect("203.0.113.9", 80)
 
 
-def test_named_endpoint_allowed_at_the_addresses_its_lookup_returned(narrowed):
+def test_named_endpoint_fixed_at_start_up_at_the_addresses_its_lookup_returned(narrowed, capsys):
     narrowed([("vllm", 8000), ("keeper.svc", 443)], answers={"vllm": ["10.248.1.20"], "keeper.svc": ["10.9.9.9", "8.8.8.8"]})
-    with pytest.raises(PermissionError):
-        connect("10.248.1.20", 8000)  # not looked up yet
+    connect("10.248.1.20", 8000)  # looked up once, inside restrict_to
     egress._hook("socket.getaddrinfo", ("vllm", 8000, 0, 0, 0, 0))  # the name is approved for lookups
-    socket.getaddrinfo("vllm", 8000)
-    socket.getaddrinfo("keeper.svc", 443)
+    assert "comptech-egress: fixed 'vllm' at 10.248.1.20" in capsys.readouterr().err
+    socket.getaddrinfo("vllm", 8000)  # the same answer again: fine
     connect("10.248.1.20", 8000)
     connect("10.9.9.9", 443)
     with pytest.raises(PermissionError):
         connect("10.248.1.20", 443)  # the name's own port only
     with pytest.raises(PermissionError):
         connect("8.8.8.8", 443)  # an outside answer is never allowed
+
+
+def test_a_changed_answer_is_refused_and_never_widens(narrowed, capsys):
+    """A name server that later answers with another address (the server's own, say) cannot widen the list."""
+    answers = {"keycloak": ["10.248.0.7"]}
+    narrowed([("keycloak", 8443)], answers=answers)
+    answers["keycloak"] = ["10.248.0.1"]
+    with pytest.raises(PermissionError, match="fixed at 10.248.0.7"):
+        socket.getaddrinfo("keycloak", 8443)
+    assert "comptech-egress: refused lookup answer 'keycloak' -> 10.248.0.1" in capsys.readouterr().err
+    with pytest.raises(PermissionError):
+        connect("10.248.0.1", 8443)
+    connect("10.248.0.7", 8443)  # the fixed address stays allowed
+    answers["keycloak"] = ["10.248.0.7", "10.248.0.1"]  # adding an address is a change too
+    with pytest.raises(PermissionError):
+        socket.getaddrinfo("keycloak", 8443)
+
+
+def test_a_name_unknown_at_start_up_is_fixed_at_its_first_answer(narrowed, capsys):
+    answers = {}
+    narrowed([("keeper.svc", 443)], answers=answers)
+    assert "could not look up 'keeper.svc' at start-up" in capsys.readouterr().err
+    with pytest.raises(PermissionError):
+        connect("10.9.9.9", 443)
+    answers["keeper.svc"] = ["10.9.9.9"]
+    socket.getaddrinfo("keeper.svc", 443)
+    connect("10.9.9.9", 443)
+    answers["keeper.svc"] = ["10.9.9.10"]
+    with pytest.raises(PermissionError):
+        socket.getaddrinfo("keeper.svc", 443)
+
+
+def test_self_test_passes_when_narrowed_and_fails_when_not(narrowed, monkeypatch, capsys):
+    """The unit tests do not add the audit hook to their own process (it could never be removed), so a socket
+    class here passes each connect through the hook, as Python does once the hook is added."""
+    narrowed([("10.248.1.20", 8000)])
+    plain = socket.socket
+
+    class Checked(plain):
+        def connect(self, address):
+            egress._hook("socket.connect", (self, address))
+            return super().connect(address)
+
+    monkeypatch.setattr(socket, "socket", Checked)
+    assert egress.self_test() is None
+    assert "comptech-egress: self-test: the unlisted address 10.255.255.254 was refused" in capsys.readouterr().err
+    monkeypatch.setattr(socket, "socket", plain)  # no hook: a UDP connect is allowed, and sends nothing
+    problem = egress.self_test()
+    assert problem is not None and "10.255.255.254" in problem
+
+
+def test_summary_lists_hosts_and_ports(narrowed):
+    narrowed([("10.248.1.20", 8000), ("keycloak", 8443), ("keeper.svc", 443)], answers={"keycloak": ["10.248.0.7"]})
+    assert egress.summary() == ("comptech-egress: narrowed to 10.248.1.20:8000; keeper.svc:443 at not yet looked up; "
+                                "keycloak:8443 at 10.248.0.7; loopback")
 
 
 def test_lookups_of_other_names_do_not_widen(narrowed):

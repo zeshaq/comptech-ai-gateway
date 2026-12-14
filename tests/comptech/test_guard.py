@@ -566,10 +566,13 @@ def test_outgoing_endpoints_ignore_odd_values():
     assert guard.outgoing_endpoints({"model_list": [{"litellm_params": {"api_base": 5}}, "x"]}, {"issuers": ["x", {"record": "x"}]}, {}) == set()
 
 
+TWO = ["eth0", "eth1"]
+
+
 def test_forwarding_must_be_off():
     values = {"/proc/sys/net/ipv4/ip_forward": "0\n", "/proc/sys/net/ipv6/conf/all/forwarding": "0\n"}
-    assert guard.forwarding_problems(values.__getitem__) == []
-    problems = guard.forwarding_problems({**values, "/proc/sys/net/ipv4/ip_forward": "1\n"}.__getitem__)
+    assert guard.forwarding_problems(values.__getitem__, TWO) == []
+    problems = guard.forwarding_problems({**values, "/proc/sys/net/ipv4/ip_forward": "1\n"}.__getitem__, TWO)
     assert problems == ["Traffic forwarding must be off inside the gateway (/proc/sys/net/ipv4/ip_forward is '1'): "
                         "start it with --sysctl net.ipv4.ip_forward=0."]
 
@@ -580,6 +583,28 @@ def test_forwarding_unreadable_is_a_problem_but_no_ipv6_is_not():
             raise FileNotFoundError(path)
         raise PermissionError(path)
 
-    assert guard.forwarding_problems(read) == [
+    assert guard.forwarding_problems(read, TWO) == [
         "Traffic forwarding must be off inside the gateway (/proc/sys/net/ipv4/ip_forward is 'unreadable'): "
         "start it with --sysctl net.ipv4.ip_forward=0."]
+
+
+def test_forwarding_does_not_matter_on_one_network():
+    """Kubernetes and OpenShift treat net.ipv4.ip_forward as an unsafe setting; with one network there is nothing
+    to pass traffic to."""
+    on = {"/proc/sys/net/ipv4/ip_forward": "1\n", "/proc/sys/net/ipv6/conf/all/forwarding": "1\n"}.__getitem__
+    assert guard.forwarding_problems(on, ["eth0"]) == []
+    assert guard.forwarding_problems(on, []) == []
+    assert len(guard.forwarding_problems(on, ["eth0", "eth1"])) == 2
+
+
+def test_network_interfaces_leave_out_loopback(monkeypatch):
+    monkeypatch.setattr(guard.os, "listdir", lambda path: ["lo", "eth1", "eth0"])
+    assert guard.network_interfaces() == ["eth0", "eth1"]
+
+    def fail(path):
+        raise OSError(path)
+
+    monkeypatch.setattr(guard.os, "listdir", fail)
+    assert guard.network_interfaces() is None
+    on = {"/proc/sys/net/ipv4/ip_forward": "1\n", "/proc/sys/net/ipv6/conf/all/forwarding": "0\n"}.__getitem__
+    assert len(guard.forwarding_problems(on)) == 1  # cannot tell how many networks: forwarding must be off

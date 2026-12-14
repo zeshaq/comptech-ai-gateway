@@ -461,10 +461,17 @@ def test_no_outbound_attempts(stack):
     sends = [l for l in witnessed if l.startswith(("socket.connect ", "socket.sendto ", "socket.sendmsg "))]
     lookups = [l for l in witnessed if l.startswith(("socket.getaddrinfo ", "socket.gethostbyname ", "socket.gethostbyaddr "))]
     assert any(f"('{stub_ip}', 8000)" in l for l in sends), "the witness did not see the call to the stub"
-    assert [l for l in sends if f"('{stub_ip}', 8000)" not in l and "family=1 " not in l + " "] == []
+    # The one other: main.py's self-test (step 6) names an unlisted private address on a UDP socket, which sends
+    # nothing, and the gateway's own check refuses it, once, at start.
+    self_test = "socket.connect family=2 ('10.255.255.254', 9)"
+    assert sends.count(self_test) == 1, sends
+    assert [l for l in sends if f"('{stub_ip}', 8000)" not in l and "family=1 " not in l + " " and l != self_test] == []
     assert all(l.split(" ")[1] in ("'stub'", "'0.0.0.0'", f"'{stub_ip}'") for l in lookups), lookups
     egress = stack.egress_lines()
-    assert [l for l in egress if l != f"allowed connect '{stub_ip}' 8000"] == []
+    start_up = [f"fixed 'stub' at {stub_ip}", "refused connect '10.255.255.254' 9",
+                "self-test: the unlisted address 10.255.255.254 was refused", f"narrowed to stub:8000 at {stub_ip}; loopback"]
+    assert [l for l in egress if l in start_up] == start_up, egress
+    assert [l for l in egress if l != f"allowed connect '{stub_ip}' 8000" and l not in start_up] == []
 
 
 def test_connection_check_refuses_outside_addresses_in_image():

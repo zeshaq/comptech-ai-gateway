@@ -17,9 +17,11 @@ What it guarantees:
   files and the older weight formats, which can run code when loaded, are refused. So are settings that
   name code or other repositories (``auto_map``), and a model type other than the lock's.
 - The licence file must match a standard Apache 2.0 or MIT text kept in licences/, apart from spacing,
-  the copyright line, and quotation marks.
+  quotation marks, and short copyright lines of a fixed form. A sentence can still hide in a copyright
+  line, so make_lock.py prints every line that is not in the standard text, for a person to read.
 
-"check" compares <dest>/model with the lock: every file, its size and fingerprint, and no other files.
+"check" compares <dest>/model with the lock: every file, its size and fingerprint, and no other files. Anything
+else in <dest> (a folder left by a stopped download, for example) is refused too. It opens no link.
 """
 
 import argparse
@@ -29,6 +31,7 @@ import os
 import re
 import shutil
 import ssl
+import stat
 import sys
 import urllib.error
 import urllib.parse
@@ -46,11 +49,13 @@ REDIRECT_HOSTS: Final = frozenset({
     "cdn-lfs.huggingface.co", "cdn-lfs-us-1.huggingface.co",
 })
 MAX_REDIRECTS: Final = 3
+# The plan's names (plan-step-6.md, "What the lock file may list"), plus three that the models in its table
+# need, all plain JSON: video_preprocessor_config.json (A, Qwen3.5-4B), special_tokens_map.json (D and E) and
+# added_tokens.json (E). Nothing that holds a program or a binary tokenizer. One chat template file only.
 ALLOWED_NAMES: Final = frozenset({
-    "config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json", "tokenizer.model",
-    "special_tokens_map.json", "added_tokens.json", "vocab.json", "merges.txt", "chat_template.jinja",
-    "chat_template.json", "preprocessor_config.json", "video_preprocessor_config.json", "processor_config.json",
-    "model.safetensors.index.json", "LICENSE", "LICENSE.txt",
+    "config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt",
+    "chat_template.jinja", "preprocessor_config.json", "model.safetensors.index.json", "LICENSE",
+    "video_preprocessor_config.json", "special_tokens_map.json", "added_tokens.json",
 })
 NAME: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 WEIGHTS_NAME: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.safetensors")
@@ -59,6 +64,12 @@ REVISION: Final = re.compile(r"[0-9a-f]{40}")
 SHA256: Final = re.compile(r"[0-9a-f]{64}")
 MODEL_TYPE: Final = re.compile(r"[a-z0-9_]{1,64}")
 LICENCES: Final = {"apache-2.0": "Apache-2.0.txt", "mit": "MIT.txt"}
+LICENCE_FILES: Final = ("LICENSE",)
+# A copyright holder: at most 60 letters, digits, spaces and . , & ( ) ' -
+HOLDER: Final = r"[A-Za-z0-9][A-Za-z0-9 .,&()'-]{0,59}"
+YEARS: Final = r"[0-9]{4}(?:-[0-9]{4})?"
+# An MIT copyright line, after spacing is made single: "Copyright (c) 2025 Example Labs.", "(c) Microsoft Corporation."
+MIT_COPYRIGHT: Final = re.compile(rf"(?:Copyright(?: \(c\)| \u00a9)?|\(c\)|\u00a9) (?:{YEARS},? )?{HOLDER}")
 LOCK_KEYS: Final = frozenset({"format", "source", "repo", "revision", "model_type", "licence", "licence_file",
                               "licence_without_file", "files", "total_bytes"})
 FILE_KEYS: Final = frozenset({"name", "size", "sha256"})
@@ -125,8 +136,8 @@ def lock_problems(lock: object) -> list[str]:
     if licence_file is None:
         if lock.get("licence_without_file") is not True:
             problems.append("A model without a licence file needs licence_without_file: true, which only the owner's word allows.")
-    elif licence_file not in ("LICENSE", "LICENSE.txt") or licence_file not in names:
-        problems.append("The lock file's licence_file must be one of its files, LICENSE or LICENSE.txt.")
+    elif licence_file not in LICENCE_FILES or licence_file not in names:
+        problems.append("The lock file's licence_file must be one of its files, LICENSE.")
     elif lock.get("licence_without_file") is not False:
         problems.append("licence_without_file must be false when the model has a licence file.")
     sizes = [e.get("size") for e in files if isinstance(e, dict)]
@@ -164,16 +175,18 @@ def licence_matches(text: str, licence: str, texts: Path = HERE / "licences") ->
         if given in (head, _normal_text(standard)):  # without the appendix, or with it left unfilled
             return True
         before, after = (_normal_text(p) for p in appendix.split("Copyright [yyyy] [name of copyright owner]", 1))
-        pattern = (re.escape(head + " " + before) + r" Copyright [0-9]{4}(?:-[0-9]{4})? [A-Za-z0-9][A-Za-z0-9 .,&()'-]{0,59} "
-                   + re.escape(after))
+        pattern = re.escape(head + " " + before) + rf" Copyright {YEARS} {HOLDER} " + re.escape(after)
         return re.fullmatch(pattern, given) is not None
     # MIT: the standard text, after a title and copyright lines. Another short line is allowed only when it is
     # part of a copyright holder's name ("Microsoft." above "Copyright (c) Microsoft Corporation.").
     start = text.find("Permission is hereby granted")
     if start < 0 or _normal_text(text[start:]) != _normal_text(standard):
         return False
-    lines = [line.strip() for line in text[:start].splitlines() if line.strip()]
-    copyrights = [line for line in lines if re.match(r"(?:Copyright\b|\(c\)|\u00a9)", line)]
+    lines = [" ".join(line.split()) for line in text[:start].splitlines() if line.strip()]
+    starts = [line for line in lines if re.match(r"(?:Copyright\b|\(c\)|\u00a9)", line)]
+    copyrights = [line for line in starts if MIT_COPYRIGHT.fullmatch(line)]
+    if len(copyrights) != len(starts):
+        return False  # a copyright line longer or odder than the fixed form
     for line in lines:
         if line in ("MIT License", "The MIT License", "The MIT License (MIT)") or line in copyrights:
             continue
@@ -181,6 +194,22 @@ def licence_matches(text: str, licence: str, texts: Path = HERE / "licences") ->
         if not (0 < len(holder) <= 60 and any(holder in c for c in copyrights)):
             return False
     return bool(copyrights)
+
+
+def licence_lines_to_read(text: str, licence: str, texts: Path = HERE / "licences") -> list[str]:
+    """The licence file's lines that are not lines of the standard text: copyright lines, titles, and any line
+    wrapped differently. make_lock.py prints them, for a person to read before the owner's "yes"."""
+    standard = {_normal_text(line) for line in (texts / LICENCES[licence]).read_text(encoding="utf-8").splitlines()}
+    return [line.strip() for line in text.splitlines() if line.strip() and _normal_text(line) not in standard]
+
+
+def read_no_link(path: Path) -> bytes:
+    """A plain file's bytes, never through a link."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise OSError(f"{path.name} is not a plain file")
+        return f.read()
 
 
 def _keys_anywhere(value: object) -> Iterator[str]:
@@ -200,7 +229,7 @@ def content_problems(folder: Path, lock: dict, texts: Path = HERE / "licences") 
         if not entry["name"].endswith(".json"):
             continue
         try:
-            data = json.loads((folder / entry["name"]).read_text(encoding="utf-8"))
+            data = json.loads(read_no_link(folder / entry["name"]).decode("utf-8"))
         except (OSError, UnicodeDecodeError, ValueError):
             problems.append(f"{entry['name']} is not readable JSON.")
             continue
@@ -211,7 +240,7 @@ def content_problems(folder: Path, lock: dict, texts: Path = HERE / "licences") 
             problems.append(f"config.json says the model type is {found!r}, not {lock['model_type']!r} as the lock file says.")
     if lock["licence_file"] is not None:
         try:
-            text = (folder / lock["licence_file"]).read_text(encoding="utf-8")
+            text = read_no_link(folder / lock["licence_file"]).decode("utf-8")
         except (OSError, UnicodeDecodeError):
             text = ""
         if not licence_matches(text, lock["licence"], texts):
@@ -320,26 +349,36 @@ def fetch(lock: dict, dest: Path, *, source: str = SOURCE, open_kwargs: dict | N
 
 # ----- checking a download -----
 def check(lock: dict, dest: Path, texts: Path = HERE / "licences") -> list[str]:
-    """dest/model against the lock: exactly its files, each the right size and fingerprint. [] when all is well."""
+    """dest/model against the lock: exactly its files, each the right size and fingerprint, and nothing else in
+    dest. [] when all is well."""
     folder = Path(dest) / FINAL_FOLDER
     if folder.is_symlink() or not folder.is_dir():
         return [f"{folder} is not a folder of downloaded weights."]
     expected = {e["name"]: e for e in lock["files"]}
     problems = []
+    others = sorted(p.name for p in Path(dest).iterdir() if p.name != FINAL_FOLDER)
+    if others:
+        problems.append(f"The weights volume holds more than the model folder: {', '.join(others)}. "
+                        "Remove them on purpose (a folder named .incoming-... is left by a stopped download).")
     present = sorted(p.name for p in folder.iterdir())
     extra = [n for n in present if n not in expected]
     if extra:
         problems.append(f"Files the lock file does not name: {', '.join(extra)}.")
     for name, entry in expected.items():
-        path = folder / name
-        if path.is_symlink() or not path.is_file():
+        digest = hashlib.sha256()
+        try:
+            fd = os.open(folder / name, os.O_RDONLY | os.O_NOFOLLOW)  # a link is refused here, not followed
+        except OSError:
             problems.append(f"{name} is missing, or is not a plain file.")
             continue
-        digest = hashlib.sha256()
-        with open(path, "rb") as f:
+        with os.fdopen(fd, "rb") as f:
+            status = os.fstat(f.fileno())
+            if not stat.S_ISREG(status.st_mode):
+                problems.append(f"{name} is missing, or is not a plain file.")
+                continue
             while chunk := f.read(CHUNK):
                 digest.update(chunk)
-        if path.stat().st_size != entry["size"] or digest.hexdigest() != entry["sha256"]:
+        if status.st_size != entry["size"] or digest.hexdigest() != entry["sha256"]:
             problems.append(f"{name} differs from the lock file (size or fingerprint).")
     return problems or content_problems(folder, lock, texts)
 

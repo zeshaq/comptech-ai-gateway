@@ -30,8 +30,17 @@ Narrowed after start-up reads the rules (step 6): ``restrict_to`` names the only
 hosts and ports the gateway may connect to, which are the model servers and record keepers
 in the rules file, and the key-set addresses of its issuers. After that, every other
 address is refused, even a private one such as the server's own address on a Docker
-network. Loopback stays allowed. For a host given as a name, the addresses that Python's
-own lookup (``socket.getaddrinfo``) returns for that name are allowed with its ports.
+network. Loopback stays allowed.
+
+A host given as a name is looked up once, inside ``restrict_to``, and its addresses are fixed:
+those private addresses are allowed with that name's ports, for the life of the process. A
+later lookup of the name whose answer holds any other address is refused and logged, so a
+changed or forged name-server answer cannot widen the list. If the name cannot be looked up
+at start-up, its first answer later is the one fixed (and logged).
+
+``self_test()`` proves the hook is in force and narrowed: it names an unlisted private address
+on a UDP socket, which sends nothing, and expects a refusal. ``summary()`` is the log line that
+lists the narrowed endpoints (hosts and ports only).
 
 ``COMPTECH_GW_EGRESS_LOG=all`` also logs allowed connections (the tests use it).
 """
@@ -57,6 +66,7 @@ _allowed_names: set[str] = set()
 _narrowed = False
 _allowed_endpoints: set[tuple[str, int]] = set()
 _name_ports: dict[str, frozenset[int]] = {}
+_fixed: dict[str, frozenset[str]] = {}  # each named host's addresses, from its first lookup
 _lock = threading.Lock()
 CONNECT_EVENTS: Final = ("socket.connect", "socket.sendto", "socket.sendmsg")
 LOOKUP_EVENTS: Final = ("socket.getaddrinfo", "socket.gethostbyname")
@@ -152,10 +162,16 @@ def restrict_to(endpoints: Iterable[tuple[str, int]]) -> None:
         _allowed_names.update(names)
         _wrap_lookup()
         _narrowed = True
+    for name in sorted(names):  # outside the lock: the lookup takes it
+        try:
+            socket.getaddrinfo(name, None, 0, socket.SOCK_STREAM)
+        except OSError as error:
+            print(f"{LOG_PREFIX} could not look up {name!r} at start-up ({error}); its first answer will be fixed",
+                  file=sys.stderr, flush=True)
 
 
 def _wrap_lookup() -> None:
-    """Allow the addresses that Python's own lookup returns for a named endpoint, with that name's ports.
+    """Fix a named endpoint's addresses at its first lookup; refuse a later answer with any other address.
     asyncio, httpx and aiohttp's default resolver all call socket.getaddrinfo by its module name."""
     original = socket.getaddrinfo
     if getattr(original, "_comptech_records_addresses", False):
@@ -163,17 +179,60 @@ def _wrap_lookup() -> None:
 
     def getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
         answers = original(host, port, family, type, proto, flags)
-        ports = _name_ports.get(_normal(host)) if host is not None else None
-        if ports:
-            with _lock:
-                for answer in answers:
-                    key = _address_key(answer[4][0]) if answer[4] else None
-                    if key is not None and address_allowed(key):
-                        _allowed_endpoints.update((key, p) for p in ports)
+        name = _normal(host) if host is not None else None
+        ports = _name_ports.get(name) if name is not None else None
+        if not ports:
+            return answers
+        keys = frozenset(k for k in (_address_key(a[4][0]) if a[4] else None for a in answers) if k is not None)
+        with _lock:
+            fixed = _fixed.get(name)
+            if fixed is None:
+                _fixed[name] = keys
+                _allowed_endpoints.update((k, p) for k in keys if address_allowed(k) for p in ports)
+        if fixed is None:
+            print(f"{LOG_PREFIX} fixed {name!r} at {', '.join(sorted(keys))}", file=sys.stderr, flush=True)
+        elif not keys <= fixed:
+            _refuse("lookup answer", f"{name!r} -> {', '.join(sorted(keys - fixed))}",
+                    f"the name was fixed at {', '.join(sorted(fixed))} when the gateway started")
         return answers
 
     getaddrinfo._comptech_records_addresses = True  # type: ignore[attr-defined]
     socket.getaddrinfo = getaddrinfo  # type: ignore[assignment]
+
+
+SELF_TEST_ADDRESSES: Final = ("10.255.255.254", "172.31.255.254", "192.168.255.254")
+SELF_TEST_PORT: Final = 9
+
+
+def self_test() -> str | None:
+    """None when an unlisted private address is refused; otherwise a sentence saying the check is not in force.
+    A UDP socket's connect sends nothing (it only names the other end), so even a failed test sends no packet."""
+    with _lock:
+        address = next((a for a in SELF_TEST_ADDRESSES if (a, SELF_TEST_PORT) not in _allowed_endpoints), None)
+    if address is None:
+        return "The connection check's self-test found every test address on the list; the rules file is odd."
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect((address, SELF_TEST_PORT))
+    except PermissionError:
+        print(f"{LOG_PREFIX} self-test: the unlisted address {address} was refused", file=sys.stderr, flush=True)
+        return None
+    except OSError as error:
+        return f"The connection check's self-test could not run: {error}."
+    finally:
+        s.close()
+    return (f"The connection check is not in force: the unlisted address {address} was not refused. "
+            "The gateway stops rather than run without it.")
+
+
+def summary() -> str:
+    """One log line: where the gateway may connect (hosts and ports, never a secret)."""
+    with _lock:
+        numbers = sorted(f"{host}:{port}" for host, port in _allowed_endpoints
+                         if not any(host in fixed for fixed in _fixed.values()))
+        names = sorted(f"{name}:{','.join(map(str, sorted(ports)))} at {', '.join(sorted(_fixed.get(name, ()))) or 'not yet looked up'}"
+                       for name, ports in _name_ports.items())
+    return f"{LOG_PREFIX} narrowed to " + "; ".join(numbers + names + ["loopback"])
 
 
 def _refuse(what: str, detail: str, reason: str = "it is not on the local network") -> None:

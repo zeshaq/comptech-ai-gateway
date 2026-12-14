@@ -36,9 +36,11 @@ fw = load("fetch_weights")
 sys.modules["fetch_weights"] = fw  # make_lock imports it by name: one module, one Stop
 ml = load("make_lock")
 kg = load("key_guard")
+lm = load("launch_model")
 
 APACHE = (MODEL_SERVER / "licences" / "Apache-2.0.txt").read_text()
 MIT = (MODEL_SERVER / "licences" / "MIT.txt").read_text()
+MIT_SHA256 = "f9c4c77baa3828004ee54b8a4f2db2e88ed44a6237a493965bf551fac0fcb62d"
 QWEN_STYLE_APACHE = APACHE.replace("Copyright [yyyy] [name of copyright owner]", "Copyright 2026 Example Labs")
 CONFIG = json.dumps({"model_type": "tiny", "architectures": ["TinyForCausalLM"]}).encode()
 
@@ -94,7 +96,9 @@ def test_make_lock_from_the_record(hub):
     assert entry["model.safetensors"]["sha256"] == hashlib.sha256(hub.files["model.safetensors"]).hexdigest()
     assert entry["config.json"]["sha256"] == hashlib.sha256(files["config.json"]).hexdigest()
     assert lock["model_type"] == "tiny" and lock["licence_file"] == "LICENSE" and lock["licence_without_file"] is False
-    assert reported == ["Left out (not on the allow-list): modeling_tiny.py, onnx/model.onnx"]
+    assert reported[0] == "Read these lines of LICENSE yourself; they are not lines of the standard apache-2.0 text:\n    Copyright 2026 Example Labs"
+    assert reported[1].startswith("Read the chat template yourself before the owner's yes: chat_template.jinja and tokenizer_config.json")
+    assert reported[2:] == ["Left out (not on the allow-list): modeling_tiny.py, onnx/model.onnx"]
     # The large file is never downloaded to make the lock: its fingerprint comes from the record.
     assert not any("model.safetensors" in r for r in hub.requests if "/cdn/" in r or "/resolve/" in r)
 
@@ -172,7 +176,8 @@ def test_lock_problems(lock, change, words):
 
 
 @pytest.mark.parametrize("name", ["modeling_tiny.py", "pytorch_model.bin", "model.pt", "model.ckpt", "../x",
-                                  "onnx/model.onnx", "a/../config.json", "notes.txt", ".hidden", "model .safetensors"])
+                                  "onnx/model.onnx", "a/../config.json", "notes.txt", ".hidden", "model .safetensors",
+                                  "tokenizer.model", "chat_template.json", "LICENSE.txt", "processor_config.json"])
 def test_lock_refuses_names_off_the_allow_list(lock, name):
     files = lock["files"] + [{"name": name, "size": 1, "sha256": "0" * 64}]
     problems = fw.lock_problems({**lock, "files": files, "total_bytes": lock["total_bytes"] + 1})
@@ -282,6 +287,14 @@ def test_check_finds_a_changed_file_and_an_extra_file(hub, lock, tmp_path):
     assert fw.check(lock, tmp_path) == ["model.safetensors differs from the lock file (size or fingerprint)."]
 
 
+def test_check_refuses_anything_else_in_the_volume(hub, lock, tmp_path):
+    fetch(hub, lock, tmp_path)
+    (tmp_path / ".incoming-0123456789ab").mkdir()  # left by a download that was stopped
+    (tmp_path / "notes").write_text("x")
+    assert fw.check(lock, tmp_path) == ["The weights volume holds more than the model folder: .incoming-0123456789ab, notes. "
+                                        "Remove them on purpose (a folder named .incoming-... is left by a stopped download)."]
+
+
 def test_check_refuses_links(hub, lock, tmp_path):
     final = fetch(hub, lock, tmp_path)
     (final / "config.json").unlink()
@@ -295,12 +308,14 @@ def test_check_refuses_links(hub, lock, tmp_path):
 
 
 def test_command_line_check(hub, lock, tmp_path, capsys):
-    fetch(hub, lock, tmp_path / "")
+    volume = tmp_path / "volume"
+    volume.mkdir()
+    fetch(hub, lock, volume)
     lock_path = tmp_path / "weights.lock"
     lock_path.write_text(ml.lock_text(lock))
-    assert fw.main(["check", "--lock", str(lock_path), "--dest", str(tmp_path)]) == 0
-    (tmp_path / "model" / "chat_template.jinja").write_text("changed")
-    assert fw.main(["check", "--lock", str(lock_path), "--dest", str(tmp_path)]) == 1
+    assert fw.main(["check", "--lock", str(lock_path), "--dest", str(volume)]) == 0
+    (volume / "model" / "chat_template.jinja").write_text("changed")
+    assert fw.main(["check", "--lock", str(lock_path), "--dest", str(volume)]) == 1
     assert "chat_template.jinja differs" in capsys.readouterr().err
 
 
@@ -309,6 +324,8 @@ def test_licence_texts_kept_are_the_standard_ones():
     # The SHA-256 of the Apache Software Foundation's own LICENSE-2.0.txt.
     assert hashlib.sha256(APACHE.encode()).hexdigest() == "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
     assert MIT.startswith("Permission is hereby granted, free of charge") and MIT.rstrip().endswith("SOFTWARE.")
+    # Pinned too, so that any change to the kept MIT text shows here.
+    assert hashlib.sha256(MIT.encode()).hexdigest() == MIT_SHA256
 
 
 @pytest.mark.parametrize("text", [
@@ -347,6 +364,67 @@ def test_mit_texts_accepted(text):
 ])
 def test_mit_texts_refused(text):
     assert not fw.licence_matches(text, "mit")
+
+
+@pytest.mark.parametrize("line", [
+    "Copyright (c) 2025 Example Labs. This licence does not cover use by banks, nor any use at all by anyone",
+    "Copyright (c) 2025 Example Labs — not for banks",
+    "Copyright (c) 2025 Example Labs; see NOTICE for extra terms that apply",
+])
+def test_mit_copyright_lines_have_a_fixed_short_form(line):
+    assert not fw.licence_matches(line + "\n\n" + MIT, "mit")
+
+
+def test_licence_lines_to_read():
+    assert fw.licence_lines_to_read(QWEN_STYLE_APACHE, "apache-2.0") == ["Copyright 2026 Example Labs"]
+    text = "MIT License\n\nCopyright (c) 2025 Example Labs. Not for banks.\n\n" + MIT
+    assert fw.licence_lines_to_read(text, "mit") == ["MIT License", "Copyright (c) 2025 Example Labs. Not for banks."]
+
+
+# ----- launch_model.py -----
+def checked_volume(hub_, lock_, tmp_path) -> tuple[Path, Path]:
+    fetch(hub_, lock_, tmp_path / "weights")
+    lock_path = tmp_path / "weights.lock"
+    lock_path.write_text(ml.lock_text(lock_))
+    return lock_path, tmp_path / "weights"
+
+
+def launch(lock_path, weights, key, capsys=None):
+    calls = []
+    code = lm.main(["--lock", str(lock_path), "--weights", str(weights), "--", "/weights/model", "--port=8000"],
+                   environ={"VLLM_API_KEY": key}, exec_=lambda program, args: calls.append((program, args)))
+    return code, calls
+
+
+def test_launcher_starts_vllm_after_both_checks(hub, lock, tmp_path, capsys):
+    (tmp_path / "weights").mkdir()
+    lock_path, weights = checked_volume(hub, lock, tmp_path)
+    code, calls = launch(lock_path, weights, "k" * 32)
+    assert code == 0 and calls == [("vllm", ["vllm", "serve", "/weights/model", "--port=8000"])]
+    assert "passed their checks" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("key", ["", "short", "k" * 31])
+def test_launcher_refuses_a_short_key(hub, lock, tmp_path, capsys, key):
+    (tmp_path / "weights").mkdir()
+    lock_path, weights = checked_volume(hub, lock, tmp_path)
+    code, calls = launch(lock_path, weights, key)
+    assert code == 1 and calls == []
+    assert "VLLM_API_KEY of at least 32 characters" in capsys.readouterr().err
+
+
+def test_launcher_refuses_weights_that_differ(hub, lock, tmp_path, capsys):
+    (tmp_path / "weights").mkdir()
+    lock_path, weights = checked_volume(hub, lock, tmp_path)
+    (weights / "model" / "chat_template.jinja").write_text("changed")
+    code, calls = launch(lock_path, weights, "k" * 32)
+    assert code == 1 and calls == []
+    assert "chat_template.jinja differs from the lock file" in capsys.readouterr().err
+
+
+def test_launcher_refuses_a_missing_lock_or_volume(tmp_path, capsys):
+    code, calls = launch(tmp_path / "missing.lock", tmp_path, "k" * 32)
+    assert code == 1 and calls == [] and "cannot be read" in capsys.readouterr().err
 
 
 # ----- key_guard.py -----
@@ -470,10 +548,17 @@ def test_model_server_pinned_and_hardened():
     assert MODEL["cap_drop"] == ["ALL"] and MODEL["security_opt"] == ["no-new-privileges:true"]
     assert MODEL["shm_size"] == "2gb" and MODEL["mem_limit"] == "32g" and MODEL["cpus"] == 8
     assert MODEL["devices"] == ["nvidia.com/gpu=all"]
-    assert MODEL["volumes"] == ["comptech-gw-weights:/weights:ro", "./key_guard.py:/comptech/key_guard.py:ro"]
-    assert MODEL["depends_on"] == {"weights-check": {"condition": "service_completed_successfully"}}
-    for service in SERVICES.values():
-        assert service["cap_drop"] == ["ALL"] and service["logging"]["options"] == {"max-size": "10m", "max-file": "3"}
+    assert MODEL["pids_limit"] == 4096
+    for name, service in SERVICES.items():
+        assert service["cap_drop"] == ["ALL"] and service["logging"]["options"] == {"max-size": "10m", "max-file": "3"}, name
+        assert service["read_only"] is True and service["pids_limit"] and service["mem_limit"] and service["cpus"], name
+        assert service["security_opt"] == ["no-new-privileges:true"] and service["tmpfs"], name
+    assert sorted(SERVICES) == ["gateway", "model"]
+
+
+def test_gateway_listens_on_its_front_address_only():
+    assert GATEWAY["command"] == ["--host", "10.248.0.10", "--port", "4000", "--loop", "asyncio", "--timeout-graceful-shutdown", "20"]
+    assert GATEWAY["mem_limit"] == "4g" and GATEWAY["pids_limit"] == 512 and GATEWAY["stop_grace_period"] == "40s"
 
 
 def test_model_server_flags():
@@ -501,12 +586,22 @@ def test_model_server_offline_and_keyed():
     assert not any(k.startswith("VLLM_DEBUG") or k == "VLLM_LOGGING_LEVEL" for k in env)
 
 
-def test_weights_checked_before_every_start_without_network():
-    check = SERVICES["weights-check"]
-    assert check["network_mode"] == "none" and check["read_only"] is True and check["user"] == "65532:65532"
-    assert check["command"] == ["check", "--lock", "/model-server/weights.lock", "--dest", "/weights"]
-    assert "comptech-gw-weights:/weights:ro" in check["volumes"]
-    assert not any(".env" in v for v in check["volumes"])  # only the files it needs, never the whole folder
+def test_weights_and_key_checked_at_every_start_by_the_entry_point():
+    """Not a separate service: Docker's own restarts (after a crash, a reboot) would skip it. The model container's
+    entry point checks, then becomes vllm serve."""
+    assert MODEL["entrypoint"] == ["python3", "-I", "/comptech/launch_model.py", "--lock", "/comptech/weights.lock",
+                                   "--weights", "/weights", "--"]
+    assert "depends_on" not in MODEL
+    assert MODEL["volumes"] == [
+        "comptech-gw-weights:/weights:ro",
+        "./launch_model.py:/comptech/launch_model.py:ro",
+        "./fetch_weights.py:/comptech/fetch_weights.py:ro",
+        "./weights.lock:/comptech/weights.lock:ro",
+        "./licences:/comptech/licences:ro",
+        "./key_guard.py:/comptech/key_guard.py:ro",
+    ]
+    assert all(v.endswith(":ro") for v in MODEL["volumes"])
+    assert not any(".env" in v for v in MODEL["volumes"])  # only the files it needs, never the whole folder
     assert COMPOSE["volumes"]["comptech-gw-weights"] == {"name": "comptech-gw-weights", "external": True}
 
 
@@ -518,7 +613,7 @@ def test_model_server_files_are_not_copied_into_the_gateway_image():
 
 def test_programs_use_the_standard_library_only():
     allowed = set(sys.stdlib_module_names) | {"fetch_weights"}
-    for name in ("fetch_weights.py", "make_lock.py", "key_guard.py"):
+    for name in ("fetch_weights.py", "make_lock.py", "key_guard.py", "launch_model.py"):
         text = (MODEL_SERVER / name).read_text()
         modules = re.findall(r"^\s*(?:import|from)\s+([A-Za-z_][\w]*)", text, flags=re.M)
         assert set(modules) <= allowed, (name, set(modules) - allowed)

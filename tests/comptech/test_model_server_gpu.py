@@ -14,8 +14,8 @@ import shutil
 
 import pytest
 
-from tests.comptech.docker_stack import (TwoNetworkStack, docker, gpu_ready, leftovers, probe_from, restarted_since,
-                                         server_snapshot, wait_for)
+from tests.comptech.docker_stack import (TwoNetworkStack, docker, gpu_ready, leftovers, no_route, probe_from, restarted_since,
+                                         run_once, server_addresses, server_snapshot, vllm_run, wait_for)
 
 IMAGE = os.environ.get("COMPTECH_GW_IMAGE")
 WHY_NOT = gpu_ready() if IMAGE and shutil.which("docker") else "set COMPTECH_GW_IMAGE to a built image; needs the docker CLI"
@@ -99,13 +99,14 @@ def test_prompt_text_never_in_the_model_servers_log(gpu):
                      "json_schema": {"name": "x", "schema": {"type": "nonsense"}}}))  # a bad schema
     gpu.probe_many([{**gpu.gateway_request("POST", "/v1/chat/completions", chat(f"Repeat {marker}", stream=True)),
                      "leave_after_first_chunk": True}], via=gpu.caller)
-    # A later call's access line shows the log has caught up before it is read.
+    # A later call's access line shows the log has caught up before it is read: count the lines in both of the
+    # model server's output streams just before that call, then wait for one more.
+    lines_before = gpu.model_logs().count("POST /v1/chat/completions")
     ending = gpu.gateway_call("POST", "/v1/chat/completions", chat("Say OK."))
     assert ending["status"] == 200
-    wait_for(lambda: docker("logs", gpu.model_container, check=False).stderr.count("POST /v1/chat/completions") >= 5, 60,
-             "the model server's log to show the calls")
-    logs = docker("logs", gpu.model_container, check=False)
-    assert marker not in logs.stdout + logs.stderr
+    wait_for(lambda: gpu.model_logs().count("POST /v1/chat/completions") > lines_before, 60,
+             "the model server's log to show the last call")
+    assert marker not in gpu.model_logs()
 
 
 def test_every_route_but_health_needs_the_key(gpu):
@@ -136,9 +137,22 @@ def test_the_key_is_in_no_log(gpu):
 
 
 def test_vllm_is_reachable_only_through_the_gateway_and_has_no_route_out(gpu):
-    assert all(r.startswith(("failed", "timeout")) for r in gpu.connect_from(gpu.caller, [[gpu.model_ip, 8000]]))
+    assert no_route(gpu.connect_from(gpu.caller, [[gpu.model_ip, 8000]]))
     outside = [["1.1.1.1", 443], ["2606:4700:4700::1111", 443], ["lookup", "huggingface.co"], [gpu.gateway_front_ip, 4000]]
-    assert all(r.startswith(("failed", "timeout")) for r in gpu.connect_from(gpu.model_container, outside))
+    outside += [[address, port] for address in server_addresses().values() for port in (22, 8000)]
+    results = gpu.connect_from(gpu.model_container, outside)
+    assert no_route(results), list(zip(outside, results))
+
+
+def test_a_short_key_stops_the_model_server_before_vllm_starts():
+    """The entry point checks the key's length before anything else; vLLM never starts and the GPU is not used.
+    No network: it stops before it would need one."""
+    args, command, image = vllm_run()
+    result = run_once(image, ["--network", "none", *args], command, env={"VLLM_API_KEY": "short"}, timeout=600)
+    assert result.returncode != 0
+    output = result.stdout + result.stderr
+    assert "The model server will not start" in output and "VLLM_API_KEY of at least 32 characters" in output, output[-2000:]
+    assert "starting vLLM" not in output
 
 
 def test_vllm_runs_hardened(gpu):

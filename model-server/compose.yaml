@@ -2,6 +2,7 @@
 #
 # Start it from this folder, after the weights are in the volume comptech-gw-weights (README, "The model
 # server"):   docker compose up -d
+# Needs Docker 28 or later: older versions may ignore the models network's "isolated" setting without a word.
 # Every name begins with comptech-gw-. No port is published: callers on this server reach the gateway at
 # its fixed address on the front network, http://10.248.0.10:4000. Secrets come from .env here, never this file.
 name: comptech-gw
@@ -13,6 +14,7 @@ x-logging: &logging
 x-hardened: &hardened
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
+  read_only: true  # nothing in the container is writable except its scratch folder in memory
 
 services:
   gateway:
@@ -21,6 +23,13 @@ services:
     container_name: comptech-gw-gateway
     restart: unless-stopped
     sysctls: {net.ipv4.ip_forward: "0"}  # it joins two networks and must pass nothing between them
+    # It listens on its front address only, so the model server, on the other network, has nothing to call.
+    command: ["--host", "10.248.0.10", "--port", "4000", "--loop", "asyncio", "--timeout-graceful-shutdown", "20"]
+    stop_grace_period: 40s  # calls still running get their final record (gateway/comptech/Dockerfile)
+    tmpfs: ["/tmp:size=256m,mode=1777"]
+    mem_limit: 4g
+    cpus: 4
+    pids_limit: 512
     env_file: [.env]  # the master key, the model server's key, each platform's record keys
     environment:
       COMPTECH_GW_MODEL_API_BASE: http://10.248.1.20:8000/v1  # the model server's fixed address, never a name
@@ -34,39 +43,22 @@ services:
       models: {ipv4_address: 10.248.1.10}
     logging: *logging
 
-  # Before every start of the model server: the weights in the volume must be exactly the lock file's.
-  weights-check:
-    <<: *hardened
-    image: ${COMPTECH_GW_IMAGE:?set COMPTECH_GW_IMAGE in .env}
-    container_name: comptech-gw-weights-check
-    network_mode: none
-    user: "65532:65532"
-    read_only: true
-    entrypoint: [/app/.venv/bin/python, -I, /model-server/fetch_weights.py]
-    command: [check, --lock, /model-server/weights.lock, --dest, /weights]
-    volumes:
-      - ./fetch_weights.py:/model-server/fetch_weights.py:ro
-      - ./weights.lock:/model-server/weights.lock:ro
-      - ./licences:/model-server/licences:ro
-      - comptech-gw-weights:/weights:ro
-    restart: "no"
-    logging: *logging
-
   model:
     <<: *hardened
     # vLLM 0.35.0, the x86_64 image, pinned by its fingerprint (plan-step-6.md, decision 1 taken).
     image: vllm/vllm-openai@sha256:2bc6605febd23ee04e059289f098f85346c403fb43c674df16279ed1aeb7d9ff
     container_name: comptech-gw-model
     restart: unless-stopped
-    depends_on:
-      weights-check: {condition: service_completed_successfully}
+    # Every start, whoever starts it (compose, Docker after a crash, a reboot), first checks the key's length and
+    # that the weights are exactly the lock file's, with no network; only then does it become "vllm serve".
+    entrypoint: [python3, -I, /comptech/launch_model.py, --lock, /comptech/weights.lock, --weights, /weights, --]
     user: "65532:65532"
-    read_only: true
     tmpfs: ["/tmp:size=8g,mode=1777"]  # vLLM's caches; nothing else is writable
     shm_size: 2gb  # its own shared memory, never the host's (no ipc: host)
     devices: ["nvidia.com/gpu=all"]  # through CDI (plan-step-6.md, decision 2)
     mem_limit: 32g
     cpus: 8
+    pids_limit: 4096  # vLLM runs many threads; each counts
     environment:
       VLLM_API_KEY: ${COMPTECH_GW_MODEL_API_KEY:?set COMPTECH_GW_MODEL_API_KEY in .env (at least 32 characters)}
       HOME: /tmp/home
@@ -80,6 +72,11 @@ services:
       DO_NOT_TRACK: "1"
     volumes:
       - comptech-gw-weights:/weights:ro
+      # Only the files it needs, read-only; never the whole folder, which holds .env.
+      - ./launch_model.py:/comptech/launch_model.py:ro
+      - ./fetch_weights.py:/comptech/fetch_weights.py:ro
+      - ./weights.lock:/comptech/weights.lock:ro
+      - ./licences:/comptech/licences:ro
       - ./key_guard.py:/comptech/key_guard.py:ro
     command:
       - /weights/model
@@ -98,7 +95,7 @@ services:
       interval: 15s
       timeout: 10s
       retries: 3
-      start_period: 15m
+      start_period: 20m  # the weights check reads every file first, then vLLM loads the model
     networks:
       models: {ipv4_address: 10.248.1.20}
     logging: *logging

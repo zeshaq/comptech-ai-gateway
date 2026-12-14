@@ -13,6 +13,8 @@ What it does:
   them (SHA-1 of "blob <size>\\0" and the content). Each is downloaded, checked against that code, and its
   SHA-256 is written into the lock. Their content is then checked as fetch_weights.py checks a download:
   no auto_map, the model type, and the standard licence text.
+- Prints every line of the licence file that is not a line of the standard text, and names the chat template
+  files, for a person to read before the owner's "yes".
 - Prints the lock file's own SHA-256 fingerprint: the owner's "yes" names it.
 
 --licence-without-file is only for a model whose licence is stated on its page and not in a file; the owner's
@@ -107,7 +109,7 @@ def make_lock(repo: str, revision: str, licence: str, *, licence_without_file: b
                 sha256, size = hashlib.sha256(data).hexdigest(), len(data)
             entries.append({"name": item["path"], "size": size, "sha256": sha256})
         names = [e["name"] for e in entries]
-        licence_file = next((n for n in ("LICENSE", "LICENSE.txt") if n in names), None)
+        licence_file = next((n for n in fw.LICENCE_FILES if n in names), None)
         if licence_file is None and not licence_without_file:
             raise fw.Stop("The model has no licence file. Use --licence-without-file only with the owner's word.")
         if licence_file is not None and licence_without_file:
@@ -124,6 +126,15 @@ def make_lock(repo: str, revision: str, licence: str, *, licence_without_file: b
         problems = fw.lock_problems(lock) or fw.content_problems(folder, lock)
         if problems:
             raise fw.Stop(" ".join(problems))
+        if licence_file is not None:
+            text = (folder / licence_file).read_text(encoding="utf-8")
+            extra = fw.licence_lines_to_read(text, licence)
+            report(f"Read these lines of {licence_file} yourself; they are not lines of the standard {licence} text:"
+                   + "".join(f"\n    {line}" for line in extra) if extra else
+                   f"{licence_file} has no line outside the standard {licence} text.")
+        templates = [n for n in ("chat_template.jinja", "tokenizer_config.json") if n in names]
+        report("Read the chat template yourself before the owner's yes: " + " and ".join(templates)
+               + " (tokenizer_config.json may hold one under chat_template).")
     if left_out:
         report("Left out (not on the allow-list): " + ", ".join(sorted(map(str, left_out))))
     return lock

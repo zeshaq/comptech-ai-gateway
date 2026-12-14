@@ -10,15 +10,28 @@ ENV = {"CONFIG_FILE_PATH": "/app/gateway/comptech/config.yaml"}
 MODELS = frozenset({"local-model"})
 
 
+DEPLOYMENT = {"model_name": "local-model", "litellm_params": {"model": "hosted_vllm/local-model", "api_base": "http://stub:8000/v1"}}
+
+
+def router(**changes: object) -> SimpleNamespace:
+    """A stand-in for LiteLLM's router, with every setting checks.py reads, all empty."""
+    values = {name: None for name in checks.RENAMING_ROUTER_SETTINGS}
+    values.update(model_list=[DEPLOYMENT], disable_cooldowns=True, pattern_router=SimpleNamespace(patterns={}),
+                  num_retries=0, retry_policy=None, fallbacks=[])
+    values.update(changes)
+    return SimpleNamespace(**values)
+
+
 def proxy(**changes: object) -> SimpleNamespace:
-    deployment = {"model_name": "local-model", "litellm_params": {"model": "hosted_vllm/local-model", "api_base": "http://stub:8000/v1"}}
     from gateway.comptech import signin_hook
 
     values = {
         "user_custom_auth": signin_hook.user_api_key_auth,
         "premium_user": False,
         "user_config_file_path": ENV["CONFIG_FILE_PATH"],
-        "llm_router": SimpleNamespace(model_list=[deployment], disable_cooldowns=True),
+        "llm_router": router(),
+        "user_model": None,
+        "user_api_base": None,
     }
     values.update(changes)
     return SimpleNamespace(**values)
@@ -44,9 +57,9 @@ def test_settings_file_must_be_the_checked_one():
     assert any("did not load the settings file" in p for p in problems)
 
 
-@pytest.mark.parametrize("router", [None, SimpleNamespace(model_list=[], disable_cooldowns=True)])
-def test_models_must_be_loaded(router):
-    assert any("No model was loaded" in p for p in checks.after_start_up_problems(proxy(llm_router=router), ENV, MODELS))
+@pytest.mark.parametrize("loaded", [None, router(model_list=[])])
+def test_models_must_be_loaded(loaded):
+    assert any("No model was loaded" in p for p in checks.after_start_up_problems(proxy(llm_router=loaded), ENV, MODELS))
 
 
 @pytest.mark.parametrize(
@@ -77,6 +90,7 @@ def litellm_stub(**changes: object) -> SimpleNamespace:
     values = {name: [] for name in checks.CALLBACK_LISTS}
     values["cache"] = None
     values["num_retries"] = 0
+    values.update({name: None for name in checks.RENAMING_LITELLM_SETTINGS})
     values.update(changes)
     return SimpleNamespace(**values)
 
@@ -177,8 +191,105 @@ def test_retries_must_be_off():
      ({"disable_cooldowns": False}, "cooldowns must be off")],
 )
 def test_router_retries_and_fallbacks_must_be_off(router_changes, text):
-    deployment = {"model_name": "local-model", "litellm_params": {"model": "hosted_vllm/local-model", "api_base": "http://stub:8000/v1"}}
-    router = SimpleNamespace(**{"model_list": [deployment], "num_retries": 0, "retry_policy": None, "fallbacks": [],
-                                "disable_cooldowns": True, **router_changes})
-    problems = checks.after_start_up_problems(proxy(llm_router=router), ENV, MODELS, litellm_stub())
+    loaded = router(**{"num_retries": 0, "retry_policy": None, "fallbacks": [], **router_changes})
+    problems = checks.after_start_up_problems(proxy(llm_router=loaded), ENV, MODELS, litellm_stub())
     assert any(text in p for p in problems)
+
+
+# ----- step 5: LiteLLM must call the model that was checked -----
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("context_window_fallbacks", [{"local-model": ["relay-model"]}]),
+        ("content_policy_fallbacks", [{"local-model": ["relay-model"]}]),
+        ("model_group_alias", {"local-model": "relay-model"}),
+        ("default_deployment", {"model": "hosted_vllm/x"}),
+        ("routing_groups", {"g": object()}),
+        ("auto_routers", {"r": [object()]}),
+        ("model_group_retry_policy", {"local-model": object()}),
+        ("team_pattern_routers", {"team": object()}),
+        ("provider_default_deployment_ids", ["x"]),
+    ],
+)
+def test_router_renaming_settings_must_be_empty(name, value):
+    problems = checks.after_start_up_problems(proxy(llm_router=router(**{name: value})), ENV, MODELS)
+    assert any(f"router's {name} must be empty" in p for p in problems), problems
+
+
+def test_router_wildcard_patterns_refused():
+    loaded = router(pattern_router=SimpleNamespace(patterns={"x.*": [{}]}))
+    problems = checks.after_start_up_problems(proxy(llm_router=loaded), ENV, MODELS)
+    assert any("wildcard patterns must be empty" in p for p in problems), problems
+
+
+@pytest.mark.parametrize("name", checks.RENAMING_LITELLM_SETTINGS)
+def test_litellm_renaming_settings_must_be_empty(name):
+    module = litellm_stub(**{name: {"local-model": "relay-model"} if name == "model_alias_map" else ["x"]})
+    problems = checks.renaming_problems(None, module)
+    assert problems == [f"LiteLLM's {name} must be empty: it would call a model other than the one checked."]
+
+
+@pytest.mark.parametrize("name", checks.RENAMING_PROXY_SETTINGS)
+def test_the_proxys_model_and_address_overrides_must_be_empty(name):
+    problems = checks.after_start_up_problems(proxy(**{name: "hosted_vllm/relay-model"}), ENV, MODELS)
+    assert any(f"The proxy's {name} must be empty" in p for p in problems), problems
+
+
+@pytest.mark.parametrize("name", checks.RENAMING_ROUTER_SETTINGS)
+def test_a_setting_that_cannot_be_found_is_a_problem(name):
+    # An upstream merge that renames a setting must stop the gateway, not pass a check that checks nothing.
+    loaded = router()
+    delattr(loaded, name)
+    problems = checks.after_start_up_problems(proxy(llm_router=loaded), ENV, MODELS)
+    assert any(f"router's {name} cannot be found" in p for p in problems), problems
+    bare = proxy()
+    del bare.user_model
+    assert any("user_model cannot be found" in p for p in checks.after_start_up_problems(bare, ENV, MODELS))
+
+
+def test_loaded_model_hosts_must_be_the_rules_files():
+    assert checks.after_start_up_problems(proxy(), ENV, MODELS, expected_hosts={"local-model": "stub:8000"}) == []
+    problems = checks.after_start_up_problems(proxy(), ENV, MODELS, expected_hosts={"local-model": "vllm:8000"})
+    assert any("host and port are not the ones the rules file gives" in p for p in problems)
+
+
+# The names are written out here, not taken from checks.py, so dropping one from checks.py fails a test.
+EXPECTED_ROUTER = {
+    "context_window_fallbacks", "content_policy_fallbacks", "model_group_alias", "default_deployment", "routing_groups",
+    "auto_routers", "complexity_routers", "quality_routers", "adaptive_routers", "routing_plugins",
+    "model_group_retry_policy", "team_pattern_routers", "provider_default_deployment_ids",
+}
+EXPECTED_LITELLM = {"model_alias_map", "context_window_fallbacks", "content_policy_fallbacks", "default_fallbacks"}
+EXPECTED_PROXY = {"user_model", "user_api_base"}
+
+
+def test_the_renaming_settings_checked_are_the_expected_ones():
+    assert set(checks.RENAMING_ROUTER_SETTINGS) == EXPECTED_ROUTER
+    assert set(checks.RENAMING_LITELLM_SETTINGS) == EXPECTED_LITELLM
+    assert set(checks.RENAMING_PROXY_SETTINGS) == EXPECTED_PROXY
+
+
+def test_the_renaming_settings_exist_in_this_litellm():
+    """Read LiteLLM's source (it cannot be imported here): every name the checks read is set where expected."""
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2] / "litellm"
+    router = (root / "router.py").read_text()
+    for name in EXPECTED_ROUTER | {"fallbacks", "num_retries", "retry_policy", "disable_cooldowns", "pattern_router"}:
+        assert re.search(rf"self\.{name}\s*(:[^=\n]+)?=", router), name
+    module = (root / "__init__.py").read_text()
+    for name in EXPECTED_LITELLM:
+        assert re.search(rf"^{name}\s*(:[^=\n]+)?=", module, re.M), name
+    proxy = (root / "proxy" / "proxy_server.py").read_text()
+    for name in EXPECTED_PROXY:
+        assert re.search(rf"^{name}\s*(:[^=\n]+)?=", proxy, re.M), name
+    patterns = (root / "router_utils" / "pattern_match_deployments.py").read_text()
+    assert re.search(r"self\.patterns\s*(:[^=\n]+)?=", patterns)
+
+
+@pytest.mark.parametrize("name", ["fallbacks", "num_retries", "retry_policy"])
+def test_a_missing_retry_or_fallback_setting_is_a_problem(name):
+    loaded = router()
+    delattr(loaded, name)
+    assert checks.after_start_up_problems(proxy(llm_router=loaded), ENV, MODELS)

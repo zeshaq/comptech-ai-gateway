@@ -47,6 +47,8 @@ def issuer_entry(label: str, issuer: str, jwks_file: str, applications=("report-
         "applications": list(applications),
         "default_limits": {"requests_per_minute": 1000, "tokens_per_minute": 1_000_000, "tokens_per_day": 100_000_000},
         "record": {"file": f"/records/{label}.jsonl", "key_env": record_key_env(label), "key_id": "k1"},
+        "models": ["local-model"],
+        "default_model_kinds": ["own"],
     }
     entry.update(extra)
     return entry
@@ -62,9 +64,15 @@ def make_token(private_key, kid: str, issuer: str, *, alg: str = "RS256", app: s
     return jwt.encode(payload, private_key, algorithm=alg, headers={"kid": kid, **(headers or {})})
 
 
-def write_signin(directory: Path, issuers: list[dict], key_sets: dict[str, dict]) -> Path:
+def models_section(host: str = "stub:8000", **more: dict) -> dict:
+    """The rules file's models section: local-model of kind own on host (host and port), plus any more given."""
+    return {"local-model": {"kind": "own", "host": host}, **more}
+
+
+def write_signin(directory: Path, issuers: list[dict], key_sets: dict[str, dict], models: dict | None = None) -> Path:
     """Write key-set files and a sign-in file into directory; return the sign-in file's path.
-    key_sets maps a file name to a JWKS document; issuer entries refer to the files by path."""
+    key_sets maps a file name to a JWKS document; issuer entries refer to the files by path.
+    models is the rules file's models section (models_section() when not given)."""
     import yaml
 
     directory.mkdir(parents=True, exist_ok=True)
@@ -72,7 +80,7 @@ def write_signin(directory: Path, issuers: list[dict], key_sets: dict[str, dict]
         (directory / name).write_text(json.dumps(document))
         (directory / name).chmod(0o644)
     path = directory / "signin.yaml"
-    path.write_text(yaml.safe_dump({"issuers": issuers}))
+    path.write_text(yaml.safe_dump({"issuers": issuers, "models": models if models is not None else models_section()}))
     path.chmod(0o644)
     directory.chmod(0o755)
     return path

@@ -4,17 +4,16 @@ import pytest
 
 from gateway.comptech.body_rules import BodyError, check_body
 
-MODELS = frozenset({"local-model"})
 CHAT = {"model": "local-model", "messages": [{"role": "user", "content": "hi"}]}
 
 
 def ok(kind: str, body: dict) -> None:
-    check_body(kind, body, MODELS)
+    check_body(kind, body)
 
 
 def refused(kind: str, body: object) -> str:
     with pytest.raises(BodyError) as e:
-        check_body(kind, body, MODELS)
+        check_body(kind, body)
     return str(e.value)
 
 
@@ -43,12 +42,17 @@ def test_full_chat_accepted():
     )
 
 
-@pytest.mark.parametrize(
-    "model",
-    ["openai/gpt-4o", "hosted_vllm/local-model", "local-model,local-model", "a2a/x", "LOCAL-MODEL", "", None, ["local-model"]],
-)
-def test_model_must_be_one_of_ours(model):
-    assert "model must be one of" in refused("chat", {**CHAT, "model": model})
+@pytest.mark.parametrize("model", ["", None, ["local-model"], 5, {"name": "local-model"}])
+def test_model_must_be_text(model):
+    assert "model must be text" in refused("chat", {**CHAT, "model": model})
+
+
+@pytest.mark.parametrize("model", ["openai/gpt-4o", "hosted_vllm/local-model", "LOCAL-MODEL"])
+def test_which_model_is_left_to_the_model_rules(model):
+    # Whether this caller may call the model is model_rules.py's decision, so any text passes here
+    # and the message for a missing model never lists the gateway's models.
+    ok("chat", {**CHAT, "model": model})
+    assert "local-model" not in refused("chat", {**CHAT, "model": None})
 
 
 @pytest.mark.parametrize(

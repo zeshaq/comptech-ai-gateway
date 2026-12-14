@@ -10,7 +10,7 @@ import pytest
 
 from gateway.comptech import signin
 from gateway.comptech.signin import Identity, KeyFetcher, KeyStore, SignIn, SignInError, load_jwks
-from tests.comptech.tokens import AUDIENCE, ec_key, issuer_entry, jwks, make_token, public_jwk, rsa_key, write_signin
+from tests.comptech.tokens import AUDIENCE, ec_key, issuer_entry, jwks, make_token, models_section, public_jwk, rsa_key, write_signin
 
 ISS_A = "https://idp.platform-a.svc/realms/main"
 ISS_B = "https://idp.platform-b.svc/realms/main"
@@ -217,7 +217,7 @@ def test_required_claims(tmp_path):
 @pytest.mark.parametrize("value", [None, [True], {"x": True}, 1.5])
 def test_required_claims_hold_simple_values_only(value):
     entry = issuer_entry("platform-a", ISS_A, "/x.json", required_claims={"role": value})
-    assert any("required_claims values" in p for p in signin.settings_problems({"issuers": [entry]}, local))
+    assert any("required_claims values" in p for p in signin.settings_problems(rules_of(entry), local))
 
 
 @pytest.mark.parametrize("case", ["expired", "not valid yet", "wrong audience"])
@@ -426,6 +426,11 @@ def test_no_keys_yet_is_a_503():
 
 
 # ----- settings rules -----
+def rules_of(*issuers) -> dict:
+    """A whole rules file: these issuers and the models section."""
+    return {"issuers": list(issuers), "models": models_section()}
+
+
 def good_issuer(**changes) -> dict:
     entry = issuer_entry("platform-a", ISS_A, "/config/a.json")
     entry.update(changes)
@@ -451,7 +456,7 @@ def good_issuer(**changes) -> dict:
     ],
 )
 def test_issuer_rules(changes, text):
-    problems = signin.settings_problems({"issuers": [good_issuer(**changes)]}, local)
+    problems = signin.settings_problems(rules_of(good_issuer(**changes)), local)
     assert any(text in p for p in problems), problems
 
 
@@ -459,19 +464,19 @@ def test_plain_http_is_a_recorded_choice():
     entry = good_issuer(issuer="http://idp/realms/x", allow_plain_http=True)
     entry.pop("jwks_file")
     entry["jwks_url"] = "http://idp.svc/jwks"
-    assert signin.settings_problems({"issuers": [entry]}, local) == []
+    assert signin.settings_problems(rules_of(entry), local) == []
 
 
 def test_jwks_url_judged_by_the_address_rule():
     entry = good_issuer()
     entry.pop("jwks_file")
     entry["jwks_url"] = "https://keys.example.com/jwks"
-    problems = signin.settings_problems({"issuers": [entry]}, lambda url: "it is public")
+    problems = signin.settings_problems(rules_of(entry), lambda url: "it is public")
     assert any("not on the local network" in p for p in problems)
 
 
 def test_labels_and_issuers_unique():
-    problems = signin.settings_problems({"issuers": [good_issuer(), good_issuer()]}, local)
+    problems = signin.settings_problems(rules_of(good_issuer(), good_issuer()), local)
     assert any("own label" in p for p in problems) and any("only once" in p for p in problems)
 
 
@@ -599,7 +604,7 @@ def test_getter_refuses_a_file_that_is_not_a_certificate(tmp_path):
 
 def test_bad_addresses_are_plain_refusals():
     entry = issuer_entry("platform-a", "https://[bad", "/x.json")
-    problems = signin.settings_problems({"issuers": [entry]}, local)
+    problems = signin.settings_problems(rules_of(entry), local)
     assert any("https address" in p for p in problems)
 
 
@@ -680,7 +685,7 @@ def test_limit_settings_rules(changes, text):
     entry = good_issuer(**changes)
     if changes.get("default_limits", "x") is None:
         entry.pop("default_limits")
-    problems = signin.settings_problems({"issuers": [entry]}, local)
+    problems = signin.settings_problems(rules_of(entry), local)
     assert any(text in p for p in problems), problems
 
 

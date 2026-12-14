@@ -77,10 +77,10 @@ def python_in_image(*command: str, user: str | None = None) -> str:
 
 
 def start_and_expect_refusal(env: dict[str, str | None], extra_args: list[str] | None = None,
-                             records_volume: bool = True) -> str:
+                             records_volume: bool = True, issuer_changes: dict | None = None) -> str:
     """Start the gateway with this environment; it must stop with exit code 2 before any network use."""
     merged = {**GOOD_ENV, "LITELLM_MASTER_KEY": TEST_KEY, "COMPTECH_GW_EGRESS_LOG": "all", **env}
-    signin_dir = make_signin_dir()
+    signin_dir = make_signin_dir(model_host="10.247.0.2:8000", issuer_changes=issuer_changes)
     records_dir = tempfile.mkdtemp(prefix="comptech-gw-test-records-")
     os.chmod(records_dir, 0o733)
     args = ["--network", "none", "-v", f"{signin_dir}:/signin:ro"]
@@ -274,6 +274,7 @@ def test_route_table_is_the_allowlist(stack):
     routes = set(json.loads(line.split("routes=", 1)[1]))
     assert routes <= COMPTECH_EXACT_PATHS
     assert {"/v1/chat/completions", "/health/readiness"} <= routes
+    assert not routes & {"/v1/models", "/models"}  # the request filter answers the model list (step 5)
 
 
 def test_no_token_or_bad_token_refused(stack):
@@ -373,9 +374,14 @@ def test_client_overrides_refused(stack):
         {"messages": [{"role": "user", "content": "hi", "api_base": "http://x"}]},
     ]
     requests = [stack.gateway_request("POST", "/v1/chat/completions", {**CHAT, **o}) for o in overrides]
-    for request, answer in zip(requests, stack.probe_many(requests), strict=True):
-        assert answer["status"] == 400, (request["body"], answer)
-        assert "invalid_request_error" in answer["body"] and ("accept" in answer["body"] or "model must be one of" in answer["body"]), answer
+    for override, request, answer in zip(overrides, requests, stack.probe_many(requests), strict=True):
+        if override.keys() == {"model"}:
+            # Only the model changed: the model rules refuse it (step 5), naming no model.
+            assert answer["status"] == 403, (request["body"], answer)
+            assert "model must be a model this gateway serves to this application" in answer["body"], answer
+        else:
+            assert answer["status"] == 400, (request["body"], answer)
+            assert "invalid_request_error" in answer["body"] and "accept" in answer["body"], answer
 
 
 def test_picture_links_refused_even_when_streaming(stack):
@@ -409,8 +415,9 @@ def test_hosted_model_refused(stack):
     models = ("openai/gpt-4o", "gpt-4o", "anthropic/claude-sonnet-5-5", "replicate/meta/llama")
     answers = stack.probe_many([stack.gateway_request("POST", "/v1/chat/completions", {**CHAT, "model": m}) for m in models])
     for model, answer in zip(models, answers, strict=True):
-        assert answer["status"] == 400, (model, answer)
-        assert "model must be one of" in answer["body"]
+        assert answer["status"] == 403, (model, answer)
+        assert "model must be a model this gateway serves to this application" in answer["body"]
+        assert "local-model" not in answer["body"]
 
 
 # ----- point 4: offline -----
@@ -672,7 +679,7 @@ def test_retries_are_off_in_image():
 def test_more_than_one_process_refused_in_image():
     """With --workers 2 the second worker cannot take the one-process socket; it stops the supervisor,
     so the container exits instead of serving with limits counted twice."""
-    signin_dir = make_signin_dir()
+    signin_dir = make_signin_dir(model_host="10.247.0.2:8000")
     records_dir = tempfile.mkdtemp(prefix="comptech-gw-test-records-")
     os.chmod(records_dir, 0o733)
     try:
@@ -869,6 +876,97 @@ def test_a_retried_entry_is_stored_once_in_image():
         stored = s.record_entries()  # every entry the stub accepted, duplicates included
         assert len({e["id"] for e in stored}) == len(stored)  # the gateway never sent an accepted entry again
         assert any(n >= 2 for n in posts.values())  # and some entries were sent more than once
+
+
+# ----- step 5: the model rules -----
+def _config_with_relay(tmp_path):
+    """The shipped settings plus relay-model: a hosted model reached through a relay (the stub, by its name relay)."""
+    config = tmp_path / "config.yaml"
+    shipped = (ROOT / "gateway" / "comptech" / "config.yaml").read_text()
+    relay = ("  - model_name: relay-model\n    litellm_params:\n      model: hosted_vllm/relay-model\n"
+             "      api_base: http://relay:8000/v1\n      api_key: os.environ/COMPTECH_GW_MODEL_API_KEY\n")
+    config.write_text(shipped.replace("\ngeneral_settings:", relay + "\ngeneral_settings:", 1))
+    config.chmod(0o644)
+    tmp_path.chmod(0o755)
+    return config
+
+
+RELAY_MODELS = {"local-model": {"kind": "own", "host": "stub:8000"}, "relay-model": {"kind": "hosted", "host": "relay:8000"}}
+RELAY_RULES = {"models": ["local-model", "relay-model"], "default_model_kinds": ["own"],
+               "application_settings": {"sql-helper": {"model_kinds": []}}}
+
+
+def test_the_model_rules_in_image(tmp_path):
+    """An own-only application is refused the hosted model (which never sees the call), and answered by its own;
+    an application feeding no model is refused; the model list, the records, the start note and the log agree."""
+    from tests.comptech.docker_stack import wait_for
+
+    canary = "comptech-canary-prompt-step5"
+    with Stack(IMAGE, config=_config_with_relay(tmp_path), models=RELAY_MODELS, issuer_changes=RELAY_RULES) as s:
+        hosted = s.gateway_call("POST", "/v1/chat/completions",
+                                {"model": "relay-model", "messages": [{"role": "user", "content": canary}]})
+        assert hosted["status"] == 403, hosted
+        assert "it is a hosted model" in hosted["body"] and "permission_error" in hosted["body"]
+        streamed = s.gateway_call("POST", "/v1/chat/completions", {**CHAT, "model": "relay-model", "stream": True})
+        embedded = s.gateway_call("POST", "/v1/embeddings", {"model": "relay-model", "input": "x"})
+        made_up = s.gateway_call("POST", "/v1/chat/completions", {**CHAT, "model": "made-up-model"})
+        assert streamed["status"] == embedded["status"] == made_up["status"] == 403
+        assert "local-model" not in made_up["body"] and "relay-model" not in made_up["body"]
+        own = s.probe_many([
+            s.gateway_request("POST", "/v1/chat/completions", CHAT),
+            s.gateway_request("POST", "/v1/chat/completions", {**CHAT, "stream": True}),
+            s.gateway_request("POST", "/v1/completions", {"model": "local-model", "prompt": "hi", "max_tokens": 5}),
+            s.gateway_request("POST", "/v1/embeddings", {"model": "local-model", "input": "hi"}),
+        ])
+        assert [a["status"] for a in own] == [200, 200, 200, 200], own
+        s.stub_control("fail-chat")
+        assert s.gateway_call("POST", "/v1/chat/completions", CHAT)["status"] >= 500
+        s.stub_control("serve-chat")
+        assert s.stub_counts().get("model:relay-model", 0) == 0  # the hosted model never saw a call
+        assert s.stub_counts().get("model:local-model", 0) == 5
+        # An application registered as feeding no model.
+        none = s.gateway_call("POST", "/v1/chat/completions", CHAT, token=s.token(app="sql-helper"))
+        assert none["status"] == 403 and "feeding no model" in none["body"], none
+        # The model list, per application.
+        listed = json.loads(s.gateway_call("GET", "/v1/models")["body"])
+        assert [m["id"] for m in listed["data"]] == ["local-model"]
+        assert json.loads(s.gateway_call("GET", "/models", token=s.token(app="sql-helper"))["body"])["data"] == []
+        # The records.
+        def finals():
+            return [e for e in s.record_entries() if e.get("phase") == "final"]
+
+        # Refusals are folded per caller, reason and model: three first refusals; five model calls.
+        wait_for(lambda: sum(e["outcome"] == "refused" for e in finals()) >= 3
+                 and sum(e.get("model") == "local-model" for e in finals()) == 5, 90, "every final record")
+        refusals = [(e["reason"], e.get("model"), e.get("model_kind")) for e in finals() if e["outcome"] == "refused"]
+        assert ("model_kind_not_allowed", "relay-model", "hosted") in refusals
+        assert ("model_not_approved", None, None) in refusals and ("no_models_allowed", None, None) in refusals
+        calls = [e for e in finals() if e.get("model") == "local-model"]
+        assert all(e["model_kind"] == "own" for e in calls)
+        # LiteLLM called the checked model at its own address, on every path; a failed call is true or not known.
+        answered = [e for e in calls if e["outcome"] == "answered"]
+        assert sorted(e["kind"] for e in answered) == ["chat", "chat", "completion", "embedding"], calls
+        assert all(e["litellm_model_matches"] is True for e in answered), answered
+        failed = [e for e in calls if e["outcome"] != "answered"]
+        assert len(failed) == 1 and failed[0]["litellm_model_matches"] in (True, None), failed
+        assert "litellm_called_another_model" not in json.dumps(s.record_entries())
+        note = next(e for e in s.record_entries() if e.get("entry") == "gateway_started")
+        assert note["models"] == RELAY_MODELS
+        assert note["model_rules"]["applications"]["sql-helper"] == {"model_kinds": [], "models": []}
+        assert note["model_rules"]["applications"]["report-writer"] == {"model_kinds": ["own"], "models": ["local-model"]}
+        logs = s.logs()
+        assert "model rules: model_kind_not_allowed model=relay-model" in logs
+        assert canary not in logs and canary not in json.dumps(s.record_entries())
+
+
+def test_a_model_moved_to_another_host_stops_start_up_in_image():
+    stderr = start_and_expect_refusal({"COMPTECH_GW_MODEL_API_BASE": "http://10.247.0.3:8000/v1"})
+    assert "Change both together" in stderr
+
+
+def test_hosted_models_cannot_be_given_to_an_application_in_image():
+    stderr = start_and_expect_refusal({}, issuer_changes={"application_settings": {"report-writer": {"model_kinds": ["own", "hosted"]}}})
+    assert "Hosted models stay switched off" in stderr
 
 
 def test_nothing_served_without_start_up_checks():

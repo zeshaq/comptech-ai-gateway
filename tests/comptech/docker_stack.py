@@ -99,7 +99,8 @@ def wait_for(condition: Callable[[], bool], deadline_seconds: float, what: str) 
 
 
 def make_signin_dir(mode: str = "file", applications=("report-writer", "sql-helper"), limits: dict | None = None,
-                    record_mode: str = "file", keep_text: tuple = ()) -> Path:
+                    record_mode: str = "file", keep_text: tuple = (), model_host: str = "stub:8000",
+                    models: dict | None = None, issuer_changes: dict | None = None) -> Path:
     """A temporary folder holding the stack's key set and sign-in file, to mount at /signin.
 
     mode "file": keys from /signin/a.json. mode "url": keys from the stub at http://stub:8000/jwks."""
@@ -118,7 +119,11 @@ def make_signin_dir(mode: str = "file", applications=("report-writer", "sql-help
     if mode == "url":
         entry.pop("jwks_file")
         entry.update(jwks_url="http://stub:8000/jwks", allow_plain_http=True)
-    write_signin(directory, [entry], {"a.json": jwks(public_jwk(rsa_key(STACK_KEY), "key-1"))})
+    entry.update(issuer_changes or {})
+    from tests.comptech.tokens import models_section
+
+    write_signin(directory, [entry], {"a.json": jwks(public_jwk(rsa_key(STACK_KEY), "key-1"))},
+                 models=models if models is not None else models_section(model_host))
     return directory
 
 
@@ -157,6 +162,8 @@ class Stack:
         limits: dict | None = None,
         record_mode: str = "file",
         keep_text: tuple = (),
+        models: dict | None = None,
+        issuer_changes: dict | None = None,
     ) -> None:
         """command: uvicorn arguments in place of the image's CMD.
         witness: start the gateway under the test's own audit hook (WITNESS).
@@ -170,6 +177,8 @@ class Stack:
         self.limits = limits
         self.record_mode = record_mode
         self.keep_text = keep_text
+        self.models = models  # the rules file's models section (step 5); local-model on host stub when None
+        self.issuer_changes = issuer_changes
         self.record_key = secrets.token_urlsafe(32)
         self.records_dir: Path | None = None  # mounted at /records, writable
         self.signin_dir: Path | None = None  # made when the stack starts, removed when it closes
@@ -199,13 +208,15 @@ class Stack:
 
     def _start(self) -> None:
         self.signin_dir = make_signin_dir(self.signin_mode, limits=self.limits, record_mode=self.record_mode,
-                                          keep_text=self.keep_text)
+                                          keep_text=self.keep_text, models=self.models,
+                                          issuer_changes=self.issuer_changes)
         self.records_dir = Path(tempfile.mkdtemp(prefix="comptech-gw-test-records-"))
         self.records_dir.chmod(0o733)  # the gateway's user can write; listing is not needed
         self.networks.append(create_internal_network(f"{self.prefix}-net"))
         self.stub = self._run(
             "stub",
-            ["--network-alias", "stub", "-v", f"{SUPPORT}:/support:ro", "-v", f"{self.signin_dir}:/signin:ro",
+            # "relay": a second name for the stub, standing in for a relay to a hosted model (step 5).
+            ["--network-alias", "stub", "--network-alias", "relay", "-v", f"{SUPPORT}:/support:ro", "-v", f"{self.signin_dir}:/signin:ro",
              "--entrypoint", PYTHON],
             ["/support/stub_model.py"],
         )

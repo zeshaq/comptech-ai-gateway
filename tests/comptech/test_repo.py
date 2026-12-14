@@ -75,3 +75,26 @@ def test_branding_lists_every_comptech_file():
     )
     missing = [f for f in files if f"`{f}`" not in branding]
     assert not missing, f"add to BRANDING.md: {missing}"
+
+
+def test_shipped_settings_and_readme_example_have_one_own_model():
+    """Hosted models ship as none allowed (plan-step-5.md point 6)."""
+    from gateway.comptech import model_rules
+
+    config = model_rules.load_strict(str(COMPTECH / "config.yaml"))
+    assert [m["model_name"] for m in config["model_list"]] == ["local-model"]
+    assert config["model_list"][0]["litellm_params"]["model"].startswith("hosted_vllm/")
+    readme = (COMPTECH / "README.md").read_text()
+    block = readme.split("## The model rules (step 5)", 1)[1].split("```yaml", 1)[1].split("```", 1)[0]
+    example = model_rules.loads_strict(block)
+    assert example["models"] == {"local-model": {"kind": "own", "host": "vllm:8000"}}  # the hosted line is commented out
+    assert "hosted" not in example["issuers"][0]["default_model_kinds"]
+
+
+def test_main_builds_the_rules_from_the_objects_it_checked():
+    """main.py must check the very objects it builds from (plan-step-5.md, review finding 2)."""
+    main = (COMPTECH / "main.py").read_text()
+    assert "guard.check_loaded(_SETTINGS, RULES_FILE, os.environ)" in main
+    assert "ModelRules(RULES_FILE)" in main and "build_issuers(\n        RULES_FILE," in main
+    assert "load_settings_file(" not in main  # no second, unchecked read of the rules file
+    assert main.index("guard.check_loaded(") < main.index("ModelRules(RULES_FILE)")

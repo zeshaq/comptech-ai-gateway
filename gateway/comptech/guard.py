@@ -45,7 +45,7 @@ from typing import Final
 
 import yaml
 
-from gateway.comptech import signin
+from gateway.comptech import model_rules, signin
 from gateway.comptech.egress import address_allowed, allow_names
 
 MASTER_KEY_ENV: Final = "LITELLM_MASTER_KEY"
@@ -178,7 +178,7 @@ def check_environment(environ: Mapping[str, str]) -> list[str]:
             "Without one, LiteLLM answers anyone."
         )
     if not environ.get(SIGNIN_FILE_ENV):
-        problems.append(f"{SIGNIN_FILE_ENV} must name the sign-in file: callers sign in with tokens.")
+        problems.append(f"{SIGNIN_FILE_ENV} must name the rules file: callers sign in with tokens, and it holds the model rules.")
     gap = environ.get(EARLY_FETCH_ENV)
     if gap is not None and not (re.fullmatch(r"[0-9]{1,4}", gap) and 1 <= int(gap) <= 3600):
         problems.append(f"{EARLY_FETCH_ENV} must be a whole number of seconds from 1 to 3600.")
@@ -288,8 +288,9 @@ def check_model(entry: object, environ: Mapping[str, str], resolve=None) -> list
     name = entry.get("model_name")
     label = repr(name)
     problems = [f"The model {label} has settings this gateway does not accept: {', '.join(_unexpected(entry, ALLOWED_MODEL_KEYS))}."] if _unexpected(entry, ALLOWED_MODEL_KEYS) else []
-    if not isinstance(name, str) or not name or "," in name or "/" in name:
-        problems.append(f"The model name {label} must be plain text without commas or slashes.")
+    if not isinstance(name, str) or not model_rules.MODEL_NAME.fullmatch(name):
+        # Plain names only: a name such as "*" would be a LiteLLM wildcard.
+        problems.append(f"The model name {label} must be 1 to 64 ASCII letters, digits, dots, underscores, colons or hyphens.")
     params = entry.get("litellm_params")
     if not isinstance(params, Mapping):
         return problems + [f"The model {label} needs litellm_params."]
@@ -388,7 +389,26 @@ def check_settings(settings: object, environ: Mapping[str, str], resolve=None) -
     names = [m.get("model_name") for m in models if isinstance(m, Mapping)]
     if len(names) != len(set(map(str, names))):
         problems.append("Each model in model_list needs its own name.")
+    elif len(names) != len({str(n).lower() for n in names}):
+        problems.append("Two model names in model_list differ only in case.")
     return problems
+
+
+def config_model_hosts(settings: object, environ: Mapping[str, str]) -> dict[str, str]:
+    """Each model name in config.yaml, with the host of its address after reading the environment."""
+    models = settings.get("model_list") if isinstance(settings, Mapping) else None
+    hosts = {}
+    for m in models if isinstance(models, list) else []:
+        if isinstance(m, Mapping) and isinstance(m.get("model_name"), str) and isinstance(m.get("litellm_params"), Mapping):
+            hosts[m["model_name"]] = model_rules.host_of(_resolve(m["litellm_params"].get("api_base"), environ))
+    return hosts
+
+
+def check_models_match(settings: object, rules: object, environ: Mapping[str, str]) -> list[str]:
+    """The rules file's models section against config.yaml (step 5): the same names, each on its host."""
+    if not isinstance(rules, Mapping) or not isinstance(rules.get("models"), Mapping):
+        return []  # reported by the rules file's own checks
+    return model_rules.config_problems(rules["models"], config_model_hosts(settings, environ))
 
 
 def check_enterprise_absent(
@@ -428,22 +448,44 @@ def _litellm_dir() -> Path | None:
 
 def load_settings(path: str) -> tuple[object, list[str]]:
     try:
-        with open(path, encoding="utf-8") as f:
-            return yaml.safe_load(f), []
+        return model_rules.load_strict(path), []  # a repeated key is an error, not "the last one wins"
     except OSError as e:
         return None, [f"The settings file {path} cannot be read: {e.strerror}."]
-    except yaml.YAMLError:
-        return None, [f"The settings file {path} is not valid YAML."]
+    except yaml.YAMLError as e:
+        return None, [f"The settings file {path} is not valid YAML: {model_rules.yaml_problem(e)}."]
+    except UnicodeDecodeError:
+        return None, [f"The settings file {path} is not UTF-8 text."]
+    except RecursionError:
+        return None, [f"The settings file {path} is nested too deeply."]
+    except (ValueError, TypeError, AttributeError, OverflowError):
+        # A value YAML cannot make (a date such as 2026-99-99, "!!int abc", a huge number). Its text is not shown.
+        return None, [f"The settings file {path} holds a value that cannot be read."]
+
+
+def load_signin_file(path: str) -> tuple[object, list[str]]:
+    """The rules file (COMPTECH_GW_SIGNIN_FILE), read strictly, or a plain sentence."""
+    try:
+        return signin.load_settings_file(path), []
+    except OSError as e:
+        return None, [f"The rules file {path} cannot be read: {e.strerror}."]
+    except yaml.YAMLError as e:
+        return None, [f"The rules file {path} is not valid YAML: {model_rules.yaml_problem(e)}."]
+    except UnicodeDecodeError:
+        return None, [f"The rules file {path} is not UTF-8 text."]
+    except RecursionError:
+        return None, [f"The rules file {path} is nested too deeply."]
+    except (ValueError, TypeError, AttributeError, OverflowError):
+        return None, [f"The rules file {path} holds a value that cannot be read."]
 
 
 def check_signin_file(path: str, resolve=None, environ: Mapping[str, str] | None = None) -> list[str]:
-    """The sign-in file (COMPTECH_GW_SIGNIN_FILE): its rules, its key files, and its key addresses."""
-    try:
-        data = signin.load_settings_file(path)
-    except OSError as e:
-        return [f"The sign-in file {path} cannot be read: {e.strerror}."]
-    except yaml.YAMLError:
-        return [f"The sign-in file {path} is not valid YAML."]
+    """The rules file (COMPTECH_GW_SIGNIN_FILE): its rules, its key files, and its key addresses."""
+    data, problems = load_signin_file(path)
+    return problems or check_signin_data(data, resolve, environ)
+
+
+def check_signin_data(data: object, resolve=None, environ: Mapping[str, str] | None = None) -> list[str]:
+    """The rules file's parsed contents: sign-in, limits, record and model rules, key files and key addresses."""
 
     def address_problem(url: str) -> str | None:
         reason = local_address_problem(url)
@@ -559,13 +601,31 @@ def collect_problems(environ: Mapping[str, str]) -> list[str]:
     problems += check_enterprise_absent(litellm_dir=litellm_dir)
     problems += check_no_dotenv(litellm_dir, Path.cwd())
     path = environ.get("CONFIG_FILE_PATH")
+    settings = None  # set only when the settings file passed its own checks
     if path and path.lower().endswith(SETTINGS_ENDINGS):  # a wrong ending is already reported
-        settings, read_problems = load_settings(path)
-        problems += read_problems or check_settings(settings, environ, resolve_host)
+        loaded, read_problems = load_settings(path)
+        settings_problems = read_problems or check_settings(loaded, environ, resolve_host)
+        problems += settings_problems
+        settings = None if settings_problems else loaded
         problems += check_hook_not_shadowed(path)
     signin_path = environ.get(SIGNIN_FILE_ENV)
     if signin_path:
-        problems += check_signin_file(signin_path, resolve_host, environ)
+        rules, signin_problems = load_signin_file(signin_path)
+        signin_problems = signin_problems or check_signin_data(rules, resolve_host, environ)
+        problems += signin_problems
+        if settings is not None and not signin_problems:
+            problems += check_models_match(settings, rules, environ)
+    return problems
+
+
+def check_loaded(settings: object, rules: object, environ: Mapping[str, str]) -> list[str]:
+    """The checks above, on the very objects the gateway goes on to use (main.py), not on another read of the
+    files: a file rewritten during start-up must not give rules that differ from the ones checked."""
+    problems = check_settings(settings, environ, resolve_host)
+    rules_problems = check_signin_data(rules, resolve_host, environ)
+    problems += rules_problems
+    if not problems:
+        problems += check_models_match(settings, rules, environ)
     return problems
 
 

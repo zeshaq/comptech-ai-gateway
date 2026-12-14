@@ -89,6 +89,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         with COUNTS_LOCK:
             COUNTS[self.path] += 1
+            COUNTS["model:" + str(request.get("model"))] += 1  # which model a call asked for (step 5)
             if self.path.startswith("/v1/"):
                 SEEN_AUTHORIZATION.append(self.headers.get("authorization", ""))
         if self.path.startswith("/control/"):

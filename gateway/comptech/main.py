@@ -74,17 +74,28 @@ from gateway.comptech import events as _events  # noqa: E402
 from gateway.comptech import records as _records  # noqa: E402
 from gateway.comptech.events import RefusalEvents  # noqa: E402
 from gateway.comptech.limits import Limiter  # noqa: E402
-from gateway.comptech.request_filter import RequestFilter, stop_when_ended  # noqa: E402
+from gateway.comptech.model_rules import ModelRules  # noqa: E402
+from gateway.comptech.request_filter import MODEL_LIST_PATHS, RequestFilter, stop_when_ended  # noqa: E402
 from gateway.comptech.usage import UsageRecorder  # noqa: E402
-from gateway.comptech.signin import SignIn, build_issuers, load_settings_file  # noqa: E402
+from gateway.comptech.signin import SignIn, build_issuers  # noqa: E402
 from gateway.main import app as litellm_app  # noqa: E402
 
 guard.enforce()
 
-MODEL_NAMES: Final = guard.model_names(guard.load_settings(os.environ["CONFIG_FILE_PATH"])[0])
+# Read both files once more and check exactly what was read, then build from it: a file rewritten during
+# start-up must not give rules other than the ones checked. LiteLLM reads config.yaml itself; checks.py
+# compares what it loaded with these names and hosts after start-up.
+_SETTINGS, _read_problems = guard.load_settings(os.environ["CONFIG_FILE_PATH"])
+RULES_FILE, _rules_read_problems = guard.load_signin_file(os.environ[guard.SIGNIN_FILE_ENV])
+_problems = _read_problems + _rules_read_problems or guard.check_loaded(_SETTINGS, RULES_FILE, os.environ)
+if _problems:
+    guard.stop(_problems)
+MODEL_NAMES: Final = guard.model_names(_SETTINGS)
+# Which models each application may call (step 5), worked out once.
+RULES: Final = ModelRules(RULES_FILE)
 SIGNIN: Final = SignIn(
     build_issuers(
-        load_settings_file(os.environ[guard.SIGNIN_FILE_ENV]),
+        RULES_FILE,
         early_gap=float(os.environ.get(guard.EARLY_FETCH_ENV, "60")),
     ),
     master_key=os.environ[guard.MASTER_KEY_ENV],
@@ -158,12 +169,21 @@ async def _comptech_lifespan(
         import litellm
         from litellm.proxy import proxy_server
 
-        app_.router.routes = [r for r in app_.router.routes if is_allowed(getattr(r, "path", ""))]
+        # The model list is answered by the request filter from the model rules, so LiteLLM's own is removed.
+        app_.router.routes = [r for r in app_.router.routes
+                              if is_allowed(getattr(r, "path", "")) and getattr(r, "path", "") not in MODEL_LIST_PATHS]
         if proxy_server.llm_router is not None:
             # One local model: a cooldown after failures would only turn a model outage into "rate limit"
             # answers. The router's own setting; checks.py confirms it.
             proxy_server.llm_router.disable_cooldowns = True
-        problems = after_start_up_problems(proxy_server, os.environ, MODEL_NAMES, litellm)
+            # Each model's deployment ids, so a final record can tell two models on one host and port apart.
+            ids: dict[str, set[str]] = {}
+            for deployment in proxy_server.llm_router.model_list or []:
+                deployment_id = (deployment.get("model_info") or {}).get("id")
+                if deployment_id:
+                    ids.setdefault(deployment.get("model_name"), set()).add(str(deployment_id))
+            LEDGER.deployment_ids = {name: frozenset(v) for name, v in ids.items()}
+        problems = after_start_up_problems(proxy_server, os.environ, MODEL_NAMES, litellm, expected_hosts=RULES.hosts)
         loop_reason = loop_problem(asyncio.get_running_loop())
         if loop_reason:
             problems.append(loop_reason)
@@ -174,7 +194,7 @@ async def _comptech_lifespan(
             for platform in PLATFORMS.values():
                 note = platform.make("gateway_started", start_up_id=START_UP_ID, on_keeper_failure=(
                     "refuse" if platform.refuse else "allow"), keep_text=sorted(platform.keep_text),
-                    at=_records.utc_text(time.time()))
+                    at=_records.utc_text(time.time()), **RULES.start_note(platform.label))
                 if not await platform.write_now(note):
                     problems.append(f"The record keeper of the platform {platform.label!r} cannot be written.")
         # Keys from issuers' addresses: the first fetch must work, then they refresh in the background.
@@ -221,4 +241,4 @@ async def _comptech_lifespan(
 
 litellm_app.router.lifespan_context = _comptech_lifespan
 
-app: Final = RequestFilter(litellm_app, model_names=MODEL_NAMES, signin=SIGNIN, limiter=LIMITER, ledger=LEDGER)
+app: Final = RequestFilter(litellm_app, rules=RULES, signin=SIGNIN, limiter=LIMITER, ledger=LEDGER)

@@ -246,15 +246,17 @@ def ledger_with(**kwargs):
     return Ledger({"platform-a": a, "platform-b": b}, clock), a, b, clock
 
 
-def report(tokens=33, status="success", alias="platform-a/report-writer", answer="hi there"):
+def report(tokens=33, status="success", alias="platform-a/report-writer", answer="hi there", model_group="local-model"):
     return {"status": status, "prompt_tokens": tokens - 3, "completion_tokens": 3, "total_tokens": tokens,
+            "model_group": model_group,
             "response": {"choices": [{"message": {"content": answer}}]}, "metadata": {"user_api_key_alias": alias},
-            "messages": CHAT["messages"], "error_str": "secret error", "api_base": "http://secret"}
+            "messages": CHAT["messages"], "error_str": "secret error", "api_base": "http://secret-host:8000/v1"}
 
 
 def test_write_ahead_then_final_with_the_contract_fields():
     ledger, a, b, clock = ledger_with()
-    assert run(ledger.start(7, "platform-a/report-writer", "local-model", "chat", CHAT))
+    assert run(ledger.start(7, "platform-a/report-writer", "local-model", "chat", CHAT, model_kind="own",
+                            model_host="secret-host:8000"))
     ledger.note_report(7, report(), None)
     clock.now += 0.5
     ledger.note_end(7, 200, False)
@@ -263,6 +265,7 @@ def test_write_ahead_then_final_with_the_contract_fields():
     assert write_ahead["phase"] == "write_ahead" and write_ahead["prompt_fingerprint"].startswith("hmac-sha256:k1:")
     assert final["phase"] == "final" and final["outcome"] == "answered" and final["total_tokens"] == 33
     assert final["cost"] is None and final["model_kind"] == "own" and final["litellm_named_caller"] is True
+    assert write_ahead["model_kind"] == "own" and final["litellm_model_matches"] is True
     assert final["answer_fingerprint"].startswith("hmac-sha256:k1:") and final["duration_ms"] == 500
     text = json.dumps(a.keeper.entries)
     assert "hello" not in text and "hi there" not in text and "secret" not in text and "u1" not in text
@@ -306,6 +309,60 @@ def test_another_caller_named_raises_an_event(monkeypatch):
     run(ledger.start(1, "platform-a/report-writer", "m", "chat", CHAT))
     ledger.note_report(1, report(alias="platform-a/sql-helper"), None)
     assert sent and sent[0]["type"] == "litellm_named_another_caller"
+
+
+def test_the_model_kind_comes_from_the_model_rules():
+    # A hosted model's records say hosted (the allowed path for hosted models is otherwise untested until
+    # they can be turned on).
+    ledger, a, _, _ = ledger_with()
+    run(ledger.start(1, "platform-a/report-writer", "relay-model", "chat", CHAT, model_kind="hosted"))
+    ledger.note_report(1, report(model_group="relay-model"), None)
+    ledger.note_end(1, 200, False)
+    run(ledger.start(2, "platform-a/report-writer", "local-model", "chat", CHAT, model_kind="own"))
+    ledger.note_report(2, report(), None)
+    ledger.note_end(2, 200, False)
+    run(a.drain_once())
+    kinds = sorted((e["model"], e["phase"], e["model_kind"]) for e in a.keeper.entries)
+    assert kinds == [("local-model", "final", "own"), ("local-model", "write_ahead", "own"),
+                     ("relay-model", "final", "hosted"), ("relay-model", "write_ahead", "hosted")]
+
+
+def test_litellm_calling_another_model_is_recorded_and_raises_an_event(monkeypatch):
+    from gateway.comptech import events
+
+    sent = []
+    monkeypatch.setattr(events, "_sink", sent.append)
+    ledger, a, _, _ = ledger_with()
+    run(ledger.start(1, "platform-a/report-writer", "local-model", "chat", CHAT, model_kind="own"))
+    ledger.note_report(1, report(model_group="relay-model"), None)
+    ledger.note_end(1, 200, False)
+    run(ledger.start(2, "platform-a/report-writer", "local-model", "chat", CHAT, model_kind="own"))
+    ledger.note_end(2, 200, False)
+    ledger.stop_all()  # no report from LiteLLM: not known
+    run(a.drain_once())
+    finals = [e for e in a.keeper.entries if e["phase"] == "final"]
+    assert [f["litellm_model_matches"] for f in finals] == [False, None]
+    assert [e["type"] for e in sent] == ["litellm_called_another_model"] and sent[0]["model"] == "local-model"
+
+
+def test_model_rule_refusals_carry_the_model_and_fold_per_model():
+    ledger, a, b, clock = ledger_with()
+    for _ in range(3):
+        ledger.refused("platform-a/report-writer", "model_kind_not_allowed", 403, model="relay-model", model_kind="hosted")
+    ledger.refused("platform-a/report-writer", "model_not_approved", 403)  # a name off the platform: no model
+    ledger.refused("platform-a/report-writer", "model_not_approved", 403, model="other-model", model_kind="own")
+    clock.now += records.FOLD_SECONDS
+    ledger.flush_folds()
+    run(a.drain_once())
+    seen = [(e["phase"], e["reason"], e.get("model"), e.get("model_kind"), e["folded"]) for e in a.keeper.entries]
+    assert seen == [
+        ("final", "model_kind_not_allowed", "relay-model", "hosted", 0),
+        ("final", "model_not_approved", None, None, 0),
+        ("final", "model_not_approved", "other-model", "own", 0),
+        ("refusals_folded", "model_kind_not_allowed", "relay-model", "hosted", 2),
+    ]
+    assert "model" not in a.keeper.entries[1]
+    assert b.keeper.entries == []
 
 
 def test_keeper_refused_and_shutdown_finals():
@@ -488,3 +545,69 @@ def test_a_file_owned_by_another_user_is_refused_plainly(tmp_path, monkeypatch):
     with pytest.raises(KeeperError) as e:
         run(FileKeeper(str(tmp_path / "a.jsonl")).write([{"id": "1"}]))
     assert "another user" in str(e.value)
+
+
+def test_litellm_model_matches_compares_the_address_and_keeps_a_mismatch(monkeypatch):
+    from gateway.comptech import events
+
+    sent = []
+    monkeypatch.setattr(events, "_sink", sent.append)
+    ledger, a, _, _ = ledger_with()
+    # A router alias or fallback keeps the model group's name but uses another deployment's address.
+    run(ledger.start(1, "platform-a/report-writer", "local-model", "chat", CHAT, model_kind="own", model_host="vllm:8000"))
+    ledger.note_report(1, {**report(), "api_base": "http://relay.svc:8000/v1"}, None)
+    ledger.note_report(1, {**report(), "api_base": "http://vllm:8000/v1"}, None)  # a later good report hides nothing
+    ledger.note_end(1, 200, False)
+    # A failure before any model server was chosen gives no address: not known.
+    run(ledger.start(2, "platform-a/report-writer", "local-model", "chat", CHAT, model_kind="own", model_host="vllm:8000"))
+    ledger.note_report(2, {**report(status="failure"), "api_base": ""}, None)
+    ledger.note_end(2, 500, False)
+    run(ledger.start(3, "platform-a/report-writer", "local-model", "chat", CHAT, model_kind="own", model_host="vllm:8000"))
+    ledger.note_report(3, {**report(), "api_base": "http://VLLM:8000/v1/"}, None)
+    ledger.note_end(3, 200, False)
+    run(a.drain_once())
+    finals = {e["call"]: e["litellm_model_matches"] for e in a.keeper.entries if e["phase"] == "final"}
+    assert [finals[n] for n in sorted(finals)] == [False, None, True]
+    assert [e["type"] for e in sent] == ["litellm_called_another_model"]  # once, for the first mismatch
+
+
+def test_model_mismatch_edges(monkeypatch):
+    from gateway.comptech import events
+
+    sent = []
+    monkeypatch.setattr(events, "_sink", sent.append)
+    ledger, a, _, clock = ledger_with()
+    ledger.deployment_ids = {"local-model": frozenset({"dep-1"})}
+    start = dict(model_kind="own", model_host="vllm:8000")
+    good = {**report(), "api_base": "http://vllm:8000/v1", "model_id": "dep-1"}
+    # 1: two mismatching reports raise the event once.
+    run(ledger.start(1, "platform-a/report-writer", "local-model", "chat", CHAT, **start))
+    ledger.note_report(1, {**good, "api_base": "http://relay.svc:8000/v1"}, None)
+    ledger.note_report(1, {**good, "model_group": "relay-model"}, None)
+    ledger.note_end(1, 200, False)
+    # 2: a later report with no address does not undo true; an empty report says nothing.
+    run(ledger.start(2, "platform-a/report-writer", "local-model", "chat", CHAT, **start))
+    ledger.note_report(2, good, None)
+    ledger.note_report(2, {**good, "api_base": ""}, None)
+    ledger.note_report(2, {}, None)
+    ledger.note_end(2, 200, False)
+    # 3: another deployment on the same host and port.
+    run(ledger.start(3, "platform-a/report-writer", "local-model", "chat", CHAT, **start))
+    ledger.note_report(3, {**good, "model_id": "dep-other"}, None)
+    ledger.note_end(3, 200, False)
+    # 4: a mismatch reported after the final record still raises the event.
+    run(ledger.start(4, "platform-a/report-writer", "local-model", "chat", CHAT, **start))
+    ledger.note_report(4, good, None)
+    ledger.note_end(4, 200, False)  # the final is written here
+    ledger.note_report(4, {**good, "api_base": "http://relay.svc:8000/v1"}, None)
+    ledger.note_report(4, {**good, "api_base": "http://relay.svc:8000/v1"}, None)
+    run(a.drain_once())
+    finals = {e["call"]: e["litellm_model_matches"] for e in a.keeper.entries if e["phase"] == "final"}
+    assert [finals[n] for n in sorted(finals)] == [False, True, False, True]
+    model_events = [e for e in sent if e["type"] == "litellm_called_another_model"]
+    assert len(model_events) == 3 and model_events[-1]["after_final"] is True
+    # Finished calls are forgotten after a while.
+    clock.now += records.LATE_REPORT_SECONDS
+    ledger.sweep()
+    ledger.note_report(4, {**good, "api_base": "http://relay.svc:8000/v1"}, None)
+    assert len([e for e in sent if e["type"] == "litellm_called_another_model"]) == 3

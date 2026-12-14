@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from gateway.comptech import guard
-from tests.comptech.tokens import issuer_entry, jwks, public_jwk, rsa_key, write_signin
+from tests.comptech.tokens import issuer_entry, jwks, models_section, public_jwk, rsa_key, write_signin
 
 GOOD_KEY = "k" * 40
 SHIPPED = Path(__file__).resolve().parents[2] / "gateway" / "comptech" / "config.yaml"
@@ -206,11 +206,17 @@ def test_model_api_key_must_come_from_environment(api_key):
     assert has(guard.check_settings(settings, good_env()), "api_key")
 
 
-@pytest.mark.parametrize("name", ["a,b", "openai/x", "", None])
+@pytest.mark.parametrize("name", ["a,b", "openai/x", "", None, "*", "local model", "modèle", "x" * 65, "local-model\n"])
 def test_model_names_must_be_plain(name):
     settings = good_settings()
     settings["model_list"][0]["model_name"] = name
-    assert has(guard.check_settings(settings, good_env()), "must be plain text")
+    assert has(guard.check_settings(settings, good_env()), "1 to 64 ASCII letters")
+
+
+def test_model_names_differing_only_in_case_refused():
+    settings = good_settings()
+    settings["model_list"].append({**settings["model_list"][0], "model_name": "Local-Model"})
+    assert has(guard.check_settings(settings, good_env()), "differ only in case")
 
 
 def test_duplicate_model_names_refused():
@@ -437,7 +443,7 @@ def test_enforce_passes_with_shipped_settings(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(guard.importlib.util, "find_spec", lambda name: None)
     monkeypatch.chdir(tmp_path)
     signin_file = write_signin(tmp_path / "signin", [issuer_entry("platform-a", "https://idp.svc/r", str(tmp_path / "signin" / "a.json"))],
-                               {"a.json": jwks(public_jwk(rsa_key("a"), "k"))})
+                               {"a.json": jwks(public_jwk(rsa_key("a"), "k"))}, models=models_section("model-server:8000"))
     real_isdir, real_access = guard.os.path.isdir, guard.os.access
     monkeypatch.setattr(guard.os.path, "isdir", lambda p: p == "/records" or real_isdir(p))
     monkeypatch.setattr(guard.os, "access", lambda p, mode: p == "/records" or real_access(p, mode))

@@ -7,7 +7,8 @@ checked. Anything not described here is refused with a plain sentence.
 Why values matter, not only field names (found by Fable's reviews):
 - a picture link inside ``messages`` makes LiteLLM download it to count tokens;
 - ``model`` may name several models at once ("a,b,c"), another provider
-  ("openai/x"), or an agent ("a2a/x"), so it must be one of our own model names;
+  ("openai/x"), or an agent ("a2a/x"), so it must be exactly one of the models this
+  application may call: the model rules decide that (model_rules.py), not this file;
 - a tool of type ``mcp`` enters LiteLLM's MCP code.
 
 Pictures, audio and files are refused until a caller needs them; adding one is a
@@ -232,17 +233,17 @@ RULES: Final[Mapping[str, Mapping[str, Callable[[object], None]]]] = {
 }
 
 
-def check_body(kind: str, body: object, model_names: frozenset[str]) -> None:
-    """Raise BodyError unless ``body`` is a call of this kind that this gateway accepts."""
+def check_body(kind: str, body: object) -> None:
+    """Raise BodyError unless ``body`` is a call of this kind that this gateway accepts.
+
+    ``model`` must be text here; whether this caller may call that model is the model rules'
+    decision (model_rules.py), so this message names no model."""
     rules = RULES[kind]
     data = _only_keys(body, {"model", *rules}, "The request body")
     for name in REQUIRED[kind]:
         _require(name in data, f"The request body needs the field {name}.")
     model = data["model"]
-    _require(
-        isinstance(model, str) and model in model_names,
-        f"model must be one of the models this gateway serves: {', '.join(sorted(model_names))}.",
-    )
+    _require(isinstance(model, str) and model != "", "model must be text naming a model; GET /v1/models lists them.")
     for name, value in data.items():
         if name != "model":
             rules[name](value)

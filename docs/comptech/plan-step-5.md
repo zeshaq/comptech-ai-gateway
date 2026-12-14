@@ -1,6 +1,6 @@
 # Plan: step 5, the model-rules check
 
-Written on 12 December 2026, after step 4 was finished (`4cd46be1ef`). Revised the same day after a Fable review at `xhigh` (table at the end). Status: **approved under the owner's standing rule to take the recommended choices; being built.**
+Written on 12 December 2026, after step 4 was finished (`4cd46be1ef`). Revised the same day after a Fable review at `xhigh` (table at the end). Status: **built, reviewed by Fable at `xhigh`, and done** (results at the end).
 
 The contract is `datamesh-integration.md`, section "5. The model-rules check", and DataMesh's milestone 20 points 1, 2 and 4.
 
@@ -132,3 +132,47 @@ The review found the order of the check and keeping hosted models off sound. Wha
 | 5 | The DataMesh mapping (hosted → `[own, hosted]`) contradicted the guard. | In this step hosted maps to `[own]`. |
 | 6 | Tests that would pass with the property broken. | A unit test with injected rules where a hosted call's records say `hosted`; tests for each contradiction; every path, streamed or not; injected clocks and condition waits stated. |
 | 7 | Smaller points: 403s skipped for records and logs; folding is 10 seconds, not 60; `no_models_allowed` has no model; an empty allowed set; "no rules means allow"; ASCII and case; the unknown model's reason; LiteLLM's `/models` routes; `feature-licences.md` said the hook must return a list. | All taken as written above. |
+
+## Results (12 December 2026)
+
+Built as planned.
+
+- `gateway/comptech/model_rules.py`: the strict YAML loader; checks of the `models` section, each platform's approved models and default kinds, and each application's kinds and models; `ModelRules`, with one frozen allowed set per application, the check, the model list and the start note.
+- The request filter refuses a model the application may not call with 403, before any limit is reserved; an application that may call no model is refused before its body is read; the model list is answered by the filter. The body check now only requires `model` to be text.
+- Records take the model's kind from the rules; refusal records carry the model and kind when they are the platform's; folding is per caller, reason and model; final records carry `litellm_model_matches`; start notes hold the platform's models and rules.
+- Guard: the `models` section is required and checked against `config.yaml`; model names are plain ASCII, with no case-only differences; both files are read strictly. `checks.py` requires every setting that could make LiteLLM call another model to be empty after start-up. LiteLLM's own `/models` routes are removed.
+
+Changes from the plan:
+
+- A model's `host` is its host name **and port** (`vllm:8000`), so moving a model to another port on the same machine is caught too; an IPv6 address is written in brackets.
+- Final records compare LiteLLM's address with the model's host and port, not only its model name (review below).
+
+### Fable review of the build at `xhigh` (12 December 2026) and what was done
+
+The review found no way for a call to reach a model it should not: every model call that reaches LiteLLM has passed the check, on every path, streamed or not; caller text never reaches a record, a fold key or a log line; sign-in refusals stay unrecorded and model refusals are always recorded. What it found, and what was done:
+
+| # | Finding | Fix |
+|---|---|---|
+| 1 | `litellm_model_matches` compared only the model group, which is the name LiteLLM was asked for: an alias, fallback or wildcard inside LiteLLM's router would still show `true`. | The final record also compares the address LiteLLM used with the model's host and port in the rules file. One host name never carries both kinds, so a call sent to another kind's model shows `false`. Unit test; the image test checks `true` for chat, a stream, completions and embeddings, and `true` or "not known" for a failed call. |
+| 2 | The rules in use came from a second, unchecked read of the file: a file rewritten during start-up could give rules other than the ones checked. | `main.py` reads both files once more, checks exactly those objects (`guard.check_loaded`) and builds from them. `ModelRules` itself refuses to build with hosted kinds or models outside a platform's list. The README asks for the file to be replaced in one step. |
+| 3 | The after-start-up checks passed when a setting could not be found, and missed four settings. | A setting that cannot be found is a problem; the proxy's model and address overrides for every call (`user_model`, `user_api_base`) and the router's `team_pattern_routers` and `provider_default_deployment_ids` are checked too. The image starts, so the real router has every setting named. |
+| 4 | Test gaps: the kind handed from the filter to the record was tested only for `own`; `litellm_model_matches` only for one chat call; no unit test that sign-in refusals stay unrecorded; the guard's cross-check wiring tested only in the image; an image test that could race. | Tests for each, the hosted kind with the allowed kinds widened in memory only; the image test waits for every record. |
+| 5 | A later report could turn a mismatch back to `true`. | Once `false`, a call stays `false`; the event is raised once. |
+| 6 | A file that is not UTF-8, or nested too deeply, stopped the guard with a traceback. | A plain sentence for each. |
+| 7 | The host tie ignored the port, and an IPv6 address could not be written. | Host and port; IPv6 in brackets. |
+| 8 | Small points: an old docstring, an unused function, the records' docstring and the start note's hosts, mixed names for the rules file, this plan's status. | Fixed. |
+
+### Verification review at `xhigh` (12 December 2026) and what was done
+
+The fixes were confirmed, and no way was found for a call to reach a wrong model. Every setting the start-up checks name exists in this LiteLLM and is empty on a clean start. Gaps found, and what was done:
+
+| Finding | Fix |
+|---|---|
+| A mismatch LiteLLM reports after the final record (it reports some attempts from a background worker) was dropped. | Finished calls are kept for 2 minutes; a late mismatch raises the event (`after_final: true`). The final record itself cannot change. |
+| Two models of one kind on the same host and port could not be told apart; a later report with no address turned `true` back to "not known"; an empty report gave `false`. | Final records also compare LiteLLM's deployment id with the model's own (read from the router after start-up); `true` is never undone by a report that says nothing; a report without a model name or address is "not known". |
+| Other odd YAML values (a date such as 2026-99-99, `!!int abc`, a huge number) and an alias referring to itself still ended in a traceback, some printing the value. | Aliases (`*name`) are refused by the strict loader; any value YAML cannot make gives one sentence, without the value. |
+| The router's `fallbacks`, `num_retries` and `retry_policy` still passed when missing; four routing settings beside `auto_routers` were not checked. | Missing counts as set; `complexity_routers`, `quality_routers`, `adaptive_routers` and `routing_plugins` must be empty. |
+| Tests that could not fail: the event raised once, the names checked (taken from the code under test), the names in real LiteLLM, `main.py`'s wiring. | Tests for each: the names are written out in the test, and a test reads LiteLLM's source for each one. |
+| Nits: port 0; IPv6 and IPv4-mapped addresses spelled two ways; "sign-in file" in one message. | One spelling per address (the rules file must use it); fixed. |
+
+The full image suite (92 tests) passed on the build before this round, and again after it (14 December 2026). Unit and repository tests: 858 passed.

@@ -11,7 +11,8 @@ from starlette.routing import Route, WebSocketRoute
 from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from gateway.comptech.request_filter import ALLOWED_HEADERS, BODY_KINDS, GET_PATHS, RequestFilter
+from gateway.comptech.model_rules import ModelRules
+from gateway.comptech.request_filter import ALLOWED_HEADERS, BODY_KINDS, GET_PATHS, MODEL_LIST_PATHS, RequestFilter
 from gateway.comptech.signin import Identity, SignInError
 from gateway.comptech.signin_hook import SCOPE_KEY
 
@@ -31,6 +32,24 @@ class FakeSignIn:
 KEYS = FakeSignIn()
 
 
+def rules_with(apps: dict | None = None, platform_a=("local-model", "relay-model")) -> ModelRules:
+    """Two platforms: platform-a approves local-model (own) and relay-model (hosted, through a relay);
+    platform-b approves other-model. apps gives platform-a's application_settings."""
+    return ModelRules({
+        "models": {"local-model": {"kind": "own", "host": "vllm:8000"}, "relay-model": {"kind": "hosted", "host": "relay.svc:8000"},
+                   "other-model": {"kind": "own", "host": "vllm-b:8000"}},
+        "issuers": [
+            {"label": "platform-a", "applications": ["report-writer", "sql-helper"], "models": list(platform_a),
+             "default_model_kinds": ["own"], "application_settings": apps or {}},
+            {"label": "platform-b", "applications": ["report-writer"], "models": ["other-model"],
+             "default_model_kinds": ["own"]},
+        ],
+    }, created=1700000000)
+
+
+RULES = rules_with()
+
+
 async def echo(request: Request) -> JSONResponse:
     body = await request.body()
     identity = (request.scope.get("state") or {}).get(SCOPE_KEY)
@@ -45,7 +64,7 @@ def make_client(max_body_bytes: int = 10_000) -> tuple[Starlette, TestClient]:
     routes = [Route(p, echo, methods=["POST"]) for p in BODY_KINDS] + [Route(p, echo, methods=["GET"]) for p in GET_PATHS]
     routes.append(Route("/key/generate", echo, methods=["GET", "POST", "OPTIONS"]))
     inner = Starlette(routes=routes)
-    app = RequestFilter(inner, model_names=frozenset({"local-model"}), signin=KEYS, max_body_bytes=max_body_bytes)
+    app = RequestFilter(inner, rules=RULES, signin=KEYS, max_body_bytes=max_body_bytes)
     app.ready = True
     client = TestClient(app, headers={"authorization": "Bearer test-key"})
     return inner, client
@@ -59,7 +78,7 @@ def test_allowed_chat_call_reaches_the_app_unchanged():
     assert answer.json()["body"] == body
 
 
-@pytest.mark.parametrize("path", sorted(GET_PATHS))
+@pytest.mark.parametrize("path", sorted(GET_PATHS - MODEL_LIST_PATHS))
 def test_get_paths_reach_the_app(path):
     _, client = make_client()
     assert client.get(path).json()["reached"] is True
@@ -218,7 +237,7 @@ def test_lifespan_passes_through():
         yield
         events.append("stop")
 
-    with TestClient(RequestFilter(Starlette(lifespan=lifespan), model_names=frozenset({"local-model"}), signin=KEYS)):
+    with TestClient(RequestFilter(Starlette(lifespan=lifespan), rules=RULES, signin=KEYS)):
         pass
     assert events == ["start", "stop"]
 
@@ -264,7 +283,7 @@ def test_missing_or_wrong_key_refused_before_the_body_is_read(authorization, met
     if authorization is not None:
         headers.append((b"authorization", authorization.encode()))
     scope = {"type": "http", "method": method, "path": path, "query_string": b"", "headers": headers}
-    app = RequestFilter(Starlette(), model_names=frozenset({"local-model"}), signin=KEYS)
+    app = RequestFilter(Starlette(), rules=RULES, signin=KEYS)
     app.ready = True
     asyncio.run(app(scope, must_not_receive, send))
     assert sent[0]["status"] == 401
@@ -273,7 +292,7 @@ def test_missing_or_wrong_key_refused_before_the_body_is_read(authorization, met
 
 def test_probes_need_no_key():
     inner, _ = make_client()
-    app = RequestFilter(inner, model_names=frozenset({"local-model"}), signin=KEYS)
+    app = RequestFilter(inner, rules=RULES, signin=KEYS)
     app.ready = True
     client = TestClient(app)
     assert client.get("/health/readiness").status_code == 200
@@ -310,7 +329,7 @@ def test_non_json_numbers_refused(constant):
 
 def test_nothing_served_until_ready():
     inner, _ = make_client()
-    app = RequestFilter(inner, model_names=frozenset({"local-model"}), signin=KEYS)
+    app = RequestFilter(inner, rules=RULES, signin=KEYS)
     client = TestClient(app, headers={"authorization": "Bearer test-key"})
     assert client.get("/health/readiness").status_code == 503
     assert client.post("/v1/chat/completions", content=json.dumps(CHAT), headers={"content-type": "application/json"}).status_code == 503
@@ -333,7 +352,7 @@ def test_identity_reaches_the_app_and_cannot_be_forged():
         await send({"type": "http.response.start", "status": 200, "headers": []})
         await send({"type": "http.response.body", "body": b""})
 
-    app = RF(inner_app, model_names=frozenset({"local-model"}), signin=KEYS)
+    app = RF(inner_app, rules=RULES, signin=KEYS)
     app.ready = True
 
     async def nothing():
@@ -379,7 +398,7 @@ def test_stop_serving_and_the_watcher():
     from gateway.comptech.request_filter import stop_when_ended
 
     inner, _ = make_client()
-    app = RequestFilter(inner, model_names=frozenset({"local-model"}), signin=KEYS)
+    app = RequestFilter(inner, rules=RULES, signin=KEYS)
     app.ready = True
 
     async def scenario():
@@ -403,7 +422,7 @@ def test_watcher_is_quiet_on_shutdown():
     from gateway.comptech.request_filter import stop_when_ended
 
     inner, _ = make_client()
-    app = RequestFilter(inner, model_names=frozenset({"local-model"}), signin=KEYS)
+    app = RequestFilter(inner, rules=RULES, signin=KEYS)
 
     async def scenario():
         task = asyncio.create_task(asyncio.sleep(3600))
@@ -427,7 +446,7 @@ def limited_client(rpm=2, tpm=10_000, tpd=100_000):
 
     inner, _ = make_client()
     limiter = Limiter(lambda caller: Limits(rpm, tpm, tpd), RefusalEvents())
-    app = RequestFilter(inner, model_names=frozenset({"local-model"}), signin=SignInWithLimits(), limiter=limiter)
+    app = RequestFilter(inner, rules=RULES, signin=SignInWithLimits(), limiter=limiter)
     app.ready = True
     return TestClient(app, headers={"authorization": "Bearer test-key", "content-type": "application/json"}), limiter
 
@@ -475,3 +494,218 @@ def test_bad_body_refusal_hands_back_the_request():
     client, limiter = limited_client(rpm=1)
     assert client.post("/v1/chat/completions", content=b"not json").status_code == 400
     assert client.post("/v1/chat/completions", content=json.dumps(CHAT)).status_code == 200
+
+
+# ----- the model rules (step 5) -----
+BODIES = {
+    "chat": CHAT,
+    "completion": {"model": "local-model", "prompt": "hi"},
+    "embedding": {"model": "local-model", "input": "hi"},
+}
+
+
+class Inner:
+    """Counts the calls that reach it (LiteLLM's place)."""
+
+    def __init__(self):
+        self.calls = 0
+
+    async def __call__(self, scope, receive, send):
+        self.calls += 1
+        response = await echo(Request(scope, receive))
+        await response(scope, receive, send)
+
+
+class RecordingLedger:
+    def __init__(self):
+        self.refusals = []
+        self.started = []
+
+    def gate_closed(self, caller):
+        return False
+
+    def refused(self, caller, reason, status, model=None, model_kind=None):
+        self.refusals.append((caller, reason, status, model, model_kind))
+
+    async def start(self, rid, caller, model, kind, body, model_kind=None, model_host=None):
+        self.started.append((model, model_kind))
+        self.hosts = getattr(self, "hosts", []) + [model_host]
+        return True
+
+    def note_end(self, rid, status, caller_left):
+        pass
+
+
+def rules_client(rules=None, identity=IDENTITY):
+    from gateway.comptech.events import RefusalEvents
+    from gateway.comptech.limits import Limiter, Limits
+
+    class SignInAs(FakeSignIn):
+        def check(self, authorization):
+            return identity
+
+        def default_max_tokens_for(self, caller):
+            return 100
+
+    inner = Inner()
+    limiter = Limiter(lambda caller: Limits(1000, 1_000_000, 10_000_000), RefusalEvents())
+    ledger = RecordingLedger()
+    app = RequestFilter(inner, rules=rules or RULES, signin=SignInAs(), limiter=limiter, ledger=ledger)
+    app.ready = True
+    client = TestClient(app, headers={"authorization": "Bearer test-key", "content-type": "application/json"})
+    return client, inner, limiter, ledger
+
+
+def counted_requests(limiter, caller="platform-a/report-writer") -> int:
+    return limiter._state(caller).requests.total(limiter._second())
+
+
+def test_the_filter_needs_the_model_rules():
+    with pytest.raises(TypeError):
+        RequestFilter(Starlette(), signin=KEYS)  # no rules at all
+    with pytest.raises(TypeError, match="no rules means allow"):
+        RequestFilter(Starlette(), rules=None, signin=KEYS)
+
+
+@pytest.mark.parametrize("path", sorted(BODY_KINDS))
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_hosted_model_is_refused_to_an_own_only_application_on_every_path(path, stream):
+    client, inner, limiter, ledger = rules_client()
+    body = {**BODIES[BODY_KINDS[path]], "model": "relay-model"}
+    if stream and BODY_KINDS[path] != "embedding":
+        body["stream"] = True
+    answer = client.post(path, content=json.dumps(body))
+    assert answer.status_code == 403
+    error = answer.json()["error"]
+    assert error["type"] == "permission_error" and "hosted model" in error["message"]
+    assert "local-model" not in error["message"] and "other-model" not in error["message"]
+    assert inner.calls == 0 and ledger.started == []
+    assert limiter.open_count() == 0 and counted_requests(limiter) == 0
+    assert ledger.refusals == [("platform-a/report-writer", "model_kind_not_allowed", 403, "relay-model", "hosted")]
+    # The same application's own model is answered on the same path.
+    assert client.post(path, content=json.dumps({**body, "model": "local-model"})).status_code == 200
+    assert inner.calls == 1 and ledger.started == [("local-model", "own")]
+
+
+def test_a_refused_call_gives_its_counted_request_back():
+    client, inner, limiter, ledger = rules_client()
+    for _ in range(5):
+        client.post("/v1/chat/completions", content=json.dumps({**CHAT, "model": "relay-model"}))
+    assert counted_requests(limiter) == 0
+    client.post("/v1/chat/completions", content=json.dumps(CHAT))
+    assert counted_requests(limiter) == 1
+
+
+@pytest.mark.parametrize("model", ["other-model", "made-up-model", "LOCAL-MODEL", "local-model ", "*"])
+def test_another_platforms_model_and_a_made_up_name_get_the_same_answer(model):
+    client, inner, _, ledger = rules_client()
+    answer = client.post("/v1/chat/completions", content=json.dumps({**CHAT, "model": model}))
+    assert answer.status_code == 403 and inner.calls == 0
+    assert answer.json()["error"]["message"] == "model must be a model this gateway serves to this application; GET /v1/models lists them."
+    # The caller's own text never reaches the record.
+    assert ledger.refusals == [("platform-a/report-writer", "model_not_approved", 403, None, None)]
+
+
+def test_a_model_off_the_applications_own_list_is_refused():
+    rules = ModelRules({
+        "models": {"local-model": {"kind": "own", "host": "vllm:8000"}, "second-model": {"kind": "own", "host": "vllm:8000"}},
+        "issuers": [{"label": "platform-a", "applications": ["report-writer"], "models": ["local-model", "second-model"],
+                     "default_model_kinds": ["own"], "application_settings": {"report-writer": {"models": ["local-model"]}}}],
+    })
+    client, inner, _, ledger = rules_client(rules)
+    answer = client.post("/v1/chat/completions", content=json.dumps({**CHAT, "model": "second-model"}))
+    assert answer.status_code == 403 and inner.calls == 0
+    assert ledger.refusals == [("platform-a/report-writer", "model_not_approved", 403, "second-model", "own")]
+    assert client.post("/v1/chat/completions", content=json.dumps(CHAT)).status_code == 200
+
+
+@pytest.mark.parametrize("apps", [{"report-writer": {"model_kinds": []}}])
+def test_an_application_that_feeds_no_model_is_refused_before_its_body_is_read(apps):
+    import asyncio
+
+    rules = rules_with(apps)
+    reads = []
+
+    async def receive():
+        reads.append(True)
+        return {"type": "http.request", "body": json.dumps(CHAT).encode(), "more_body": False}
+
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+
+    ledger = RecordingLedger()
+
+    class SignInAs(FakeSignIn):
+        def check(self, authorization):
+            return IDENTITY
+
+    inner = Inner()
+    app = RequestFilter(inner, rules=rules, signin=SignInAs(), ledger=ledger)
+    app.ready = True
+    scope = {"type": "http", "method": "POST", "path": "/v1/chat/completions", "query_string": b"",
+             "headers": [(b"authorization", b"Bearer test-key"), (b"content-type", b"application/json")]}
+    asyncio.run(app(scope, receive, send))
+    assert sent[0]["status"] == 403 and reads == [] and inner.calls == 0
+    assert ledger.refusals == [("platform-a/report-writer", "no_models_allowed", 403, None, None)]
+
+
+def test_an_application_whose_list_works_out_empty_is_refused_too():
+    # Allowed own models only, but its platform approves only a hosted one.
+    client, inner, _, ledger = rules_client(rules_with(platform_a=("relay-model",)))
+    answer = client.post("/v1/chat/completions", content=json.dumps({**CHAT, "model": "relay-model"}))
+    assert answer.status_code == 403 and inner.calls == 0
+    assert ledger.refusals[0][1] == "no_models_allowed"
+
+
+@pytest.mark.parametrize("path", sorted(MODEL_LIST_PATHS))
+def test_the_model_list_is_per_application_and_answered_here(path):
+    client, inner, _, _ = rules_client()
+    answer = client.get(path)
+    assert answer.status_code == 200 and inner.calls == 0
+    assert answer.json() == {"object": "list", "data": [
+        {"id": "local-model", "object": "model", "created": 1700000000, "owned_by": "comptech-gateway"}]}
+    other, inner_b, _, _ = rules_client(identity=Identity("platform-b", "report-writer"))
+    assert [m["id"] for m in other.get(path).json()["data"]] == ["other-model"]
+    none, _, _, _ = rules_client(rules_with({"report-writer": {"model_kinds": []}}))
+    assert none.get(path).json() == {"object": "list", "data": []}
+
+
+def test_model_rule_refusals_are_logged_without_body_text(capsys):
+    client, _, _, _ = rules_client()
+    client.post("/v1/chat/completions", content=json.dumps(
+        {"model": "relay-model", "messages": [{"role": "user", "content": "CANARY-PROMPT-TEXT"}]}))
+    client.post("/v1/chat/completions", content=json.dumps({**CHAT, "model": "CANARY-MODEL-NAME"}))
+    err = capsys.readouterr().err
+    assert "refused (403) caller=platform-a/report-writer: model rules: model_kind_not_allowed model=relay-model" in err
+    assert "model rules: model_not_approved" in err
+    assert "CANARY" not in err
+
+
+def test_the_filter_hands_the_ledger_the_kind_and_host_from_the_rules(monkeypatch):
+    # Hosted models cannot be given to an application in this step; allowed here, in memory only, to show
+    # the kind is the rules' and not a fixed "own".
+    from gateway.comptech import model_rules
+
+    monkeypatch.setattr(model_rules, "KINDS_ALLOWED_NOW", frozenset({"own", "hosted"}))
+    client, inner, _, ledger = rules_client(rules_with({"report-writer": {"model_kinds": ["own", "hosted"]}}))
+    assert client.post("/v1/chat/completions", content=json.dumps({**CHAT, "model": "relay-model"})).status_code == 200
+    assert client.post("/v1/chat/completions", content=json.dumps(CHAT)).status_code == 200
+    assert ledger.started == [("relay-model", "hosted"), ("local-model", "own")]
+    assert ledger.hosts == ["relay.svc:8000", "vllm:8000"]
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_sign_in_refusals_are_never_recorded(status):
+    class Refusing(FakeSignIn):
+        def check(self, authorization):
+            raise SignInError(status, "refused", IDENTITY)
+
+    ledger = RecordingLedger()
+    app = RequestFilter(Inner(), rules=RULES, signin=Refusing(), ledger=ledger)
+    app.ready = True
+    client = TestClient(app, headers={"authorization": "Bearer test-key", "content-type": "application/json"})
+    assert client.post("/v1/chat/completions", content=json.dumps(CHAT)).status_code == status
+    assert client.get("/v1/models").status_code == status
+    assert ledger.refusals == []

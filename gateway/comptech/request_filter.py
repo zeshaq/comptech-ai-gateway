@@ -15,10 +15,15 @@ Every request passes through ``RequestFilter`` before LiteLLM sees it:
 - **Bodies of model calls:** JSON only, not compressed, at most
   ``COMPTECH_GW_MAX_BODY_BYTES`` (10 MB by default), and checked field by field
   and value by value against body_rules.py: only standard OpenAI fields, only
-  text messages, only function tools, and ``model`` must be one of our own model
-  names. LiteLLM accepts many more fields and values, some of which pick another
-  provider, an address or credentials, or make it fetch a picture link.
+  text messages, only function tools, and ``model`` must be text. LiteLLM accepts
+  many more fields and values, some of which pick another provider, an address or
+  credentials, or make it fetch a picture link.
   LiteLLM then gets a fresh copy of exactly what was checked.
+- **Model rules** (model_rules.py, step 5): the model must be one this application
+  may call (its platform's approved list, of the kinds it may use), checked before
+  any limit is reserved; an application that may call no model is refused before
+  its body is read. The model list (``GET /v1/models``) is answered here, per
+  application, from the same rules; LiteLLM never answers it.
 - **Answer headers:** only a short list goes back. LiteLLM adds headers that
   name the model server's address (``x-litellm-model-api-base``) and more.
 
@@ -39,6 +44,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from gateway.comptech.allowlist import COMPTECH_EXACT_PATHS
 from gateway.comptech.body_rules import BodyError, check_body
 from gateway.comptech.limits import Limiter, LimitError, estimate
+from gateway.comptech.model_rules import ModelRules
 from gateway.comptech.signin import SignIn, SignInError
 from gateway.comptech.signin_hook import RESERVATION_SCOPE_KEY, SCOPE_KEY
 
@@ -55,6 +61,8 @@ BODY_KINDS: Final[Mapping[str, str]] = {
     "/embeddings": "embedding",
 }
 GET_PATHS: Final = COMPTECH_EXACT_PATHS - BODY_KINDS.keys()
+# Answered by the filter from the model rules, per application (never by LiteLLM).
+MODEL_LIST_PATHS: Final = frozenset({"/v1/models", "/models"})
 # The probes answer without a key, so the container platform can check the gateway is up.
 PROBE_PATHS: Final = frozenset(p for p in GET_PATHS if p.startswith("/health/"))
 
@@ -69,20 +77,31 @@ ALLOWED_RESPONSE_HEADERS: Final = frozenset(
 )
 
 assert BODY_KINDS.keys() <= COMPTECH_EXACT_PATHS
+assert MODEL_LIST_PATHS <= GET_PATHS
 
 
 class _Refusal(Exception):
     def __init__(self, status: int, message: str, identity=None, retry_after: int | None = None,
-                 reason: str | None = None) -> None:
+                 reason: str | None = None, model: str | None = None, model_kind: str | None = None) -> None:
         self.status = status
         self.message = message
         self.identity = identity
         self.retry_after = retry_after
         self.reason = reason  # a short category for the record of a refusal
+        self.model = model  # model-rules refusals: a model of the caller's platform, never the caller's own text
+        self.model_kind = model_kind
 
 
 def _limit_refusal(error: LimitError, identity) -> "_Refusal":
     return _Refusal(429, error.message, identity, error.retry_after, reason=error.limit)
+
+
+def _rules_refusal(refusal, identity) -> "_Refusal":
+    return _Refusal(403, refusal.message, identity, reason=refusal.reason, model=refusal.model,
+                    model_kind=refusal.model_kind)
+
+
+MODEL_RULE_REASONS: Final = frozenset({"no_models_allowed", "model_kind_not_allowed", "model_not_approved"})
 
 
 _REASONS: Final[Mapping[int, str]] = {400: "body", 405: "method", 413: "body_too_large", 415: "body_form", 429: "limit"}
@@ -143,11 +162,6 @@ def _nesting_depth(data: object) -> int:
     return deepest
 
 
-def check_and_copy(path: str, body: bytes, model_names: frozenset[str]) -> bytes:
-    """Raise _Refusal unless the body is acceptable; return a fresh JSON copy of what was checked."""
-    return serialise(check_and_parse(path, body, model_names))
-
-
 def serialise(data: dict) -> bytes:
     try:
         return json.dumps(data, allow_nan=False).encode()
@@ -155,7 +169,7 @@ def serialise(data: dict) -> bytes:
         raise _Refusal(400, "The request body holds a number this gateway cannot pass on.") from None
 
 
-def check_and_parse(path: str, body: bytes, model_names: frozenset[str]) -> dict:
+def check_and_parse(path: str, body: bytes) -> dict:
     """Raise _Refusal unless the body is acceptable; return what was checked."""
     try:
         data = json.loads(body, parse_constant=_no_constants, parse_float=_finite_float)
@@ -164,7 +178,7 @@ def check_and_parse(path: str, body: bytes, model_names: frozenset[str]) -> dict
     if _nesting_depth(data) > MAX_NESTING:
         raise _Refusal(400, f"The request body is nested more than {MAX_NESTING} levels deep.")
     try:
-        check_body(BODY_KINDS[path], data, model_names)
+        check_body(BODY_KINDS[path], data)
     except BodyError as e:
         raise _Refusal(400, str(e)) from None
     serialise(data)  # refuse now anything that cannot be passed on
@@ -208,12 +222,14 @@ async def _send_refusal(send: Send, refusal: _Refusal) -> None:
 
 class RequestFilter:
     def __init__(
-        self, inner: ASGIApp, model_names: frozenset[str], signin: SignIn, max_body_bytes: int | None = None,
+        self, inner: ASGIApp, *, rules: ModelRules, signin: SignIn, max_body_bytes: int | None = None,
         limiter: Limiter | None = None,
         ledger=None,
     ) -> None:
+        if not isinstance(rules, ModelRules):
+            raise TypeError("The request filter needs the model rules: there is no 'no rules means allow'.")
         self.inner = inner
-        self.model_names = model_names
+        self.rules = rules
         self.signin = signin
         self.limiter = limiter
         self.ledger = ledger  # records.Ledger (step 4)
@@ -266,15 +282,23 @@ class RequestFilter:
             for caller, second in counted:  # a refused call is not counted as a request
                 self.limiter.forget_request(caller, second)
             # Every refusal after sign-in is recorded (folded), the keeper's own gate included: its count is
-            # written once the keeper is back.
-            if (self.ledger is not None and refusal.identity is not None and refusal.status not in (401, 403)
+            # written once the keeper is back. Sign-in refusals (401 and 403 with no reason) are not: their
+            # identity is not trusted.
+            signin_refusal = refusal.status in (401, 403) and refusal.reason is None
+            if (self.ledger is not None and refusal.identity is not None and not signin_refusal
                     and refusal.reason != "write_ahead_failed"):
                 self.ledger.refused(refusal.identity.name, refusal.reason or _REASONS.get(refusal.status, "refused"),
-                                    refusal.status)
+                                    refusal.status, model=refusal.model, model_kind=refusal.model_kind)
             # Sign-in refusals log themselves; limit refusals are events (limits.py).
-            if refusal.identity is not None and refusal.status not in (401, 403, 429):
+            if refusal.identity is not None and refusal.reason in MODEL_RULE_REASONS:
+                model = f" model={refusal.model}" if refusal.model else ""
+                _log_refusal(refusal.status, f"model rules: {refusal.reason}{model}", refusal.identity)
+            elif refusal.identity is not None and not signin_refusal and refusal.status != 429:
                 _log_refusal(refusal.status, _LOGGED_REASONS.get(refusal.status, "refused"), refusal.identity)
             await _send_refusal(send, refusal)
+            return
+        if data is None and identity is not None and scope["path"] in MODEL_LIST_PATHS:
+            await _send_json(send, 200, self.rules.model_list(identity.name))
             return
         headers = [(k, v) for k, v in scope.get("headers", []) if k in ALLOWED_HEADERS and k != b"content-length"]
         if body is not None:
@@ -344,6 +368,9 @@ class RequestFilter:
             return identity, None, 0
         if method != "POST":
             raise _Refusal(405, "Method Not Allowed")
+        nothing = self.rules.nothing_allowed(identity.name)
+        if nothing is not None:
+            raise _rules_refusal(nothing, identity)  # before the body is read
         content_type = (_header(scope, b"content-type") or "").split(";")[0].strip().lower()
         if content_type != "application/json":
             raise _Refusal(415, "The request body must be sent as application/json.")
@@ -355,13 +382,18 @@ class RequestFilter:
             raise _Refusal(413, "The request body is too large.")
         body = await self._read_body(receive)
         # Parsing a large body takes time; keep it off the event loop that serves other calls.
-        return identity, await run_in_threadpool(check_and_parse, path, body, self.model_names), len(body)
+        data = await run_in_threadpool(check_and_parse, path, body)
+        refusal = self.rules.check(identity.name, data.get("model"))
+        if refusal is not None:
+            raise _rules_refusal(refusal, identity)  # before any limit is reserved or anything is recorded in advance
+        return identity, data, len(body)
 
     async def _write_ahead(self, reservation: int, identity, path: str, data: dict) -> None:
         """Write the record before the call. If the keeper cannot take it and the platform refuses in that
         case (the default), give the call's limits back and refuse it."""
         model = data.get("model", "")
-        if await self.ledger.start(reservation, identity.name, model, BODY_KINDS[path], data):
+        if await self.ledger.start(reservation, identity.name, model, BODY_KINDS[path], data,
+                                   model_kind=self.rules.kind_of(model), model_host=self.rules.host_of_model(model)):
             return
         platform = self.ledger.platform_of(identity.name)
         if platform.refuse:

@@ -78,8 +78,47 @@ def _api_key_problem(value: object, environ: Mapping[str, str]) -> str | None:
     return None
 
 
+# Settings that would let LiteLLM call a model other than the one the model rules checked (step 5).
+# Only the settings allow-list closes them; these checks confirm it after loading.
+# A setting that is missing counts as a problem: after an upstream merge renames one, the gateway stops
+# until someone looks, instead of passing a check that no longer checks anything.
+RENAMING_ROUTER_SETTINGS: tuple[str, ...] = (
+    "context_window_fallbacks", "content_policy_fallbacks", "model_group_alias", "default_deployment",
+    "routing_groups", "auto_routers", "complexity_routers", "quality_routers", "adaptive_routers", "routing_plugins",
+    "model_group_retry_policy", "team_pattern_routers", "provider_default_deployment_ids",
+)
+RENAMING_LITELLM_SETTINGS: tuple[str, ...] = (
+    "model_alias_map", "context_window_fallbacks", "content_policy_fallbacks", "default_fallbacks",
+)
+# The proxy's own overrides of every call's model and address (set from WORKER_CONFIG or the command line).
+RENAMING_PROXY_SETTINGS: tuple[str, ...] = ("user_model", "user_api_base")
+_MISSING = object()
+
+
+def _empty_or_problem(owner: object, name: str, where: str) -> str | None:
+    value = getattr(owner, name, _MISSING)
+    if value is _MISSING:
+        return f"{where} {name} cannot be found, so it cannot be checked (has an upstream merge renamed it?)."
+    if value:
+        return f"{where} {name} must be empty: it would call a model other than the one checked."
+    return None
+
+
+def renaming_problems(router: object, litellm_module: object | None, proxy_server: object | None = None) -> list[str]:
+    checks = []
+    if router is not None:
+        checks += [(router, name, "The router's") for name in RENAMING_ROUTER_SETTINGS]
+        checks.append((getattr(router, "pattern_router", None), "patterns", "The router's wildcard"))
+    if litellm_module is not None:
+        checks += [(litellm_module, name, "LiteLLM's") for name in RENAMING_LITELLM_SETTINGS]
+    if proxy_server is not None:
+        checks += [(proxy_server, name, "The proxy's") for name in RENAMING_PROXY_SETTINGS]
+    return [p for p in (_empty_or_problem(*c) for c in checks) if p]
+
+
 def after_start_up_problems(
-    proxy_server: object, environ: Mapping[str, str], expected_models: frozenset[str], litellm_module: object | None = None
+    proxy_server: object, environ: Mapping[str, str], expected_models: frozenset[str], litellm_module: object | None = None,
+    expected_hosts: Mapping[str, str] | None = None,
 ) -> list[str]:
     problems = guard.collect_problems(environ)
     if getattr(proxy_server, "prisma_client", None) is not None:
@@ -103,13 +142,13 @@ def after_start_up_problems(
             problems.append("LiteLLM's retries must be off (num_retries 0): a retry is model work it reports as 0 tokens.")
     router_for_retries = getattr(proxy_server, "llm_router", None)
     if router_for_retries is not None:
-        if getattr(router_for_retries, "num_retries", 0) != 0:
+        if getattr(router_for_retries, "num_retries", None) != 0:  # missing counts as on
             problems.append("The router's retries must be off (num_retries 0).")
-        if getattr(router_for_retries, "retry_policy", None) is not None:
+        if getattr(router_for_retries, "retry_policy", _MISSING) is not None:
             problems.append("The router must have no retry policy.")
         if getattr(router_for_retries, "disable_cooldowns", False) is not True:
             problems.append("The router's cooldowns must be off: with one model they turn an outage into rate limits.")
-        if getattr(router_for_retries, "fallbacks", None):
+        if getattr(router_for_retries, "fallbacks", _MISSING):  # missing counts as set
             problems.append("The router must have no fallbacks: a fallback is another model call.")
         unknown = sorted(callback_classes(litellm_module) - ALLOWED_CALLBACK_CLASSES)
         if unknown:
@@ -148,9 +187,20 @@ def after_start_up_problems(
             problems.append(f"The model {name!r} has an address that is not on the local network after loading: {reason}.")
         if not str(params.get("model", "")).startswith(guard.LOCAL_PROVIDERS):
             problems.append(f"The model {name!r} does not use a model server on our own machines after loading.")
+        if expected_hosts is not None and _host(address) != expected_hosts.get(name):
+            problems.append(f"The model {name!r} has an address whose host and port are not the ones the rules file gives, after loading.")
         key_problem = _api_key_problem(params.get("api_key"), environ)
         if key_problem:
             problems.append(f"The model {name!r} has an api_key that cannot be used: {key_problem}.")
     if deployments and loaded != set(expected_models):
         problems.append("LiteLLM loaded different models from the ones the guard checked.")
+    problems += renaming_problems(router, litellm_module, proxy_server)
     return problems
+
+
+def _host(address: object) -> str:
+    from gateway.comptech.model_rules import host_of
+
+    if isinstance(address, str) and address.startswith("os.environ/"):
+        return ""  # LiteLLM resolves references while loading; an unresolved one matches no host
+    return host_of(address) if isinstance(address, str) else ""

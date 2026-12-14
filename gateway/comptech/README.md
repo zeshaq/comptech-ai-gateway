@@ -17,8 +17,9 @@ The plan and its "done when" points are in `docs/comptech/plan-step-1.md`. What 
 | `guard.py` | Checks run before LiteLLM loads and again after. The gateway refuses to start if a LiteLLM licence is offered in any way, enterprise code can be found, the master key is missing or weak, an offline setting is not exactly `true`, `LITELLM_MODE` is not `PRODUCTION`, a `.env` file is present, the environment holds a name outside its allow-list (known names and `COMPTECH_GW_*`), the settings file holds anything outside its allow-list or reads the environment other than as `os.environ/COMPTECH_GW_...`, or a model is not a local model server (`hosted_vllm/`) at a local address. |
 | `allowlist.py` | The exact paths the gateway answers. |
 | `request_filter.py` | The outermost layer, at every request (answering 503 until the start-up checks have passed): allowed paths and methods only, no websockets or query strings, a short list of request and answer headers, and for model calls a JSON body checked by `body_rules.py`. LiteLLM gets a fresh copy of what was checked. |
-| `body_rules.py` | The allow-list for model-call bodies, value by value: standard OpenAI fields, text-only messages, function tools only, and `model` must be one of our own model names. |
-| `checks.py` | Checks on what LiteLLM actually loaded, run at the end of start-up: the settings file, the models and their addresses, paid features off, and no database, cache, Redis or named logging callbacks. |
+| `body_rules.py` | The allow-list for model-call bodies, value by value: standard OpenAI fields, text-only messages, function tools only, and `model` must be text. |
+| `model_rules.py` | The model-rules check (step 5): each model's kind and host, each platform's approved models, each application's allowed kinds and models; the strict YAML loader. |
+| `checks.py` | Checks on what LiteLLM actually loaded, run at the end of start-up: the settings file, the models, their addresses and hosts, paid features off, no database, cache, Redis or named logging callbacks, and no setting that would let LiteLLM call another model (aliases, fallbacks, wildcards). |
 | `image-packages.txt` | The packages the image must hold. A test and `check-reproducible.sh` compare the image with it. |
 | `config.yaml` | Default settings: one local model, no hosted model, telemetry off. No secrets. |
 | `Dockerfile`, `Dockerfile.dockerignore` | The image. The ignore file lets in only `gateway/` and `litellm/`, so `enterprise/` and `.env` files never reach the build. |
@@ -126,6 +127,33 @@ Each platform names its own record keeper in the sign-in file:
 - Stopping: calls still running 20 seconds after a stop get a `gateway_stopped` final record; give the container platform a stop grace period of at least 60 seconds (`docker stop -t 60`, or `terminationGracePeriodSeconds: 60`): 20 for calls, 10 for writing what waits, and room to spare.
 - LiteLLM's warnings and errors are logged without their text (it can quote prompts or addresses): only where they happened and the error's type. uvicorn's own start-up messages are kept, without tracebacks; its access lines leave out the caller's address and any query string.
 - LiteLLM's retries and its cooldown after failures are off: with one local model, a cooldown would only turn a model outage into "rate limit" answers.
+
+## The model rules (step 5)
+
+The rules file (the sign-in file, `COMPTECH_GW_SIGNIN_FILE`) also says which models each application may call. A top-level `models` section gives every model in `config.yaml` its kind and the host and port of its address:
+
+```yaml
+models:
+  local-model: {kind: own, host: "vllm:8000"}      # own: on the bank's own machines
+  # relay-model: {kind: hosted, host: "relay.models.svc:8000"}   # hosted: an outside company, through a relay
+issuers:
+  - label: platform-a
+    # ... sign-in, limits and record settings as above ...
+    models: [local-model]                   # required: this platform's approved models
+    default_model_kinds: [own]              # required; [] means "feeds no model"; never hosted
+    application_settings:
+      report-writer: {model_kinds: [own], models: [local-model]}   # both optional: narrow the platform's
+      batch-loader: {model_kinds: []}       # registered as feeding no model
+```
+
+- **Kinds are a setting.** A relay on the local network can front a hosted model, so the address cannot tell. The gateway refuses to start unless every model in `config.yaml` has a kind and a host here, and each model's address (after its environment setting is read) has that host name and port (80 or 443 when the address gives none; an IPv6 address in brackets, `[fd00::5]:8000`). Re-pointing a model in `config.yaml` or its environment alone therefore stops the gateway: change both together. One host name may not carry both kinds, on any port.
+- **Each platform has its own approved models.** An application may call the models on its platform's list (or its own narrower list) whose kind it may use. Everything else is refused with HTTP 403, type `permission_error`, before any limit is reserved and before anything reaches the model: a model of a kind it may not use (the sentence names the kind), and, with one sentence for every case, a model off its list, another platform's model, or a name that is no model. An application that may call no model is refused before its body is read.
+- **Hosted models are switched off** until personal-data masking is built: `hosted` cannot be a default and cannot be given to any application. DataMesh's register maps on as none → `[]`, own → `[own]`, and, for now, hosted → `[own]`.
+- **Every refusal is recorded** in the platform's keeper (reason `no_models_allowed`, `model_kind_not_allowed` or `model_not_approved`), with the model and its kind when it is one of the platform's models, never a caller's own text; folded per caller, reason and model. The log line names the caller, the reason and such a model.
+- **`GET /v1/models`** is answered by the gateway itself: only the models the calling application may call.
+- **The start note** in each keeper lists that platform's models (kind and host) and every application's kinds and allowed models.
+- **LiteLLM calls the checked model:** the gateway refuses to start if LiteLLM loaded any alias, fallback, wildcard or default model, or a model or address override for every call (and if one of those settings can no longer be found, after an upstream merge). Each final record says whether LiteLLM's record names the checked model at that model's host and port (`litellm_model_matches`: `true`, `false`, or `null` when the record gives no address, as for some failures). `false` raises an event and stays `false` for that call; a mismatch reported after the final record still raises the event. Within one host and port, LiteLLM's deployment id must be the model's own.
+- The rules file is read at start-up, and strictly: a key written twice is an error, not "the last one wins"; aliases (`*name`) are refused; a file that is not UTF-8 or is nested too deeply is refused with a sentence. The gateway checks the very copy it builds the rules from, so a file rewritten during start-up cannot slip through; still, replace the file in one step (write a new file, then rename it). Changing the rules needs a restart.
 
 ## Test
 

@@ -29,7 +29,6 @@ from dataclasses import dataclass, field
 from typing import Final
 
 import jwt
-import yaml
 from jwt import PyJWK
 
 ALGORITHMS: Final = frozenset({"RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384"})
@@ -48,8 +47,10 @@ ISSUER_KEYS: Final = frozenset(
         "label", "issuer", "audience", "jwks_file", "jwks_url", "jwks_ca_file", "allow_plain_http",
         "application_claim", "required_claims", "max_token_lifetime_seconds", "applications",
         "default_limits", "application_limits", "default_max_tokens", "record", "application_settings",
+        "models", "default_model_kinds",  # step 5: model_rules.py
     }
 )
+APPLICATION_SETTING_KEYS: Final = frozenset({"keep_text", "model_kinds", "models"})
 RECORD_KEYS: Final = frozenset({"file", "url", "ca_file", "allow_plain_http", "token_env", "key_env", "key_id", "on_keeper_failure"})
 OWN_ENV: Final = re.compile(r"COMPTECH_GW_[A-Z0-9_]{1,60}")
 KEY_ID: Final = re.compile(r"[A-Za-z0-9._-]{1,16}")
@@ -387,8 +388,10 @@ def _record_problems(entry: Mapping, where: str, apps: list, address_problem: Ca
         for app, values in settings.items():
             if app not in apps:
                 problems.append(f"{where}: application_settings names {app!r}, which is not a registered application.")
-            elif not isinstance(values, Mapping) or set(values) != {"keep_text"} or not isinstance(values["keep_text"], bool):
-                problems.append(f"{where}: the settings for {app!r} may give only keep_text, true or false.")
+            elif not isinstance(values, Mapping) or not values or not set(values) <= APPLICATION_SETTING_KEYS:
+                problems.append(f"{where}: the settings for {app!r} may give only {', '.join(sorted(APPLICATION_SETTING_KEYS))}.")
+            elif "keep_text" in values and not isinstance(values["keep_text"], bool):
+                problems.append(f"{where}: keep_text for {app!r} must be true or false.")
     return problems
 
 
@@ -420,14 +423,18 @@ def _limit_problems(entry: Mapping, where: str, apps: list) -> list[str]:
 
 
 def settings_problems(settings: object, address_problem: Callable[[str], str | None]) -> list[str]:
-    if not isinstance(settings, Mapping) or set(settings) != {"issuers"}:
-        return ["The sign-in file must hold exactly one section, issuers."]
+    from gateway.comptech import model_rules
+
+    if not isinstance(settings, Mapping) or set(settings) != {"issuers", "models"}:
+        return ["The rules file must hold exactly two sections, issuers and models."]
     issuers = settings["issuers"]
     if not isinstance(issuers, list) or not issuers:
-        return ["The sign-in file must list at least one issuer."]
-    problems = []
+        return ["The rules file must list at least one issuer."]
+    problems = model_rules.models_problems(settings["models"])
     for entry in issuers:
         problems += issuer_problems(entry, address_problem)
+        if isinstance(entry, Mapping):
+            problems += model_rules.issuer_rules_problems(entry, settings["models"])
     records = [e.get("record") for e in issuers if isinstance(e, Mapping) and isinstance(e.get("record"), Mapping)]
     for key in ("file", "url", "token_env", "key_env"):
         values = [r[key] for r in records if key in r]
@@ -475,8 +482,10 @@ def build_issuers(settings: Mapping, clock: Callable[[], float] = time.monotonic
 
 
 def load_settings_file(path: str) -> object:
-    with open(path, encoding="utf-8") as f:
-        return yaml.safe_load(f)
+    """Read the rules file; a repeated key is an error (model_rules.load_strict)."""
+    from gateway.comptech.model_rules import load_strict
+
+    return load_strict(path)
 
 
 # ----- tokens -----

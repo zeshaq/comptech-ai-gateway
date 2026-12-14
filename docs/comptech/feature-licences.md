@@ -41,7 +41,7 @@ How the enterprise package is picked up: MIT code tries to import `litellm_enter
 | Request size limit (`max_request_size_mb`) | **Gated.** Silently not checked. | `litellm/proxy/auth/auth_utils.py:1099-1106` |
 | IP allow-list (`allowed_ips`) | **Gated.** Start-up fails if set. | `proxy_server.py:7154-7158` |
 | Pre-call hooks (`async_pre_call_hook`) | **MIT, not gated.** | `custom_logger.py:417` |
-| Model allow-list per key (`models`) | **MIT, not gated.** An empty list means *every* model. | `request_base.py:31`, `auth_checks.py:4892`, `:4988`, `:5485` |
+| Model allow-list per key (`models`) | **MIT, not gated.** An empty list means *every* model. Not used: step 5's check is our own code. | `request_base.py:31`, `auth_checks.py:4892`, `:4988`, `:5485` |
 | Model access group on a wildcard model | **Gated.** | `key_management_endpoints.py:4989-5007` |
 | Presidio masking, switched on for every call | **MIT, not gated.** Needs a separate Presidio service. | `litellm/proxy/guardrails/guardrail_hooks/presidio.py:240`, `:344-362` |
 | Presidio (any guardrail) chosen per key | **Gated.** | `_types.py:4591-4592` |
@@ -82,14 +82,15 @@ How the enterprise package is picked up: MIT code tries to import `litellm_enter
 
 ### 4. Pre-call hooks
 
-- **MIT and not gated.** `CustomLogger.async_pre_call_hook` (`custom_logger.py:417`) runs before each call and may change or refuse it. **This is the route for step 5**, the model-rules check.
+- **MIT and not gated.** `CustomLogger.async_pre_call_hook` (`custom_logger.py:417`) runs before each call and may change or refuse it. It was the planned route for step 5, but step 5 does not use it: the model-rules check runs in our own request filter, before LiteLLM is called at all (`gateway/comptech/model_rules.py`, `plan-step-5.md`).
 - Some ready-made hooks are gated or enterprise only: Llama Guard, secret detection, LLM Guard, OpenAI moderation, Google moderation, blocked users, banned keywords (`litellm/proxy/common_utils/callback_utils.py:206-324`). We need none of them.
 
 ### 5. Model allow-lists
 
-- **The allow-list per key is MIT and not gated.** The field is `models` (`request_base.py:31`). **Trap:** it defaults to an empty list, and an empty list means every model. Our hook must always return a list that is not empty, or refuse. The check is `_can_object_call_model` (`auth_checks.py:4892`); its refusal reads "not allowed to access model" (`:4988`). `can_key_call_model` is at `:5485`.
+- **The allow-list per key is MIT and not gated.** The field is `models` (`request_base.py:31`). **Trap:** it defaults to an empty list, and an empty list means every model. The check is `_can_object_call_model` (`auth_checks.py:4892`); its refusal reads "not allowed to access model" (`:4988`). `can_key_call_model` is at `:5485`.
+- **Not used (step 5).** Our sign-in hook leaves `models` unset. On the custom sign-in path LiteLLM does not enforce it without `custom_auth_run_common_checks`, which the guard does not allow; its wildcards, aliases and access groups would be a second set of rules. Our request filter refuses a model the application may not call before LiteLLM is reached, and answers the model list itself; LiteLLM's own `/models` routes are removed at start-up.
 - **Gated:** an access group on a wildcard model (`key_management_endpoints.py:4989-5007`).
-- Step 5 needs more than this list: each model's kind (own or hosted) and each application's allowed kinds. That is our own pre-call hook (see 4).
+- Step 5 needs more than this list: each model's kind (own or hosted) and each application's allowed kinds. That is our own code (`model_rules.py`), with no LiteLLM feature involved.
 
 ### 6. Personal-data masking
 

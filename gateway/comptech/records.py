@@ -10,7 +10,8 @@ The plan is docs/comptech/plan-step-4.md. In short:
   after a failed write-ahead record, before the gate opens again.
 - A model call gets a write-ahead record before it runs (the call waits for it) and a final record
   once it has ended and LiteLLM has reported, or REPORT_WAIT_SECONDS after the end.
-- Entries are built from a closed list of keys; no token, key, header, address or error text.
+- Entries are built from a closed list of keys; no token, key, header, address or error text. (Start notes
+  name each model's host and port from the rules file, so the rules in force are on record.)
 """
 
 import asyncio
@@ -39,6 +40,7 @@ BATCH: Final = 100
 HTTP_TIMEOUT_SECONDS: Final = 5.0
 SHUTDOWN_DRAIN_SECONDS: Final = 10.0
 FOLD_SECONDS: Final = 10.0
+LATE_REPORT_SECONDS: Final = 120.0  # how long a finished call is kept, to catch a report that comes after its final
 LOG_PREFIX: Final = "comptech-records:"
 
 CALL_KEYS: Final = frozenset(
@@ -46,7 +48,7 @@ CALL_KEYS: Final = frozenset(
         "entry", "id", "phase", "call", "platform", "caller", "model", "model_kind", "kind", "started", "ended",
         "duration_ms", "outcome", "status", "prompt_tokens", "completion_tokens", "total_tokens", "cost",
         "prompt_fingerprint", "answer_fingerprint", "fingerprint_key_id", "litellm_named_caller", "reason",
-        "prompt_text", "answer_text", "folded", "start_up_id", "litellm_prompt_matches",
+        "prompt_text", "answer_text", "folded", "start_up_id", "litellm_prompt_matches", "litellm_model_matches",
     }
 )
 
@@ -328,6 +330,8 @@ class Call:
     started: float
     prompt_fingerprint: str
     number: int = 0
+    model_kind: str | None = None  # from the model rules (step 5)
+    model_host: str | None = None  # the model's host and port in the rules file, to compare with LiteLLM's address
     messages_fingerprint: str | None = None  # of the chat messages alone, to compare with LiteLLM's record
     prompt_text: object = None
     status: int | None = None
@@ -341,6 +345,7 @@ class Call:
     answer_text: object = None
     named_caller: bool | None = None
     prompt_matches: bool | None = None
+    model_matches: bool | None = None  # LiteLLM's model group is the checked model (step 5)
     final_written: bool = False
 
 
@@ -372,7 +377,13 @@ class Ledger:
         self.clock = clock
         self.wall = wall
         self._calls: dict[int, Call] = {}
-        self._folds: dict[tuple[str, str], list] = {}  # (caller, reason) -> [last sent, folded, last refusal, status]
+        # (caller, reason, model) -> [last sent, folded, last refusal, status, model kind]. The model is always one
+        # of the caller's platform's models or None (model_rules.py), so the keys stay few.
+        self._folds: dict[tuple[str, str, str | None], list] = {}
+        self._finished: dict[int, tuple[Call, float]] = {}  # calls whose final is written, for late reports
+        # Each model's deployment ids in LiteLLM's router (set by main.py after start-up): two models on one host
+        # and port are told apart by these.
+        self.deployment_ids: Mapping[str, frozenset[str]] = {}
 
     def platform_of(self, caller: str) -> PlatformRecords:
         return self.platforms[caller.split("/", 1)[0]]
@@ -380,20 +391,21 @@ class Ledger:
     def gate_closed(self, caller: str) -> bool:
         return self.platform_of(caller).gate_closed()
 
-    async def start(self, rid: int, caller: str, model: str, kind: str, body: dict) -> bool:
+    async def start(self, rid: int, caller: str, model: str, kind: str, body: dict, model_kind: str | None = None,
+                    model_host: str | None = None) -> bool:
         """Write the write-ahead record. False when it could not be written."""
         platform = self.platform_of(caller)
         application = caller.split("/", 1)[1]
         content = fp.prompt_content(kind, body)
         call = Call(platform, caller, application, model, kind, self.wall(), self.clock(),
                     fp.fingerprint(platform.key, platform.key_id, application, "prompt", content),
-                    number=platform.new_call_number(),
+                    number=platform.new_call_number(), model_kind=model_kind, model_host=model_host,
                     prompt_text=content if application in platform.keep_text else None)
         if kind == "chat":
             call.messages_fingerprint = fp.fingerprint(platform.key, platform.key_id, application, "messages",
                                                        body.get("messages"))
         self._calls[rid] = call
-        entry = platform.make("call", phase="write_ahead", call=call.number, caller=caller, model=model, model_kind="own",
+        entry = platform.make("call", phase="write_ahead", call=call.number, caller=caller, model=model, model_kind=model_kind,
                               kind=kind, started=utc_text(call.started_wall), prompt_fingerprint=call.prompt_fingerprint,
                               fingerprint_key_id=platform.key_id)
         if call.prompt_text is not None:
@@ -418,6 +430,9 @@ class Ledger:
     def note_report(self, rid: object, record: Mapping, response_cost: object) -> None:
         call = self._calls.get(rid) if isinstance(rid, int) else None
         if call is None or call.final_written:
+            finished = self._finished.get(rid) if isinstance(rid, int) else None
+            if finished is not None:
+                self._late_report(finished[0], record)
             return
         call.reports += 1
         if record.get("status") == "failure":
@@ -441,10 +456,22 @@ class Ledger:
             # The messages LiteLLM recorded must be the ones the write-ahead record fingerprinted.
             theirs = fp.fingerprint(call.platform.key, call.platform.key_id, call.application, "messages", record["messages"])
             call.prompt_matches = theirs == call.messages_fingerprint
-        if not call.named_caller:
+        # LiteLLM must have called the model the model rules checked. Its model group is the name it was asked
+        # for (a rewrite before the router shows here); the address it used is compared with the model's host and
+        # port in the rules file (an alias, fallback or wildcard inside the router shows there, because one host
+        # never carries both kinds). Once a report shows a mismatch, the call keeps it.
+        matches = _model_matches(record, call, self.deployment_ids.get(call.model))
+        first_mismatch = matches is False and call.model_matches is not False
+        if matches is False or (matches is True and call.model_matches is None):
+            call.model_matches = matches  # false stays false; a report with no address does not undo true
+        if not call.named_caller or first_mismatch:
             from gateway.comptech.events import emit_event
 
-            emit_event({"type": "litellm_named_another_caller", "caller": call.caller, "at": utc_text(self.wall())})
+            if not call.named_caller:
+                emit_event({"type": "litellm_named_another_caller", "caller": call.caller, "at": utc_text(self.wall())})
+            if first_mismatch:
+                emit_event({"type": "litellm_called_another_model", "caller": call.caller, "model": call.model,
+                            "at": utc_text(self.wall())})
         if call.ended is not None:
             self._final(rid, call)
 
@@ -453,15 +480,17 @@ class Ledger:
             return
         call.final_written = True
         self._calls.pop(rid, None)
+        self._finished[rid] = (call, self.clock())
         ended = call.ended if call.ended is not None else self.clock()
         entry = call.platform.make(
-            "call", phase="final", call=call.number, caller=call.caller, model=call.model, model_kind="own", kind=call.kind,
+            "call", phase="final", call=call.number, caller=call.caller, model=call.model, model_kind=call.model_kind, kind=call.kind,
             started=utc_text(call.started_wall), duration_ms=int((ended - call.started) * 1000),
             outcome=outcome or outcome_of(call), status=call.status, cost=call.cost,
             prompt_tokens=call.tokens.get("prompt_tokens"), completion_tokens=call.tokens.get("completion_tokens"),
             total_tokens=call.tokens.get("total_tokens"), prompt_fingerprint=call.prompt_fingerprint,
             answer_fingerprint=call.answer_fingerprint, fingerprint_key_id=call.platform.key_id,
             litellm_named_caller=call.named_caller, litellm_prompt_matches=call.prompt_matches,
+            litellm_model_matches=call.model_matches,
         )
         if reason:
             entry["reason"] = reason
@@ -471,9 +500,22 @@ class Ledger:
             entry["answer_text"] = call.answer_text
         call.platform.enqueue(entry)
 
+    def _late_report(self, call: Call, record: Mapping) -> None:
+        """A report after the call's final record (LiteLLM reports some attempts from a background worker).
+        The final cannot change, but a mismatch it shows still raises the event."""
+        if _model_matches(record, call, self.deployment_ids.get(call.model)) is False and call.model_matches is not False:
+            call.model_matches = False
+            from gateway.comptech.events import emit_event
+
+            emit_event({"type": "litellm_called_another_model", "caller": call.caller, "model": call.model,
+                        "after_final": True, "at": utc_text(self.wall())})
+
     def sweep(self) -> None:
         """Write the finals of calls that ended REPORT_WAIT_SECONDS ago with no report from LiteLLM."""
         now = self.clock()
+        for rid, (_, written) in list(self._finished.items()):
+            if now - written >= LATE_REPORT_SECONDS:
+                del self._finished[rid]
         for rid, call in list(self._calls.items()):
             if call.ended is not None and now - call.ended >= REPORT_WAIT_SECONDS:
                 self._final(rid, call)
@@ -489,30 +531,56 @@ class Ledger:
         return len(self._calls)
 
     # refusals after sign-in, folded like events
-    def refused(self, caller: str, reason: str, status: int) -> None:
+    def refused(self, caller: str, reason: str, status: int, model: str | None = None,
+                model_kind: str | None = None) -> None:
+        """A refusal after sign-in. ``model`` is given only for a model of the caller's platform (model_rules.py)."""
         now = self.clock()
-        key = (caller, reason)
+        key = (caller, reason, model)
         fold = self._folds.get(key)
         if fold is None or now - fold[0] >= FOLD_SECONDS:
             folded = fold[1] if fold else 0
-            self._folds[key] = [now, 0, now, status]
+            self._folds[key] = [now, 0, now, status, model_kind]
             platform = self.platform_of(caller)
             platform.enqueue(platform.make("call", phase="final", caller=caller, outcome="refused", reason=reason,
-                                           status=status, started=utc_text(self.wall()), folded=folded))
+                                           status=status, started=utc_text(self.wall()), folded=folded,
+                                           **_model_fields(model, model_kind)))
         else:
             fold[1] += 1
             fold[2] = now
 
     def flush_folds(self, everything: bool = False) -> None:
         now = self.clock()
-        for (caller, reason), fold in list(self._folds.items()):
+        for (caller, reason, model), fold in list(self._folds.items()):
             if not everything and now - fold[2] < FOLD_SECONDS:
                 continue
             if fold[1]:
                 platform = self.platform_of(caller)
                 platform.enqueue(platform.make("call", phase="refusals_folded", caller=caller, outcome="refused",
-                                               reason=reason, status=fold[3], folded=fold[1], started=utc_text(self.wall())))
-            del self._folds[(caller, reason)]
+                                               reason=reason, status=fold[3], folded=fold[1], started=utc_text(self.wall()),
+                                               **_model_fields(model, fold[4])))
+            del self._folds[(caller, reason, model)]
+
+
+def _model_matches(record: Mapping, call: Call, deployment_ids: frozenset[str] | None = None) -> bool | None:
+    """True: LiteLLM's record names the checked model, at that model's host and port (and, when known, one of its
+    deployments). False: any of these differs. None: the record does not say (some failures come before a
+    model server is chosen)."""
+    from gateway.comptech.model_rules import host_of
+
+    group, address, model_id = record.get("model_group"), record.get("api_base"), record.get("model_id")
+    if group and group != call.model:
+        return False
+    if address and call.model_host is not None and host_of(address) != call.model_host:
+        return False
+    if model_id and deployment_ids and str(model_id) not in deployment_ids:
+        return False
+    if group == call.model and address and call.model_host is not None:
+        return True
+    return None
+
+
+def _model_fields(model: str | None, model_kind: str | None) -> dict:
+    return {"model": model, "model_kind": model_kind} if model is not None else {}
 
 
 def new_start_up_id() -> str:

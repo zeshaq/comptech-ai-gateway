@@ -118,6 +118,27 @@ def test_main_narrows_the_connection_check_after_the_checks():
     assert main.index("SIGNIN: Final = SignIn(") < main.index("app: Final = RequestFilter(")
 
 
+def test_engine_settings_are_set_before_the_engine_is_imported():
+    """main.py: engine_settings.apply() runs before the first import that loads the engine (it reads its settings
+    while it loads), and the modules imported before it import nothing of the engine."""
+    import ast
+
+    main = (COMPTECH / "main.py").read_text()
+    applied = main.index("engine_settings.apply()")
+    engine_import = re.compile(r"^\s*(import litellm\b|from litellm\b|from gateway\.main import|import gateway\.main\b)", re.M)
+    first = engine_import.search(main)
+    assert first is not None and applied < first.start()
+    before = main[:applied]
+    imported = set(re.findall(r"^from gateway\.comptech import (\w+)", before, re.M))
+    assert imported == {"egress", "engine_settings"}, imported
+    for name in imported | {"guard", "logs"}:  # guard and logs come right after apply(), before the engine
+        tree = ast.parse((COMPTECH / f"{name}.py").read_text())
+        for node in ast.walk(tree):
+            modules = ([a.name for a in node.names] if isinstance(node, ast.Import)
+                       else [node.module or ""] if isinstance(node, ast.ImportFrom) else [])
+            assert not any(m == "litellm" or m.startswith(("litellm.", "gateway.main")) for m in modules), (name, modules)
+
+
 def test_pipeline_builds_the_gateway_image_only():
     """The owner's cluster pipeline builds the data-plane image, never LiteLLM's full root image
     (which holds enterprise/ and the admin screens), and checks for enterprise code before tagging."""
@@ -128,9 +149,36 @@ def test_pipeline_builds_the_gateway_image_only():
     assert build["DOCKERFILE"] == "./gateway/comptech/Dockerfile" and build["CONTEXT"] == "."
     assert tasks["build-push"]["runAfter"] == ["prepare"]
     assert "cp gateway/comptech/Dockerfile.dockerignore .dockerignore" in tasks["prepare"]["taskSpec"]["steps"][0]["script"]
-    steps = [s["name"] for s in tasks["check-and-tag"]["taskSpec"]["steps"]]
-    assert steps == ["fetch-layers", "no-enterprise-code", "skopeo-tag"]  # the check comes before any tag
+    steps = {s["name"]: s for s in tasks["check-and-tag"]["taskSpec"]["steps"]}
+    assert list(steps) == ["fetch-layers", "no-enterprise-code", "skopeo-tag"]  # the check comes before any tag
+    assert "deploy/pipelines/check_layers.py /layers/image" in steps["no-enterprise-code"]["script"]
     assert "./Dockerfile" not in text.replace("./gateway/comptech/Dockerfile", "")
+    # Its tags all begin "gateway-": the plain "latest" is the CD pipeline's (deploy/cd), which still builds the
+    # full image until the owner decides.
+    assert build["IMAGE"] == "$(params.image):gateway-$(tasks.clone.results.COMMIT)"
+    tag = steps["skopeo-tag"]["script"]
+    assert ':gateway-$SHORT"' in tag and ':gateway-latest"' in tag and ':latest"' not in tag
+    # The copy check refuses ADD and copy lines in any letter case (tried in the next test).
+    assert "grep -i -E '^[[:space:]]*(copy|add)([[:space:]]|$)'" in tasks["prepare"]["taskSpec"]["steps"][0]["script"]
+
+
+def test_pipeline_copy_check_on_the_real_dockerfile_and_bad_lines(tmp_path):
+    """The prepare step's script, run on the gateway's Dockerfile (passes) and with each bad line added (stops)."""
+    pipeline = yaml.safe_load((ROOT / "deploy" / "pipelines" / "10-pipeline.yaml").read_text())
+    script = {t["name"]: t for t in pipeline["spec"]["tasks"]}["prepare"]["taskSpec"]["steps"][0]["script"]
+    folder = tmp_path / "gateway" / "comptech"
+    folder.mkdir(parents=True)
+    (folder / "Dockerfile.dockerignore").write_text((COMPTECH / "Dockerfile.dockerignore").read_text())
+    dockerfile = (COMPTECH / "Dockerfile").read_text()
+
+    def run(extra: str) -> int:
+        (folder / "Dockerfile").write_text(dockerfile + extra)
+        return subprocess.run(["sh", "-c", script], cwd=tmp_path, capture_output=True).returncode
+
+    assert run("") == 0
+    for bad in ("ADD https://example.org/x /app/\n", "copy enterprise /app/enterprise\n", "COPY . /app/\n",
+                "COPY --from=builder /app /app \\\n  enterprise /x\n", "COPY litellm /app/litellm \\\n"):
+        assert run(bad) == 1, bad
 
 
 
@@ -151,5 +199,10 @@ def test_the_product_pages_never_name_the_engine():
 
 def test_front_page_kept_on_upstream_merges():
     attributes = (ROOT / ".gitattributes").read_text().splitlines()
-    assert "README.md merge=ours" in attributes
+    assert "/README.md merge=ours" in attributes  # the front page only, not every README.md in the tree
+    if shutil.which("git") and (ROOT / ".git").exists():
+        check = subprocess.run(["git", "check-attr", "merge", "--", "README.md", "gateway/comptech/README.md",
+                                "litellm/proxy/README.md"], cwd=ROOT, capture_output=True, text=True, check=True).stdout
+        assert check.splitlines() == ["README.md: merge: ours", "gateway/comptech/README.md: merge: unspecified",
+                                      "litellm/proxy/README.md: merge: unspecified"], check
     assert "git config merge.ours.driver true" in (ROOT / "BRANDING.md").read_text()

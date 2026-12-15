@@ -33,6 +33,7 @@ The gateway reads only these settings from its environment. Any other setting st
 | One key per platform, named in the rules file | The secret for that platform's record fingerprints (`key_env`), and the token for an HTTP record keeper (`token_env`). At least 32 characters each. |
 | `COMPTECH_GW_SIGNIN_EARLY_FETCH_SECONDS` | Optional: the shortest gap between early fetches of a sign-in server's keys (1 to 3600; 60 by default). |
 | `COMPTECH_GW_MAX_BODY_BYTES` | Optional: the largest request body (10 MB by default). |
+| `CONFIG_FILE_PATH` | Set by the image to the gateway's own settings file. Leave it as it is: the gateway checks that file, and stops if this names another. |
 
 Keep secrets in a `.env` file on the host that is never committed. Values must be plain text, never references such as `os.environ/...`.
 

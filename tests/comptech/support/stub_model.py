@@ -32,9 +32,14 @@ RECORDS_STATE = {"flaky": False}  # "records-flaky": the first POST of each entr
 CHAT_STATE = {"fail": False, "slow": False, "echo_fail": False}  # "fail-chat": model calls answer 500; "slow-chat": they wait 6 s
 # Other ways to fail (plan-no-litellm-name.md, point 1), set with /control/mode-<name>, cleared by /control/serve-chat:
 # answer-400/401/404/429 (that status, with text naming the engine and an address), broken (200, not JSON),
-# drop (close the connection with no answer), stream-break (a stream that stops after one chunk), and
-# stream-error (a stream with an error frame after one chunk).
-MODES = ("answer-400", "answer-401", "answer-404", "answer-429", "broken", "drop", "stream-break", "stream-error")
+# drop (close the connection with no answer), stream-break (a stream that stops after one chunk),
+# stream-error (a stream with an error frame after one chunk), and answer-too-long (vLLM's own answer to a prompt
+# too long for the model, word for word as vLLM 0.35.0 gave it on this server, 15 December 2026).
+MODES = ("answer-400", "answer-401", "answer-404", "answer-429", "broken", "drop", "stream-break", "stream-error",
+         "answer-too-long")
+TOO_LONG = ("This model's maximum context length is 32768 tokens. However, your prompt contains at least 32769 input "
+            "tokens, which exceeds this limit even without any output tokens. Please reduce the length of the input "
+            "prompt. (parameter=input_tokens, value=32769)")
 MODE = {"name": None}
 # Every model call the stub received: its path, headers and body, so tests can see what the model server saw.
 SEEN_REQUESTS: list = []
@@ -123,6 +128,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, {"ok": True})
             return
         mode = MODE["name"] if self.path.startswith("/v1/") else None
+        if mode == "answer-too-long":
+            self._send(400, {"error": {"message": TOO_LONG, "type": "BadRequestError", "param": "input_tokens", "code": 400}})
+            return
         if mode and mode.startswith("answer-"):
             status = int(mode.removeprefix("answer-"))
             self._send(status, {"error": {"message": f"litellm-like text from http://stub:8000 ({status})", "code": status}})

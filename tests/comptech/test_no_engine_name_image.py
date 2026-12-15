@@ -31,7 +31,12 @@ def shows_name(text: str) -> list[str]:
 def test_the_search_finds_the_name():
     """The searches below would find the name if it were there."""
     assert shows_name('{"error": "litellm.BadRequestError"}') and shows_name("Berri AI") and shows_name("LiteLLM")
-    assert engine_name_lines("ok\nengine said [engine]\nLITELLM_OFFLINE_MODE is set from outside") == ["engine said [engine]"]
+    assert engine_name_lines("ok\nengine said [engine]\nLITELLM_OFFLINE_MODE is set from outside") == [
+        "engine said [engine]", "LITELLM_OFFLINE_MODE is set from outside"]  # outside a refusal: no exception
+    refusal = ("Comptech AI Gateway will not start:\n- LITELLM_OFFLINE_MODE is set from outside the gateway.\n"
+               "- litellm.callbacks.X is present\nafter the refusal: LITELLM_MODE")
+    assert engine_name_lines(refusal) == ["- litellm.callbacks.X is present", "after the refusal: LITELLM_MODE"]
+    assert engine_name_lines("comptech-egress: refused lookup 'license.litellm.ai'") == []
 
 
 @pytest.fixture(scope="module")
@@ -40,6 +45,24 @@ def stack(tmp_path_factory):
 
     with Stack(IMAGE, config=_config_with_timeout(tmp_path_factory.mktemp("cfg"), 2)) as s:
         yield s
+
+
+def stream_text(answer: dict) -> str:
+    """The text a streamed answer carried, chat or completion; fails on any frame that is not a chunk."""
+    assert answer["status"] == 200, answer
+    parts = []
+    for frame in answer["body"].split("\n\n"):
+        if not frame.strip() or frame.strip() == "data: [DONE]":
+            continue
+        data = json.loads(frame.removeprefix("data: "))
+        assert "error" not in data and data["object"] in ("chat.completion.chunk", "text_completion", "text_completion.chunk"), frame
+        for choice in data["choices"]:
+            parts.append((choice.get("delta") or {}).get("content") or choice.get("text") or "")
+    return "".join(parts)
+
+
+def call_numbers(stack) -> set:
+    return {(e.get("platform"), e.get("call")) for e in stack.record_entries() if e.get("phase") == "write_ahead"}
 
 
 def collect(answers: list[dict]) -> str:
@@ -59,29 +82,36 @@ def test_good_answers_on_every_route_name_nothing(stack):
         ("POST", "/v1/chat/completions", {"model": "local-model", "messages": "not a list"}),
     ]
     answers = stack.probe_many([stack.gateway_request(m, p, b) for m, p, b in calls], via=stack.caller)
-    # Positive check: the collection holds real answers, streamed ones included.
+    # Positive checks: the collection holds real answers of each kind, streamed ones whole and with their content
+    # (a stream our error frame had cut would also be 200).
     assert answers[0]["status"] == 200 and "comptech-stub-reply" in answers[0]["body"]
-    assert answers[1]["status"] == 200 and "data: [DONE]" in answers[1]["body"]
+    assert stream_text(answers[1]) == "comptech-stub-reply" and answers[1]["body"].rstrip().endswith("data: [DONE]")
+    assert answers[2]["status"] == 200 and "comptech-stub-reply" in json.loads(answers[2]["body"])["choices"][0]["text"]
+    assert stream_text(answers[3]) == "".join(f"hi-part{i} " for i in range(20))
+    assert answers[3]["body"].rstrip().endswith("data: [DONE]")
+    assert answers[4]["status"] == 200 and json.loads(answers[4]["body"])["data"][0]["embedding"] == [0.1, 0.2, 0.3]
     assert answers[5]["status"] == 200 and "local-model" in answers[5]["body"]
     assert [a["status"] for a in answers[10:]] == [404, 405, 400]
     assert shows_name(collect(answers)) == []
 
 
 @pytest.mark.parametrize(
-    ("mode", "status", "kind"),
+    ("mode", "status", "kind", "engine_status"),
     [
-        ("mode-answer-400", 400, "call_not_accepted"),
-        ("mode-answer-401", 502, "model_server_refused"),
-        ("mode-answer-404", 502, "model_server_refused"),
-        ("mode-answer-429", 502, "model_server_refused"),
-        ("mode-broken", 502, None),
-        ("mode-drop", 502, None),
-        ("fail-chat", 502, "model_server_unavailable"),
-        ("echo-fail-chat", 502, "model_server_unavailable"),
-        ("slow-chat", 504, "model_server_timeout"),
+        ("mode-answer-400", 400, "call_not_accepted", 400),
+        ("mode-answer-too-long", 400, "context_too_long", 400),
+        ("mode-answer-401", 502, "model_server_refused", 401),
+        ("mode-answer-404", 502, "model_server_refused", 404),
+        ("mode-answer-429", 502, "model_server_refused", 429),
+        ("mode-broken", 502, "model_server_unavailable", 500),
+        ("mode-drop", 502, "model_server_unavailable", 500),
+        ("fail-chat", 502, "model_server_unavailable", 500),
+        ("echo-fail-chat", 502, "model_server_unavailable", 500),
+        ("slow-chat", 504, "model_server_timeout", 408),
     ],
 )
-def test_engine_errors_become_ours(stack, mode, status, kind):
+def test_engine_errors_become_ours(stack, mode, status, kind, engine_status):
+    before = call_numbers(stack)
     stack.stub_control(mode)
     try:
         answer = stack.gateway_call("POST", "/v1/chat/completions", {**CHAT, "messages": [
@@ -90,17 +120,17 @@ def test_engine_errors_become_ours(stack, mode, status, kind):
         stack.stub_control("serve-chat")
     assert answer["status"] == status, answer
     error = json.loads(answer["body"])["error"]
-    assert error["message"] in MESSAGES and (kind is None or error["code"] == ROWS[kind].code), answer
+    assert error["message"] == ROWS[kind].message and error["code"] == ROWS[kind].code, answer
     assert shows_name(collect([answer])) == [] and "stub:8000" not in answer["body"] and "canary" not in answer["body"]
-    # Point 8: the record keeps the engine's status and the table's row.
-    wait_for(lambda: any(e.get("phase") == "final" and e.get("error_kind") == error_kind(error)
-                         for e in stack.record_entries()), 60, "the call's final record")
-    final = [e for e in stack.record_entries() if e.get("phase") == "final" and e.get("error_kind") == error_kind(error)][-1]
-    assert final["status"] == status and isinstance(final["engine_status"], int)
-
-
-def error_kind(error: dict) -> str:
-    return next(r.kind for r in ROWS.values() if r.code == error["code"])
+    # Point 8: this call's own record (found by its call number, not by a row an earlier case may also have made)
+    # keeps the engine's exact status, what the caller got, and the table's row.
+    wait_for(lambda: len(call_numbers(stack) - before) == 1, 60, "this call's write-ahead record")
+    [(platform, number)] = call_numbers(stack) - before
+    wait_for(lambda: any(e.get("phase") == "final" and (e.get("platform"), e.get("call")) == (platform, number)
+                         for e in stack.record_entries()), 60, "this call's final record")
+    [final] = [e for e in stack.record_entries()
+               if e.get("phase") == "final" and (e.get("platform"), e.get("call")) == (platform, number)]
+    assert (final["status"], final["engine_status"], final["error_kind"]) == (status, engine_status, kind), final
 
 
 @pytest.mark.parametrize("mode", ["mode-stream-break", "mode-stream-error"])

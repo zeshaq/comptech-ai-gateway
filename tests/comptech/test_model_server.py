@@ -622,7 +622,7 @@ def test_model_server_pinned_and_hardened():
 
 def test_gateway_listens_on_its_front_address_only():
     assert GATEWAY["command"] == ["--host", "10.248.0.10", "--port", "4000", "--loop", "asyncio", "--timeout-graceful-shutdown", "20"]
-    assert GATEWAY["mem_limit"] == "4g" and GATEWAY["pids_limit"] == 512 and GATEWAY["stop_grace_period"] == "40s"
+    assert GATEWAY["mem_limit"] == "4g" and GATEWAY["pids_limit"] == 512 and GATEWAY["stop_grace_period"] == "60s"
 
 
 def test_model_server_flags():

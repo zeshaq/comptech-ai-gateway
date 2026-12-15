@@ -163,3 +163,72 @@ def test_frame_allowed(frame, ok):
 
 def test_the_class_pattern_needs_the_engines_own_form():
     assert answers.row_for(None, "a BadRequestError: happened").kind == "model_server_error"
+
+
+# ----- Fable's review of the build: findings 3a, 5 and 6 -----
+def test_a_streamed_completion_chunk_passes():
+    """The engine names a streamed completion chunk "text_completion.chunk" (litellm/types/utils.py)."""
+    assert frame_allowed(chunk("x", obj="text_completion.chunk").rstrip(b"\n"))
+    frames = chunk("a", obj="text_completion.chunk") + b"data: [DONE]\n\n"
+    guard, sent = run(play([start(200, b"text/event-stream"), body(frames)]))
+    assert received(sent) == frames and guard.error_kind is None
+
+
+@pytest.mark.parametrize("echoed", [
+    "litellm.APIError: the caller wrote: litellm.ContextWindowExceededError: please",
+    "Hosted_vllmException - litellm.RateLimitError: echoed from the prompt",
+])
+def test_the_row_comes_only_from_the_start_of_the_engines_own_message(echoed):
+    """Text further on can echo the caller: it must not choose the row (the engine's status does)."""
+    assert row_for(500, echoed) is ROWS["model_server_unavailable"]
+    assert row_for(500, engine_error(echoed, 500).decode()) is ROWS["model_server_unavailable"]
+    guard, sent = run(play([start(500), body(engine_error(echoed, 500))]))
+    assert guard.error_kind == "model_server_unavailable" and guard.engine_status == 500
+
+
+def test_the_row_is_read_from_error_message_and_from_a_stream_frame():
+    assert row_for(None, engine_error("litellm.ContextWindowExceededError: too long", 400).decode()).kind == "context_too_long"
+    frame = b'data: {"error": {"message": "litellm.RateLimitError: busy"}}'
+    guard, sent = run(play([start(200, b"text/event-stream"), body(frame + b"\n\n")]))
+    assert guard.error_kind == "model_server_refused"
+    raw = b"data: litellm.Timeout: took too long"
+    guard, sent = run(play([start(200, b"text/event-stream"), body(raw + b"\n\n")]))
+    assert guard.error_kind == "model_server_timeout"
+
+
+def test_a_frame_longer_than_the_limit_ends_the_stream():
+    big = b"data: " + b"x" * (answers.MAX_FRAME + 10)
+    guard, sent = run(play([start(200, b"text/event-stream"), body(big + b"\n\n" + chunk("after"))]))
+    assert received(sent) == answers.error_frame(ROWS["model_server_error"]) and guard.error_kind == "model_server_error"
+    # Without a frame end, the run is cut as soon as it passes the limit; nothing more is held.
+    pieces = [body(b"data: " + b"y" * (256 * 1024), more=True) for _ in range(6)]
+    guard, sent = run(play([start(200, b"text/event-stream"), *pieces, body(b"", more=False)]))
+    assert received(sent) == answers.error_frame(ROWS["model_server_error"]) and guard._buffer == b""
+
+
+def test_many_frames_are_read_once():
+    """Thousands of frames in one piece, and one frame in thousands of small pieces: each byte is searched a
+    bounded number of times. Counted, not timed: the search is wrapped to count the bytes it looks at."""
+    looked = []
+    real = answers._FRAME_END
+
+    class Counting:
+        def search(self, data, pos=0):
+            match = real.search(data, pos)
+            looked.append((match.end() if match else len(data)) - pos)
+            return match
+
+    frames = b"".join(chunk(str(i)) for i in range(5000))
+    answers._FRAME_END = Counting()
+    try:
+        guard, sent = run(play([start(200, b"text/event-stream"), body(frames)]))
+        assert received(sent) == frames
+        assert sum(looked) <= 2 * len(frames)
+        looked.clear()
+        one = chunk("z" * 20000)
+        pieces = [body(one[i:i + 7], more=True) for i in range(0, len(one), 7)]
+        guard, sent = run(play([start(200, b"text/event-stream"), *pieces, body(b"")]))
+        assert received(sent) == one
+        assert sum(looked) <= 2 * len(one)
+    finally:
+        answers._FRAME_END = real

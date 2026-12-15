@@ -5,12 +5,16 @@ the model server's text, which can hold the model server's address or echo the p
 ever reaches a caller (plan-no-litellm-name.md):
 
 - **Errors: a fixed table.** Each kind of engine error maps to one row: our status, OpenAI's error type and
-  ``code``, and our sentence. The engine's error class is read from its message only to choose the row;
-  when it is not known, the engine's status chooses; when that is not known either, the last row. A
+  ``code``, and our sentence. The engine's error class is read only from the start of its error's own message
+  (``error.message`` in its JSON answer, or the frame's text), never from anywhere else in the body: the rest
+  can echo the caller's text, which must not choose the row. When the class is not known, the engine's status
+  chooses; when that is not known either, the last row. A
   model server's 401, 404 or 429 becomes 502: passing it on would tell the caller their own token, path or
   limit was at fault. A call too long for the model stays 400 with ``context_length_exceeded``.
 - **Streams: an allow-list of frames.** A stream is cut into its frames (``data: ...`` blocks ending in a
-  blank line), joined across the pieces they arrive in. Only these pass, unchanged: a chunk in OpenAI's
+  blank line), joined across the pieces they arrive in, read once from start to end (never searched again
+  from the start), and at most ``MAX_FRAME`` bytes long: a longer frame, or a longer run with no frame end,
+  ends the stream with our error frame. Only these pass, unchanged: a chunk in OpenAI's
   shape, ``data: [DONE]``, and comment lines (keep-alive pings). Anything else (the engine writes errors
   in at least two shapes) is replaced by one error frame of ours, built from the same table, and the
   stream ends there. Nothing inside a chunk is searched or changed: a model may say any word.
@@ -73,16 +77,37 @@ CLASS_ROWS: Final[Mapping[str, str]] = {
     "MidStreamFallbackError": "model_server_unavailable",
 }
 
-# The engine writes its class into its messages as "litellm.<Class>:" (sometimes with a module path).
-_CLASS_IN_MESSAGE: Final = re.compile(r"litellm\.(?:[A-Za-z_][A-Za-z0-9_]*\.)*([A-Za-z][A-Za-z0-9]*)\s*:")
+# The engine starts its error messages with "litellm.<Class>:" (sometimes with a module path).
+_CLASS_AT_START: Final = re.compile(r"\s*litellm\.(?:[A-Za-z_][A-Za-z0-9_]*\.)*([A-Za-z][A-Za-z0-9]*)\s*:")
+
+
+def error_message(text: str) -> str:
+    """The engine error's own message: ``error.message`` (or ``message``, ``detail``) of a JSON answer or a
+    ``data:`` frame holding one; else the text itself, after any ``data:``."""
+    body = text.strip()
+    if body.startswith("data:"):
+        body = body[len("data:"):].strip()
+    try:
+        parsed = json.loads(body)
+    except ValueError:
+        return body
+    if isinstance(parsed, dict):
+        inner = parsed.get("error", parsed)
+        if isinstance(inner, dict):
+            for key in ("message", "detail"):
+                if isinstance(inner.get(key), str):
+                    return inner[key]
+        if isinstance(inner, str):
+            return inner
+    return ""
 
 
 def row_for(engine_status: int | None, text: str) -> Row:
-    """The row for an engine error: by its class when the text names one we know, else by its status."""
-    for match in _CLASS_IN_MESSAGE.finditer(text):
-        kind = CLASS_ROWS.get(match.group(1))
-        if kind is not None:
-            return ROWS[kind]
+    """The row for an engine error: by its class when its message starts with one we know, else by status."""
+    match = _CLASS_AT_START.match(error_message(text))
+    kind = CLASS_ROWS.get(match.group(1)) if match else None
+    if kind is not None:
+        return ROWS[kind]
     if engine_status in (400, 422):
         return ROWS["call_not_accepted"]
     if engine_status in (401, 403, 404, 429):
@@ -99,8 +124,12 @@ def error_body(row: Row) -> bytes:
 
 
 # ----- streams -----
-CHUNK_OBJECTS: Final = frozenset({"chat.completion.chunk", "text_completion"})
+# "text_completion.chunk" is what the engine names a streamed completion chunk (litellm/types/utils.py,
+# TextCompletionResponse with stream=True); "text_completion" is what its OpenAI client passes on.
+CHUNK_OBJECTS: Final = frozenset({"chat.completion.chunk", "text_completion", "text_completion.chunk"})
 _FRAME_END: Final = re.compile(rb"\r?\n\r?\n")
+# The longest frame passed on, in bytes. A chunk is a few hundred bytes; a frame or run past this ends the stream.
+MAX_FRAME: Final = 1024 * 1024
 
 
 def frame_allowed(frame: bytes) -> bool:
@@ -139,7 +168,8 @@ class AnswerGuard:
         self.error_kind: str | None = None
         self._mode: str | None = None  # "pass", "error" or "stream"
         self._held: list[bytes] = []
-        self._buffer = b""
+        self._buffer = bytearray()  # grows in place: a frame arriving in many small pieces is not copied each time
+        self._scanned = 0  # how far into _buffer the frame-end search has already looked
         self._ended = False  # a stream closed by our error frame
 
     async def __call__(self, message: Message) -> None:
@@ -180,19 +210,41 @@ class AnswerGuard:
             return
         if self._ended:
             return  # the caller's answer was closed by our error frame; the rest of the engine's stream is dropped
-        self._buffer += chunk
+        buffer = self._buffer
+        buffer.extend(chunk)
         out = []
+        pos = 0
+        # Search only what has not been searched: a frame end is at most 4 bytes, so 3 bytes back is enough.
+        start = max(0, self._scanned - 3)
         while not self._ended:
-            match = _FRAME_END.search(self._buffer)
+            match = _FRAME_END.search(buffer, start)
             if match is None:
                 break
-            frame, self._buffer = self._buffer[:match.start()], self._buffer[match.end():]
-            out.append(self._judge(frame))
-        if not more and not self._ended and self._buffer.strip():
-            out.append(self._judge(self._buffer))
-            self._buffer = b""
+            if match.start() - pos > MAX_FRAME:
+                out.append(self._too_long())
+                break
+            out.append(self._judge(bytes(buffer[pos:match.start()])))
+            pos = start = match.end()
+        if self._ended:
+            buffer.clear()
+        elif pos:
+            del buffer[:pos]  # only the unfinished frame stays
+        self._scanned = len(buffer)
+        if not self._ended and len(buffer) > MAX_FRAME:
+            out.append(self._too_long())
+            buffer.clear()
+        if not more and not self._ended and buffer.strip():
+            out.append(self._judge(bytes(buffer)))
+            buffer.clear()
         # After an error frame the answer ends here, whatever the engine still sends.
         await self.send({"type": "http.response.body", "body": b"".join(out), "more_body": more and not self._ended})
+
+    def _too_long(self) -> bytes:
+        """A frame, or a run with no frame end, longer than MAX_FRAME: never held or passed on."""
+        row = ROWS["model_server_error"]
+        self.error_kind = row.kind
+        self._ended = True
+        return error_frame(row)
 
     def _judge(self, frame: bytes) -> bytes:
         if not frame.strip():

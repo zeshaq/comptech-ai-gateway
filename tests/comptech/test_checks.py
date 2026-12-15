@@ -107,7 +107,8 @@ def test_clean_litellm_passes(monkeypatch):
 
 def test_unknown_callback_objects_refused():
     problems = checks.after_start_up_problems(proxy(), ENV, MODELS, litellm_stub(success_callback=[FakeHook()]))
-    assert any("FakeHook" in p for p in problems)
+    # Named by its full module path, which an operator needs to find it (not only "FakeHook").
+    assert f"Callbacks beyond the clean start-up set are present: {__name__}.FakeHook." in problems
 
 
 def test_callback_methods_are_named_precisely():

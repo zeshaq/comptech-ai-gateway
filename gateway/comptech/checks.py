@@ -152,8 +152,9 @@ def after_start_up_problems(
             problems.append("The router must have no fallbacks: a fallback is another model call.")
         unknown = sorted(callback_classes(litellm_module) - ALLOWED_CALLBACK_CLASSES)
         if unknown:
-            # Class names only: the engine's module paths would name it.
-            problems.append(f"Callbacks beyond the clean start-up set are present: {', '.join(c.rsplit('.', 1)[-1] for c in unknown)}.")
+            # Full module paths: they are what an operator needs to find the cause. A refusal prints on the real
+            # error stream, unchanged (guard.stop), so the engine's name in a path is shown as it is.
+            problems.append(f"Callbacks beyond the clean start-up set are present: {', '.join(unknown)}.")
     if getattr(proxy_server, "premium_user", None) is not False:
         problems.append("The engine's paid features are on.")
     if getattr(proxy_server, "user_config_file_path", None) != environ.get("CONFIG_FILE_PATH"):

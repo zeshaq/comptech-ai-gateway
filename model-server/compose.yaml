@@ -25,7 +25,7 @@ services:
     sysctls: {net.ipv4.ip_forward: "0"}  # it joins two networks and must pass nothing between them
     # It listens on its front address only, so the model server, on the other network, has nothing to call.
     command: ["--host", "10.248.0.10", "--port", "4000", "--loop", "asyncio", "--timeout-graceful-shutdown", "20"]
-    stop_grace_period: 40s  # calls still running get their final record (gateway/comptech/Dockerfile)
+    stop_grace_period: 60s  # calls still running get their final record (gateway/comptech/Dockerfile)
     tmpfs: ["/tmp:size=256m,mode=1777"]
     mem_limit: 4g
     cpus: 4

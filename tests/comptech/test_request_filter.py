@@ -709,3 +709,45 @@ def test_sign_in_refusals_are_never_recorded(status):
     assert client.post("/v1/chat/completions", content=json.dumps(CHAT)).status_code == status
     assert client.get("/v1/models").status_code == status
     assert ledger.refusals == []
+
+
+# ----- Fable's review of the no-name build, finding 3d: the filter's wiring to the limiter and the ledger -----
+class EngineErrorInner:
+    """The engine answering a model call with its own error text, naming itself and the model server."""
+
+    def __init__(self, status: int, message: str):
+        self.status, self.message = status, message
+        self.calls = 0
+
+    async def __call__(self, scope, receive, send):
+        self.calls += 1
+        body = json.dumps({"error": {"message": self.message, "code": str(self.status)}}).encode()
+        await send({"type": "http.response.start", "status": self.status, "headers": [(b"content-type", b"application/json")]})
+        await send({"type": "http.response.body", "body": body, "more_body": False})
+
+
+@pytest.mark.parametrize(("engine_status", "message", "answer_status", "kind"), [
+    (429, "litellm.RateLimitError: http://10.0.0.7:8000 busy", 502, "model_server_refused"),
+    (400, "litellm.ContextWindowExceededError: too long", 400, "context_too_long"),
+    (500, "litellm.APIConnectionError: http://10.0.0.7:8000 refused", 502, "model_server_unavailable"),
+])
+def test_the_ledger_and_limiter_get_the_engines_status_and_the_callers(engine_status, message, answer_status, kind):
+    client, _, limiter, ledger = rules_client()
+    client.app.inner = inner = EngineErrorInner(engine_status, message)
+    answer = client.post("/v1/chat/completions", content=json.dumps(CHAT))
+    assert inner.calls == 1 and answer.status_code == answer_status
+    assert "litellm" not in answer.text.lower() and "10.0.0.7" not in answer.text
+    # The limiter is told the call ended, with the engine's status (limits follow the engine); the ledger gets the
+    # engine's status, what the caller got when it differs, and the table's row.
+    [reservation] = limiter._open.values()
+    assert reservation.ended_at is not None and reservation.status == engine_status
+    changed = answer_status if answer_status != engine_status else None
+    assert ledger.ends == [(engine_status, changed, kind)]
+
+
+def test_a_good_call_ends_with_its_own_status_and_no_error_kind():
+    client, inner, limiter, ledger = rules_client()
+    assert client.post("/v1/chat/completions", content=json.dumps(CHAT)).status_code == 200
+    [reservation] = limiter._open.values()
+    assert reservation.ended_at is not None and reservation.status == 200
+    assert inner.calls == 1 and ledger.ends == [(200, None, None)]

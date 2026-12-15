@@ -28,7 +28,8 @@ deep in-app help strings that mention LiteLLM.
 
 ## CI: OpenShift Pipelines
 
-- `deploy/pipelines/` (namespace, Pipeline `comptech-ai-gateway-build`, PipelineRun template, README): Tekton build of the root Dockerfile on `ocp`, pushing to `quay.apps.ocp.comptech-lab.com/zahid/comptech-ai-gateway`.
+- `deploy/pipelines/` (namespace, Pipeline `comptech-ai-gateway-build`, PipelineRun template, README): Tekton build of the gateway's data-plane image (`gateway/comptech/Dockerfile`) on `ocp`, pushing to `quay.apps.ocp.comptech-lab.com/zahid/comptech-ai-gateway` under tags that begin `gateway-`.
+- **Not changed, waiting for the owner:** the CD pipeline (`deploy/cd/`, which Argo CD uses to deploy `llm-gateway`) and the DevSecOps pipeline (`deploy/devsecops/`) still build LiteLLM's full image from the `Dockerfile` at the top of the repository. That image holds the `enterprise/` code and LiteLLM's admin screens. Changing them changes a live deployment, so it waits for the owner's decision.
 
 ## Air-gapped / offline patch set
 
@@ -141,7 +142,7 @@ The gateway's image shows LiteLLM's name nowhere a caller, the model server or a
 | File | Change |
 |---|---|
 | `README.md` | Replaced by the Comptech AI Gateway's own front page, with a licence section naming LiteLLM and Berri AI |
-| `.gitattributes` | `README.md merge=ours`: an upstream merge keeps our front page. Each clone needs, once: `git config merge.ours.driver true` |
-| `deploy/pipelines/10-pipeline.yaml`, `README.md` | The cluster pipeline builds `gateway/comptech/Dockerfile` (not upstream's full image with `enterprise/`) and checks every layer for enterprise code before tagging |
+| `.gitattributes` | `/README.md merge=ours` (the front page only): an upstream merge keeps our front page. Each clone needs, once: `git config merge.ours.driver true` |
+| `deploy/pipelines/10-pipeline.yaml`, `check_layers.py`, `README.md` | The build-only pipeline builds `gateway/comptech/Dockerfile` (not upstream's full image with `enterprise/`), tags it `gateway-...`, and checks every layer for enterprise code before tagging, failing closed. The CD and DevSecOps pipelines are unchanged (see `deploy/README.md`) |
 | Settings | `LITELLM_MASTER_KEY` became `COMPTECH_GW_MASTER_KEY`; `general_settings.master_key` must name it |
 | Records | `litellm_named_caller`, `litellm_prompt_matches`, `litellm_model_matches` became `engine_*`; the events `litellm_named_another_caller` and `litellm_called_another_model` became `engine_*`; `error_kind` and `engine_status` were added; start notes say `record_version: 2` |

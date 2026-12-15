@@ -13,9 +13,17 @@ The engine is the LiteLLM code inside the gateway. Its name is kept out of every
    and line of each of its records;
 3. ``HideDetails`` prints no file name, and no error type that holds the name;
 4. ``guard_output_streams()`` wraps both output streams, every log handler that writes to them, and Python's
-   last-resort error printer: the last line of defence. A line the earlier layers missed has the name
-   replaced by "[engine]", and the replacement is counted (``replacements()``). The image tests require
-   that "[engine]" never appears. A few lines the engine prints itself are known and reworded cleanly.
+   printers of errors nobody caught (in the main thread, in other threads, and errors Python ignores): the last
+   line of defence. A line the earlier layers missed has the name replaced by "[engine]", and the replacement
+   is counted (``replacements()``). The image tests require that "[engine]" never appears. A few lines the
+   engine prints itself are known and reworded cleanly.
+
+Two kinds of line are the gateway's own and pass the last layer unchanged, so that what they report is exact:
+
+- **refusals to start** (``guard.stop``) are written to the real error stream, not through the wrapper. They
+  may name a setting the operator gave (``LITELLM_...``) so that it can be removed;
+- **lines with the gateway's own security prefixes** (``OWN_PREFIXES``: the connection check, sign-in, records
+  and events). A refused lookup of a name holding the engine's name, or a caller's name, is shown as it was.
 """
 
 import io
@@ -36,6 +44,10 @@ KNOWN_LINES: Final[tuple[tuple[re.Pattern[str], str], ...]] = (
     (re.compile(_COLOUR + r"LiteLLM Proxy:"), r"\1engine:"),
     (re.compile(_COLOUR + r"LiteLLM:"), r"\1engine:"),
 )
+
+
+# Lines that are the gateway's own reports, shown exactly (see the module's note).
+OWN_PREFIXES: Final = ("comptech-egress:", "comptech-signin:", "comptech-records:", "comptech-event:")
 
 
 def _clean_kind(kind: str | None) -> str | None:
@@ -105,19 +117,24 @@ def engine_logger_names() -> list[str]:
 
 
 def rename_engine_loggers() -> list[str]:
-    """Give every engine logger the EngineName filter (once). Call again after the engine is imported."""
+    """Give every engine logger the EngineName and HideDetails filters (once each). Call again after the engine
+    is imported: its modules make loggers of their own, and each must hide details as its three main ones do."""
     names = engine_logger_names()
     for name in names:
         logger = logging.getLogger(name)
         if not any(isinstance(f, EngineName) for f in logger.filters):
             logger.addFilter(EngineName())
+        if not any(isinstance(f, HideDetails) for f in logger.filters):
+            logger.addFilter(HideDetails())
     return names
 
 
 def hide_details() -> None:
     rename_engine_loggers()
-    for name in (*ENGINE_LOGGERS, "asyncio", "py.warnings"):
-        logging.getLogger(name).addFilter(HideDetails())
+    for name in ("asyncio", "py.warnings"):
+        logger = logging.getLogger(name)
+        if not any(isinstance(f, HideDetails) for f in logger.filters):
+            logger.addFilter(HideDetails())
     logging.getLogger("uvicorn.error").addFilter(HideDetails(keep_message=True))
     logging.getLogger("uvicorn.access").addFilter(AccessLineWithoutDetails())
     logging.captureWarnings(True)  # Python warnings go through "py.warnings", filtered above
@@ -139,6 +156,9 @@ def scrub(text: str) -> str:
         return text
     lines = []
     for line in text.split("\n"):
+        if line.startswith(OWN_PREFIXES):
+            lines.append(line)
+            continue
         for pattern, replacement in KNOWN_LINES:
             if pattern.match(line):
                 line = pattern.sub(replacement, line, count=1)
@@ -187,18 +207,50 @@ def _point_handlers_at(streams: dict[int, GuardedStream]) -> None:
                 handler.setStream(streams[id(stream)])
 
 
-def _last_resort(kind, value, traceback) -> None:
-    """Python's printer of an error nobody caught: the error's type and its own sentence, cut short, never the
-    traceback (it holds file paths). Such errors happen at start-up, before any call, so no prompt is in them;
-    the sentence still passes the guarded stream."""
+def real_stream(stream: TextIO) -> TextIO:
+    """The stream under the wrapper, for the gateway's own refusals (see the module's note)."""
+    return stream.inner if isinstance(stream, GuardedStream) else stream  # type: ignore[return-value]
+
+
+def engine_worded(text: str) -> str:
+    """The text with the engine's name, and its maker's, reworded as "engine": for text the gateway expects to
+    hold it (a start-up traceback's file paths), so it is not counted as missed."""
+    return _NAME.sub("engine", text)
+
+
+def _last_resort(kind, value, tb) -> None:
+    """Python's printer of an error nobody caught in the main thread. That happens only at start-up, before any
+    call, so no prompt is in it: the whole traceback is kept, for the operator to fix the cause, with the
+    engine's name reworded in its file paths and lines."""
+    import traceback
+
     name = _clean_kind(getattr(kind, "__name__", "Error"))
-    sentence = " ".join(str(value).split())[:200]
-    sys.stderr.write(f"comptech-gateway: stopped by an error nobody caught [{name}]: {sentence}\n")
+    text = engine_worded("".join(traceback.format_exception(kind, value, tb)))
+    err = real_stream(sys.stderr)
+    err.write(f"comptech-gateway: stopped by an error nobody caught [{name}]:\n{text}")
+    err.flush()
+
+
+def _thread_error(args) -> None:
+    """An error nobody caught in another thread. Threads run while calls are served, so its text could hold a
+    prompt: only its type is printed, never its sentence or traceback."""
+    if args.exc_type is SystemExit:
+        return
+    name = _clean_kind(getattr(args.exc_type, "__name__", "Error"))
+    thread = engine_worded(getattr(args.thread, "name", "") or "a thread")
+    sys.stderr.write(f"comptech-gateway: {thread} stopped by an error nobody caught [{name}]\n")
+    sys.stderr.flush()
+
+
+def _ignored_error(unraisable) -> None:
+    """An error Python could not raise (in a destructor or at shut-down): its type only, as for threads."""
+    name = _clean_kind(getattr(unraisable.exc_type, "__name__", "Error"))
+    sys.stderr.write(f"comptech-gateway: an error was ignored [{name}]\n")
     sys.stderr.flush()
 
 
 def guard_output_streams() -> None:
-    """Wrap both output streams, the log handlers that write to them, and the last-resort error printer.
+    """Wrap both output streams, the log handlers that write to them, and the printers of errors nobody caught.
     Safe to call more than once: call it again after the engine is imported, which adds handlers."""
     real = {}
     for attr in ("stdout", "stderr"):
@@ -211,3 +263,7 @@ def guard_output_streams() -> None:
             real[id(stream.inner)] = stream
     _point_handlers_at(real)
     sys.excepthook = _last_resort
+    import threading
+
+    threading.excepthook = _thread_error
+    sys.unraisablehook = _ignored_error

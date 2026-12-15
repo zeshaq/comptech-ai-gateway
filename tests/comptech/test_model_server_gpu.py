@@ -121,24 +121,29 @@ def test_a_bad_call_from_one_application_does_not_stop_another(gpu):
 
 def test_prompt_text_never_in_the_model_servers_log(gpu):
     """Good and failed calls, each reaching vLLM itself: a failed call is where a server is most likely to log
-    the prompt. Each of the five calls leaves exactly one access line, so the test waits for exactly five more
-    lines (in both output streams) before it reads the log."""
+    the prompt. Each of the six calls leaves exactly one access line, so the test waits for six more lines (in
+    both output streams) before it reads the log, and then requires exactly six."""
     marker = "comptech-marker-" + secrets.token_hex(8)
     lines_before = gpu.model_logs().count("POST /v1/chat/completions")
     assert gpu.gateway_call("POST", "/v1/chat/completions", chat(f"Repeat {marker}"))["status"] == 200
-    # Too long: 40,000 answer tokens is past vLLM's 32,768 but under the gateway's own limit, so vLLM refuses it.
-    too_long = gpu.gateway_call("POST", "/v1/chat/completions", chat(f"Repeat {marker}", max_tokens=40_000))
-    assert too_long["status"] == 400, too_long
+    # Too long for the model: a prompt past vLLM's 32,768 tokens, under the gateway's own limits, so vLLM refuses
+    # it and the gateway answers with the too-long row (Fable's review of the no-name build, finding 3b).
+    too_long = gpu.gateway_call("POST", "/v1/chat/completions", chat(f"Repeat {marker} " + "word " * 40_000, max_tokens=5))
+    assert too_long["status"] == 400 and json.loads(too_long["body"])["error"]["code"] == "context_length_exceeded", too_long
+    # Asking for more answer tokens than the model allows is a wrong field value, as vLLM words it ("max_tokens=40000
+    # cannot be greater than max_model_len=32768"): the general 400 row, not the too-long one.
+    too_many = gpu.gateway_call("POST", "/v1/chat/completions", chat(f"Repeat {marker}", max_tokens=40_000))
+    assert too_many["status"] == 400 and json.loads(too_many["body"])["error"]["code"] == "invalid_request", too_many
     bad_schema = gpu.gateway_call("POST", "/v1/chat/completions", chat(f"Repeat {marker}", response_format={
         "type": "json_schema", "json_schema": {"name": "x", "schema": {"type": "nonsense"}}}))
     assert bad_schema["status"] == 400, bad_schema
     gpu.probe_many([{**gpu.gateway_request("POST", "/v1/chat/completions", chat(f"Repeat {marker}", stream=True)),
                      "leave_after_first_chunk": True}], via=gpu.caller)  # a stream cut short
     assert gpu.gateway_call("POST", "/v1/chat/completions", chat("Say OK."))["status"] == 200
-    wait_for(lambda: gpu.model_logs().count("POST /v1/chat/completions") >= lines_before + 5, 120,
-             "the model server's log to show all five calls")
+    wait_for(lambda: gpu.model_logs().count("POST /v1/chat/completions") >= lines_before + 6, 120,
+             "the model server's log to show all six calls")
     logs = gpu.model_logs()
-    assert logs.count("POST /v1/chat/completions") == lines_before + 5
+    assert logs.count("POST /v1/chat/completions") == lines_before + 6
     assert marker not in logs
 
 

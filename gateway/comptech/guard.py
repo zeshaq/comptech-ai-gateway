@@ -699,17 +699,25 @@ def check_loaded(settings: object, rules: object, environ: Mapping[str, str]) ->
 
 
 def stop(problems: list[str]) -> None:
+    """Print the refusal on the real error stream, under any wrapper logs.py put there: a refusal may name a
+    setting the operator gave (LITELLM_...), and it must be shown exactly so it can be removed."""
     lines = "\n".join(f"- {p}" for p in problems)
-    print(f"Comptech AI Gateway will not start:\n{lines}", file=sys.stderr, flush=True)
+    err = getattr(sys.stderr, "inner", sys.stderr)
+    print(f"Comptech AI Gateway will not start:\n{lines}", file=err, flush=True)
     raise SystemExit(2)
 
 
 def enforce(environ: Mapping[str, str] | None = None, outside: Mapping[str, str] | None = None) -> None:
     """Stop the process with a plain message if any check fails. `outside` is the environment as it came from
     outside the gateway (engine_settings.apply() keeps it); no engine setting may be in it."""
+    problems = []
     if outside is None and environ is None:
         outside = engine_settings.outside()
-    problems = (engine_settings.outside_problems(outside) if outside is not None else [])
+        if outside is None:
+            # The live process: apply() must have kept the outside copy, or the check below would be skipped.
+            problems.append("The engine's settings were not set before the checks (engine_settings.apply() must run "
+                            "first, in main.py), so settings given from outside could not be judged.")
+    problems += (engine_settings.outside_problems(outside) if outside is not None else [])
     problems += collect_problems(os.environ if environ is None else environ)
     if problems:
         stop(problems)

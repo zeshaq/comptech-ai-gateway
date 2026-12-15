@@ -2,6 +2,9 @@
 # data-plane image, gateway/comptech/Dockerfile) -> check the image -> tag -> Quay.
 # It never builds the Dockerfile at the top of the repository: that is LiteLLM's full image, which holds the enterprise/
 # code under BerriAI's commercial licence and LiteLLM's admin screens (CLAUDE.md, rule 1).
+# Its tags all begin "gateway-": gateway-<full commit>, gateway-<10 characters>, gateway-latest. The plain
+# "latest" tag in the same Quay repository is written by the CD pipeline (deploy/cd), which still builds
+# LiteLLM's full image; that waits for the owner's decision (docs/comptech/plan-no-litellm-name.md).
 # Secrets (not in git): github-deploy-key (ssh-directory workspace) and quay-push
 # (dockerconfigjson, linked to SA "pipeline"). See README.md here.
 apiVersion: tekton.dev/v1
@@ -40,7 +43,8 @@ spec:
       # The gateway's Dockerfile has its own list of what may enter the build (Dockerfile.dockerignore);
       # buildah reads only .dockerignore at the top of the build folder, so it is put in place here.
       # The step then stops the run unless that list starts by letting nothing in, and unless the
-      # Dockerfile copies only the folders and files it should.
+      # Dockerfile copies only the folders and files it should: any ADD line, any COPY line other than the
+      # expected ones (in any letter case, or split over lines) stops it.
       runAfter: [clone]
       workspaces:
         - {name: source, workspace: source}
@@ -58,8 +62,9 @@ spec:
               first=$(grep -v '^#' .dockerignore | grep -v '^$' | head -1)
               [ "$first" = "*" ] || { echo "the ignore list must start with '*'"; exit 1; }
               if grep -v '^#' .dockerignore | grep -q '^!enterprise'; then echo "the ignore list lets enterprise/ in"; exit 1; fi
-              bad=$(grep -E '^COPY ' gateway/comptech/Dockerfile | grep -v -- '--from=' \
-                    | grep -v -E '^COPY (gateway/comptech/[a-z-]+\.txt /tmp/|litellm /app/litellm$|gateway /app/gateway$|LICENSE NOTICE /app/$)' || true)
+              bad=$(grep -i -E '^[[:space:]]*(copy|add)([[:space:]]|$)' gateway/comptech/Dockerfile \
+                    | grep -v -E '^COPY --from=[a-z]+ [^\\]*[^\\[:space:]]$' \
+                    | grep -v -E '^COPY (gateway/comptech/[a-z-]+\.txt /tmp/[a-z-]+\.txt|litellm /app/litellm|gateway /app/gateway|LICENSE NOTICE /app/)$' || true)
               [ -z "$bad" ] || { echo "unexpected COPY lines: $bad"; exit 1; }
               echo "ignore list in place; the Dockerfile copies only gateway/, litellm/, LICENSE and NOTICE"
     - name: build-push
@@ -72,7 +77,7 @@ spec:
           - {name: namespace, value: openshift-pipelines}
       params:
         - name: IMAGE
-          value: $(params.image):$(tasks.clone.results.COMMIT)
+          value: $(params.image):gateway-$(tasks.clone.results.COMMIT)
         - {name: DOCKERFILE, value: ./gateway/comptech/Dockerfile}
         - {name: CONTEXT, value: .}
         - name: BUILD_EXTRA_ARGS
@@ -81,8 +86,9 @@ spec:
         - {name: source, workspace: source}
         - {name: dockerconfig, workspace: dockerconfig}
     - name: check-and-tag
-      # The image is read back from Quay and every layer is listed. If any path holds an enterprise
-      # folder, the run stops before the short and "latest" tags are written.
+      # The image is read back from Quay and every layer is listed by deploy/pipelines/check_layers.py,
+      # which fails closed: a layer it cannot read, a path holding an enterprise folder, or an image
+      # without the gateway's own files stops the run before the short and gateway-latest tags are written.
       runAfter: [build-push]
       params:
         - {name: image, value: $(params.image)}
@@ -90,9 +96,10 @@ spec:
         - {name: digest, value: $(tasks.build-push.results.IMAGE_DIGEST)}
       workspaces:
         - {name: dockerconfig, workspace: dockerconfig}
+        - {name: source, workspace: source}
       taskSpec:
         params: [{name: image}, {name: commit}, {name: digest}]
-        workspaces: [{name: dockerconfig}]
+        workspaces: [{name: dockerconfig}, {name: source}]
         volumes:
           - {name: layers, emptyDir: {}}
         steps:
@@ -107,21 +114,14 @@ spec:
               skopeo copy --authfile $(workspaces.dockerconfig.path)/.dockerconfigjson \
                 "docker://$(params.image)@$(params.digest)" dir:/layers/image
           - name: no-enterprise-code
-            image: registry.access.redhat.com/ubi9/ubi:latest
+            image: registry.access.redhat.com/ubi9/python-312:latest
             computeResources:
-              requests: {cpu: 100m, memory: 128Mi}
+              requests: {cpu: 100m, memory: 256Mi}
             volumeMounts:
               - {name: layers, mountPath: /layers}
             script: |
               set -eu
-              found=0
-              for f in /layers/image/*; do
-                case "$(basename "$f")" in manifest.json|version|*.signature) continue;; esac
-                if tar -tzf "$f" >/dev/null 2>&1; then list=$(tar -tzf "$f"); else list=$(tar -tf "$f" 2>/dev/null || true); fi
-                if printf '%s\n' "$list" | grep -E '(^|/)(enterprise|litellm_enterprise)(/|$)'; then found=1; fi
-              done
-              [ "$found" = 0 ] || { echo "the image holds enterprise code; not tagged"; exit 1; }
-              echo "no enterprise folder in any layer"
+              python3 -I $(workspaces.source.path)/deploy/pipelines/check_layers.py /layers/image
           - name: skopeo-tag
             image: registry.redhat.io/rhel9/skopeo:latest
             computeResources:
@@ -131,6 +131,6 @@ spec:
               SHORT=$(echo "$(params.commit)" | cut -c1-10)
               SRC="docker://$(params.image)@$(params.digest)"
               AUTH="--authfile $(workspaces.dockerconfig.path)/.dockerconfigjson"
-              skopeo copy $AUTH --all "$SRC" "docker://$(params.image):$SHORT"
-              skopeo copy $AUTH --all "$SRC" "docker://$(params.image):latest"
-              echo "pushed $(params.image):$SHORT and :latest @ $(params.digest)"
+              skopeo copy $AUTH --all "$SRC" "docker://$(params.image):gateway-$SHORT"
+              skopeo copy $AUTH --all "$SRC" "docker://$(params.image):gateway-latest"
+              echo "pushed $(params.image):gateway-$SHORT and :gateway-latest @ $(params.digest)"

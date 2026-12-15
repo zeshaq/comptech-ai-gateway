@@ -59,8 +59,8 @@ Words used here:
   1. Our own sentences are reworded.
   2. A log filter renames the engine's loggers. The test lists them from the engine after import, not from a fixed list.
   3. `logs.py` stops printing the source file's name (`record.module`) and exception class names.
-  4. As the last line of defence, `main.py` wraps both output streams and `sys.excepthook` first thing. A line that still holds the name, in any case, has the word replaced with "engine" and is counted. A count above zero fails the image tests. One exception is stated: a refusal that quotes an operator's `LITELLM_...` setting must name it so it can be fixed, and only that refusal may.
-- **The front page.** `README.md` is ours. Upstream merges keep ours through `.gitattributes` (`README.md merge=ours`) and a merge driver, recorded in `BRANDING.md`.
+  4. As the last line of defence, `main.py` wraps both output streams and `sys.excepthook` first thing. A line that still holds the name, in any case, has the word replaced with "engine" and is counted. A count above zero fails the image tests. Two exceptions are stated, and no other (changed after Fable's review of the build, finding 4): a refusal to start may name an operator's `LITELLM_...` setting so it can be fixed, and the gateway's own security lines (`comptech-egress:` and the like) show a refused name exactly.
+- **The front page.** `README.md` is ours. Upstream merges keep ours through `.gitattributes` (`/README.md merge=ours`, the front page only) and a merge driver, recorded in `BRANDING.md`.
 
 ## Tasks
 
@@ -69,8 +69,9 @@ Words used here:
    - It builds the root `Dockerfile` and pushes it as `latest`. That image holds the `enterprise/` code, installs its package, and serves LiteLLM's admin screens. CLAUDE.md rule 1 says never to ship anything under `enterprise/`.
    - **Recommended, taken under the standing rule:** build `gateway/comptech/Dockerfile` instead. It must use the gateway's own ignore list, because buildah reads `.dockerignore` from the context, not `Dockerfile.dockerignore`. So the pipeline copies it into place first, and a check fails the build if `enterprise/` is in the context.
    - It must be run once on the cluster by the owner to confirm. It cannot be run from this server.
-   - **Built (15 December 2026):** a `prepare` task puts the ignore list in place and checks the Dockerfile's `COPY` lines; a `check-and-tag` task reads the pushed image back, lists every layer, and stops before the short and `latest` tags if any path holds an `enterprise` or `litellm_enterprise` folder. Both checks were tried here against the real image (passes) and a planted `enterprise/` layer (stops). The cluster's own tasks (`git-clone`, `buildah`) and the `ubi9` images were not run from here. **The owner must run the pipeline once on the cluster** and check that all four tasks pass. Images pushed as `latest` before this change hold the `enterprise/` code.
-3. Errors and streams (the table, the frame allow-list, `error_kind`, `model_server_status`).
+   - **Built (15 December 2026):** a `prepare` task puts the ignore list in place and checks the Dockerfile's `COPY` and `ADD` lines; a `check-and-tag` task reads the pushed image back, lists every layer with `deploy/pipelines/check_layers.py`, and stops before tagging if a layer cannot be read, if any path holds an `enterprise` or `litellm_enterprise` folder, or if the gateway's own files are not found. Its tags all begin `gateway-` (see below). The checks were tried here against the real image (passes) and against a planted `enterprise/` layer, an unreadable layer, a zstd layer and an empty image (each stops). The cluster's own tasks (`git-clone`, `buildah`) and the `ubi9` images were not run from here. **The owner must run the pipeline once on the cluster** and check that all four tasks pass.
+   - **What this does not cover (found by Fable's review of the build, finding 1):** this is the older, build-only pipeline. The CD pipeline (`deploy/cd/`, which Argo CD uses to deploy `llm-gateway`) and the DevSecOps pipeline (`deploy/devsecops/`) still build LiteLLM's full image from the root `Dockerfile`, with the `enterprise/` code and the admin screens, into the same Quay repository; the CD pipeline writes the plain `latest` tag. Changing them changes a live deployment, so they are **not changed: that waits for the owner's decision.** Images any pipeline built from the root `Dockerfile` hold the `enterprise/` code.
+3. Errors and streams (the table, the frame allow-list, `error_kind`, `model_server_status`, built as `engine_status`).
 4. Settings (the environment copy, the guard, `COMPTECH_GW_MASTER_KEY`, the after-start-up check, the operator's settings kept inside the image).
 5. Logs (the four layers) and our own sentences.
 6. Records (`engine_*`, `record_version: 2`), `datamesh-integration.md`, `gateway/comptech/README.md` and the step plans' mentions of the old field names.
@@ -158,4 +159,35 @@ Every search looks for "litellm" and "berri", in any case. A search is trusted o
   6. The pages: a repository test.
   7. The licence notice: an image test compares `/app/LICENSE` and `/app/NOTICE` byte for byte.
   8. Errors keep their meaning: unit tests of every row; image tests of the records' `error_kind` and `engine_status`.
-- **Not done here:** the cluster pipeline has not run on the cluster (task 2); the owner runs it once. The Fable review of the build is next.
+- **Not done here:** the cluster pipeline has not run on the cluster (task 2); the owner runs it once. The CD and DevSecOps pipelines wait for the owner's decision (task 2).
+- **"The gateway never ships enterprise code" was not true of the repository as a whole,** and was written so in four places before Fable's review of the build. Corrected: the claim is now about the gateway's own image, and the other two pipelines are named where it is made (`README.md`, `BRANDING.md`, `deploy/README.md`, `deploy/pipelines/README.md`).
+
+## Fable review of the build at `xhigh` (15 December 2026) and what was changed
+
+The review found no weakening of sign-in, limits, model rules, write-ahead records, offline settings or the connection check, and no leak through the error table or the frame allow-list in the cases it tried.
+
+| # | Finding | Change |
+|---|---|---|
+| 1 | Two other cluster pipelines (`deploy/cd/`, `deploy/devsecops/`) still build and ship LiteLLM's full image with `enterprise/`, and the CD one writes `latest` in the same Quay repository; four documents said the gateway never ships it. | Not changed: they serve a live deployment, so it is the owner's decision (asked). The four claims corrected. The build-only pipeline's tags now all begin `gateway-` (`gateway-<commit>`, `gateway-<sha10>`, `gateway-latest`), so `latest` no longer switches between two products. |
+| 2 | The pipeline's layer check failed open (an unreadable layer listed as empty) and had no positive check; the copy check missed `ADD` and lower case. | `check_layers.py`: layers from `manifest.json`, an unreadable or zstd layer stops the run, the gateway's own files must be found. The copy check refuses `ADD`, any letter case, and lines continued onto the next. Tried on the real image and on four bad ones; unit tests. |
+| 3a | No positive check on completion, streamed completion and embedding answers; the engine's `text_completion.chunk` would have been cut. | Each answer's content is checked; streamed answers must carry their whole text and end with `[DONE]`; `text_completion.chunk` passes. |
+| 3b | The too-long row was tested only on a hand-written string. | The stub gives vLLM's own too-long answer, word for word as vLLM 0.35.0 gave it here; the image test and the GPU test require `context_length_exceeded` for a prompt too long for the model. The GPU run showed that asking for more answer tokens than the model allows (`max_tokens=40000`) is worded by vLLM as a wrong field value ("cannot be greater than max_model_len"), so it rightly gets the general 400 row (`invalid_request`); the earlier GPU test, which checked only the status, had hidden that. Both cases are now tested. |
+| 3c | Records were matched by row on a shared stack; `engine_status` only had to be a number. | Each call's own record is found by its call number; exact `status`, `engine_status` and `error_kind`. |
+| 3d | No unit test of the filter's wiring to the limiter and the ledger. | Unit tests: the limiter and the ledger get the engine's status, the caller's status and the row. |
+| 3e | Clean-up passed on an empty log; the `LITELLM_` exception applied to every line. | An empty gateway log fails clean-up; the exceptions are only the two stated ones. |
+| 4 | The last line of defence rewrote the gateway's own security lines (`license.litellm.ai` became `license.[engine].ai`) and late refusals. | Refusals print on the real error stream, unchanged; lines with the gateway's own prefixes pass unchanged. Tests. |
+| 5 | No cap on a rejoined frame, and the work grew with the square of its size (9 MB took 13 s). | A frame or a run past 1 MB ends the stream with our error frame; each byte is searched once; the buffer grows in place. Now 9 MB of frames takes 0.4 s; a test counts the bytes searched. |
+| 6 | The error row could be chosen by caller text echoed anywhere in the body. | The row is read only from the start of the error's own message (`error.message`, or the frame's text). Test with echoed text. |
+| 7 | `guard.enforce()` silently skipped the outside check if `apply()` had not run. | That is now a refusal; a repository test pins `apply()` before the first engine import. |
+| 8 | An unknown callback was named by its class only. | Its full module path (the refusal prints unchanged). |
+| 9 | A start-up crash lost its traceback; thread errors and ignored errors were not covered; the engine's module loggers did not hide details. | The traceback is kept with the engine's name reworded as "engine"; threads and ignored errors print their type only (they can happen during calls); every engine logger gets `HideDetails`. |
+| 10 | `README.md merge=ours` matched every `README.md`. | `/README.md merge=ours`; checked with `git check-attr` in a test. |
+| 11 | `NOTICE` spoke of `enterprise/` content the image does not hold. | One sentence added: the gateway's image holds none of it. |
+| 12 | Documents: the record list, the settings list, the stop time. | README lists `error_kind`, `engine_status` and what `status` means; `CONFIG_FILE_PATH` added to the operator's settings; the stop grace period is 60 seconds everywhere (the Dockerfile and the stack file said 40). |
+
+**Decided while fixing (taken under the owner's standing rule):**
+
+1. **The CD and DevSecOps pipelines are left as they are** until the owner decides: changing them changes the live `llm-gateway` deployment. Only the documents' claims were corrected, and the build-only pipeline's tags were moved to `gateway-...`.
+2. **The stop grace period is 60 seconds,** the larger of the two values found: 20 seconds for calls, 10 for writing what waits, and room to spare.
+3. **Errors in other threads, and errors Python ignores, print their type only,** never their text or traceback: unlike a start-up crash, they can happen while a call is served, so their text could hold a prompt.
+4. **A frame longer than 1 MB ends the stream** with the general row (`model_server_error`): a chunk is a few hundred bytes, so only a broken engine or model server would send one.

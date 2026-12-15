@@ -150,15 +150,29 @@ def run_once(
         docker("rm", "-f", cid or name, check=False)
 
 
-# The engine's name, and its maker's (plan-no-litellm-name.md, point 3). A refusal may name a setting an operator
-# gave (LITELLM_..., in capitals) so it can be removed: that is the one stated exception.
+# The engine's name, and its maker's (plan-no-litellm-name.md, point 3). Two stated exceptions, and no other:
+# - in a refusal to start ("Comptech AI Gateway will not start:" and its "- " lines), a setting an operator gave
+#   (LITELLM_..., in capitals) may be named, so it can be removed;
+# - the gateway's connection-check lines ("comptech-egress: ...") show a refused name or address exactly.
 _ENGINE_NAME = re.compile(r"litellm|berri|\[engine\]", re.IGNORECASE)
 _OPERATOR_SETTING = re.compile(r"LITELLM_[A-Z_]+")
+REFUSAL_HEADER = "Comptech AI Gateway will not start:"
 
 
 def engine_name_lines(text: str) -> list[str]:
     """Lines of a gateway's log that show the engine's name, or that the last line of defence had to change."""
-    return [line for line in text.splitlines() if _ENGINE_NAME.search(_OPERATOR_SETTING.sub("", line))]
+    shown, in_refusal = [], False
+    for line in text.splitlines():
+        if line.startswith(REFUSAL_HEADER):
+            in_refusal = True
+        elif not (in_refusal and line.startswith("- ")):
+            in_refusal = False
+        if line.startswith("comptech-egress:"):
+            continue
+        searched = _OPERATOR_SETTING.sub("", line) if in_refusal else line
+        if _ENGINE_NAME.search(searched):
+            shown.append(line)
+    return shown
 
 
 class Stack:
@@ -321,7 +335,10 @@ class Stack:
         starts a gateway checks this (plan-no-litellm-name.md, point 3)."""
         failures = []
         if self.gateway:
-            shown = engine_name_lines(self.logs())
+            log = self.logs()
+            shown = engine_name_lines(log)
+            if not log.strip():
+                failures.append("the gateway's log is empty, so the search for the engine's name proves nothing")
             if shown:
                 failures.append("the gateway's log shows the engine's name: " + " | ".join(shown[:5]))
         for name in reversed(self.containers):  # exact names, never a filter
@@ -755,7 +772,10 @@ class ComposeStack:
     def close(self) -> None:
         failures = []
         if self.started:
-            shown = engine_name_lines(self.logs())
+            log = self.logs()
+            shown = engine_name_lines(log)
+            if not log.strip():
+                failures.append("the gateway's log is empty, so the search for the engine's name proves nothing")
             if shown:
                 failures.append("the gateway's log shows the engine's name: " + " | ".join(shown[:5]))
         result = docker("rm", "-f", self.caller, check=False)

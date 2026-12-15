@@ -99,6 +99,16 @@ def make_lock(repo: str, revision: str, licence: str, *, licence_without_file: b
                 sha256, size = lfs.get("oid"), lfs.get("size", item.get("size"))
                 if not (isinstance(sha256, str) and fw.SHA256.fullmatch(sha256) and isinstance(size, int)):
                     raise fw.Stop(f"Hugging Face's record of {item['path']} has no usable fingerprint.")
+                if not item["path"].endswith(".safetensors"):
+                    # A large settings or tokenizer file (Qwen's tokenizer.json is 12.8 MB) is still read
+                    # here, so that what it says is checked before the lock is written. Only the weights
+                    # themselves are taken on the record's word.
+                    url = fw.resolve_url(source, repo, revision, item["path"])
+                    with fw.open_url(url, revision, **open_kwargs) as response:
+                        data = response.read(size + 1)
+                    if len(data) != size or hashlib.sha256(data).hexdigest() != sha256:
+                        raise fw.Stop(f"{item['path']} does not match its fingerprint in Hugging Face's record.")
+                    (folder / item["path"]).write_bytes(data)
             else:
                 url = fw.resolve_url(source, repo, revision, item["path"])
                 with fw.open_url(url, revision, **open_kwargs) as response:

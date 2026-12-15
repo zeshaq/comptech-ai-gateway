@@ -56,6 +56,19 @@ This server has NVIDIA's driver (580), but not the container toolkit. Docker (29
 
 **Recommended: A.** Who runs the install: the owner, or this session with the owner's "yes" (it needs `sudo`).
 
+### The owner's word (15 December 2026)
+
+The owner answered: "qweb and yes to everything". Read as:
+
+- **Decision 1: A, `Qwen/Qwen3.5-4B`** (the recommended one; "qweb" is taken to be "Qwen"). The download, in the owner's word, is:
+  - source: `https://huggingface.co/Qwen/Qwen3.5-4B`, revision `851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a`;
+  - size: 12 files, 9,342,828,238 bytes;
+  - licence: Apache 2.0, in the download's `LICENSE` file. Its one line outside the standard text is "Copyright 2026 Alibaba Cloud";
+  - the lock file `model-server/weights.lock`, SHA-256 `567dfbc626c11ee27bb3849fdb7541725a06ab023e6335739c69e9f13e37bfec`.
+- **The chat template was read** (15 December 2026) before the download. `chat_template.jinja` and the copy in `tokenizer_config.json` are the same text. It only formats the messages: it runs no code and fetches nothing. With `enable_thinking: false` it writes an empty thinking block, so the model answers straight away.
+- **Decision 2: A**, NVIDIA's container toolkit, installed by this session with `sudo` and the checked step.
+- **Found while writing the lock file:** `make_lock.py` took every large file on the record's word, so it could not read Qwen's 12.8 MB `tokenizer.json` to check what it says. Now only the weights (`.safetensors`) are taken on the record's word; every other file is downloaded, checked against its fingerprint and read. Three tests were added.
+
 ## Decisions taken on the owner's behalf (the standing rule, recorded here)
 
 1. **vLLM 0.35.0**, the latest release (9 December 2026), pinned by its exact image fingerprint, `vllm/vllm-openai@sha256:2bc6605febd23ee04e059289f098f85346c403fb43c674df16279ed1aeb7d9ff` (the x86_64 image, 10 GB). It needs CUDA 13.2, which driver 580 supports. vLLM is Apache 2.0. The image also holds NVIDIA's CUDA libraries, under NVIDIA's own licence; `feature-licences.md` notes this for the lawyer. No LiteLLM feature beyond the existing `hosted_vllm` provider is used.

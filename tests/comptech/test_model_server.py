@@ -156,6 +156,35 @@ def test_make_lock_without_a_licence_file_only_on_purpose():
     assert lock["licence_file"] is None and lock["licence_without_file"] is True and fw.lock_problems(lock) == []
 
 
+def large_tokenizer_hub(tokenizer: bytes) -> FakeHub:
+    return FakeHub(model_files(**{"tokenizer.json": tokenizer}), large={"model.safetensors", "tokenizer.json"})
+
+
+def test_make_lock_reads_a_large_settings_file():
+    """Large files other than weights (Qwen's tokenizer.json is 12.8 MB) are read and checked too."""
+    tokenizer = json.dumps({"model": {"type": "BPE"}}).encode()
+    with large_tokenizer_hub(tokenizer) as h:
+        lock = make(h)
+        assert any("/cdn/tokenizer.json" in r for r in h.requests)
+        assert not any("/cdn/model.safetensors" in r for r in h.requests)
+    entry = {f["name"]: f for f in lock["files"]}
+    assert entry["tokenizer.json"]["sha256"] == hashlib.sha256(tokenizer).hexdigest()
+
+
+def test_make_lock_checks_what_a_large_settings_file_says():
+    tokenizer = json.dumps({"auto_map": {"AutoTokenizer": "other/repo--tok.Tok"}}).encode()
+    with large_tokenizer_hub(tokenizer) as h, pytest.raises(fw.Stop, match="auto_map"):
+        make(h)
+
+
+def test_make_lock_checks_a_large_settings_file_against_its_fingerprint():
+    tokenizer = json.dumps({"model": {"type": "BPE"}}).encode()
+    with large_tokenizer_hub(tokenizer) as h:
+        h.served["tokenizer.json"] = tokenizer.replace(b"BPE", b"XYZ")
+        with pytest.raises(fw.Stop, match="does not match its fingerprint"):
+            make(h)
+
+
 # ----- the lock file's form -----
 @pytest.fixture
 def lock(hub):

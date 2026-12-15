@@ -69,6 +69,19 @@ The owner answered: "qweb and yes to everything". Read as:
 - **Decision 2: A**, NVIDIA's container toolkit, installed by this session with `sudo` and the checked step.
 - **Found while writing the lock file:** `make_lock.py` took every large file on the record's word, so it could not read Qwen's 12.8 MB `tokenizer.json` to check what it says. Now only the weights (`.safetensors`) are taken on the record's word; every other file is downloaded, checked against its fingerprint and read. Three tests were added.
 
+### The toolkit install (15 December 2026, 08:09 server time)
+
+- **What was installed:** NVIDIA's package source now offers **1.20.3**, a patch release after the 1.20.2 named above, so 1.20.3 was installed. Four packages were added and nothing was upgraded: `libnvidia-container1`, `libnvidia-container-tools`, `nvidia-container-toolkit-base` and `nvidia-container-toolkit`.
+- **The install scripts were read first.** They write the toolkit's own settings file (`/etc/nvidia-container-runtime/config.toml`), reload udev's and systemd's rules, and start NVIDIA's service that writes the CDI file. They do not touch Docker's settings and do not restart Docker.
+- **The CDI file** is `/var/run/cdi/nvidia.yaml`, written by that service (`nvidia-cdi-refresh.service`). Nothing was written to `/etc/cdi`. `/var/run` is emptied at each boot, and the service writes the file again at each boot.
+- **The checked step passed.**
+  - `docker info` lists `nvidia.com/gpu=all`.
+  - Docker's and containerd's process numbers and start times are unchanged, so neither restarted.
+  - All 109 running containers kept their start times, except one `datamesh-` container that was already restarting under its own restart policy before the install.
+- **Two things to know:**
+  - The package adds a boot-time rule: Docker and containerd start after the CDI service, which waits at most 90 seconds for the GPU. It changes nothing while the server runs.
+  - The part that remakes the CDI file after a driver update (`nvidia-cdi-refresh.path`) could not start ("Too many open files": the server's limit on file watchers is used up). So after a driver update without a reboot, run `sudo systemctl start nvidia-cdi-refresh.service` once. A reboot does it anyway. The limit was not raised: that is a change to the host beyond the owner's "yes".
+
 ## Decisions taken on the owner's behalf (the standing rule, recorded here)
 
 1. **vLLM 0.35.0**, the latest release (9 December 2026), pinned by its exact image fingerprint, `vllm/vllm-openai@sha256:2bc6605febd23ee04e059289f098f85346c403fb43c674df16279ed1aeb7d9ff` (the x86_64 image, 10 GB). It needs CUDA 13.2, which driver 580 supports. vLLM is Apache 2.0. The image also holds NVIDIA's CUDA libraries, under NVIDIA's own licence; `feature-licences.md` notes this for the lawyer. No LiteLLM feature beyond the existing `hosted_vllm` provider is used.

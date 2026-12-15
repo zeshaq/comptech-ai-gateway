@@ -1,6 +1,6 @@
 # Plan: no visible "LiteLLM" in the Comptech AI Gateway
 
-Written on 15 December 2026, at the owner's request: "I want to remove all visible reference to litellm". Revised the same day after a Fable review at `xhigh` (table at the end). Status: **plan**. It is built after step 6's last fixes land, so the two pieces of work do not edit the same files at once. Task 1 is a licence fix that is needed whatever else is decided.
+Written on 15 December 2026, at the owner's request: "I want to remove all visible reference to litellm". Revised the same day after a Fable review at `xhigh` (table at the end). Status: **built and tested** (15 December 2026; results at the end), waiting for a Fable review of the build at `xhigh`. Task 1 is a licence fix that was needed whatever else was decided.
 
 Words used here:
 
@@ -144,3 +144,18 @@ Every search looks for "litellm" and "berri", in any case. A search is trusted o
 8. **The engine's own start-up line** ("LiteLLM: Proxy initialized with Config, Set models: ...", printed in colour) is reworded to "engine: settings loaded; models: ...", keeping its colour.
 9. **`datamesh-integration.md`:** its line about the master key no longer names LiteLLM. Its two engineering checks (whether LiteLLM's built-in sign-in is gated; the licence of LiteLLM's masking) keep the name: they are about LiteLLM's code.
 10. **The cluster pipeline** (task 2) checks the image's layers after the push under the full commit tag, and stops before the short and `latest` tags. A failed check leaves that image under its commit tag only.
+
+## Results (15 December 2026)
+
+- **Commits:** `f0ee5e18d1` (task 1, the licence notice in the image), `cdbb5d8254` (task 2, the cluster pipeline), `59136a284a` (tasks 3 to 7).
+- **Tests:** the whole suite against the image built from `59136a284a` (tagged `comptech-gw:59136a284a`), GPU tests included: 1,212 passed, 1 skipped (the test that needs `uv`, skipped as before), in 19 minutes. No test container or network was left.
+- **Every "done when" point has its test,** with a positive check before each search:
+  1. Answers: every route, good and bad calls, and nine ways for the model server to fail (`test_no_engine_name_image.py`). Each failure gives a row of the table, and nothing holds the name or the model server's address.
+  2. The model server: the stub keeps every call's path, headers and body. Chat and embeddings carry `comptech-ai-gateway/1`; completions carry the OpenAI client's own agent (decision 4 above). Nothing holds the name.
+  3. Logs: every image test's gateway log is searched at clean-up (decision 6), and a refused start names only the operator's setting.
+  4. Records: no field, event or value holds the name; start notes say `record_version: 2`.
+  5. `docker inspect` and `docker history` of the image hold neither name. An engine setting given from outside stops the gateway, even with the right value.
+  6. The pages: a repository test.
+  7. The licence notice: an image test compares `/app/LICENSE` and `/app/NOTICE` byte for byte.
+  8. Errors keep their meaning: unit tests of every row; image tests of the records' `error_kind` and `engine_status`.
+- **Not done here:** the cluster pipeline has not run on the cluster (task 2); the owner runs it once. The Fable review of the build is next.

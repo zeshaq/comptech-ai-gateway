@@ -1,4 +1,7 @@
-# Comptech AI Gateway image build: git-clone -> buildah (root Dockerfile) -> Quay.
+# Comptech AI Gateway image build: git-clone -> check and prepare -> buildah (the gateway's own
+# data-plane image, gateway/comptech/Dockerfile) -> check the image -> tag -> Quay.
+# It never builds the Dockerfile at the top of the repository: that is LiteLLM's full image, which holds the enterprise/
+# code under BerriAI's commercial licence and LiteLLM's admin screens (CLAUDE.md, rule 1).
 # Secrets (not in git): github-deploy-key (ssh-directory workspace) and quay-push
 # (dockerconfigjson, linked to SA "pipeline"). See README.md here.
 apiVersion: tekton.dev/v1
@@ -33,8 +36,34 @@ spec:
       workspaces:
         - {name: output, workspace: source}
         - {name: ssh-directory, workspace: ssh-creds}
-    - name: build-push
+    - name: prepare
+      # The gateway's Dockerfile has its own list of what may enter the build (Dockerfile.dockerignore);
+      # buildah reads only .dockerignore at the top of the build folder, so it is put in place here.
+      # The step then stops the run unless that list starts by letting nothing in, and unless the
+      # Dockerfile copies only the folders and files it should.
       runAfter: [clone]
+      workspaces:
+        - {name: source, workspace: source}
+      taskSpec:
+        workspaces: [{name: source}]
+        steps:
+          - name: ignore-list-and-checks
+            image: registry.access.redhat.com/ubi9/ubi-minimal:latest
+            computeResources:
+              requests: {cpu: 100m, memory: 64Mi}
+            workingDir: $(workspaces.source.path)
+            script: |
+              set -eu
+              cp gateway/comptech/Dockerfile.dockerignore .dockerignore
+              first=$(grep -v '^#' .dockerignore | grep -v '^$' | head -1)
+              [ "$first" = "*" ] || { echo "the ignore list must start with '*'"; exit 1; }
+              if grep -v '^#' .dockerignore | grep -q '^!enterprise'; then echo "the ignore list lets enterprise/ in"; exit 1; fi
+              bad=$(grep -E '^COPY ' gateway/comptech/Dockerfile | grep -v -- '--from=' \
+                    | grep -v -E '^COPY (gateway/comptech/[a-z-]+\.txt /tmp/|litellm /app/litellm$|gateway /app/gateway$|LICENSE NOTICE /app/$)' || true)
+              [ -z "$bad" ] || { echo "unexpected COPY lines: $bad"; exit 1; }
+              echo "ignore list in place; the Dockerfile copies only gateway/, litellm/, LICENSE and NOTICE"
+    - name: build-push
+      runAfter: [prepare]
       taskRef:
         resolver: cluster
         params:
@@ -44,14 +73,16 @@ spec:
       params:
         - name: IMAGE
           value: $(params.image):$(tasks.clone.results.COMMIT)
-        - {name: DOCKERFILE, value: ./Dockerfile}
+        - {name: DOCKERFILE, value: ./gateway/comptech/Dockerfile}
         - {name: CONTEXT, value: .}
         - name: BUILD_EXTRA_ARGS
           value: "--jobs=1"
       workspaces:
         - {name: source, workspace: source}
         - {name: dockerconfig, workspace: dockerconfig}
-    - name: tag-short-and-latest
+    - name: check-and-tag
+      # The image is read back from Quay and every layer is listed. If any path holds an enterprise
+      # folder, the run stops before the short and "latest" tags are written.
       runAfter: [build-push]
       params:
         - {name: image, value: $(params.image)}
@@ -62,7 +93,35 @@ spec:
       taskSpec:
         params: [{name: image}, {name: commit}, {name: digest}]
         workspaces: [{name: dockerconfig}]
+        volumes:
+          - {name: layers, emptyDir: {}}
         steps:
+          - name: fetch-layers
+            image: registry.redhat.io/rhel9/skopeo:latest
+            computeResources:
+              requests: {cpu: 100m, memory: 128Mi}
+            volumeMounts:
+              - {name: layers, mountPath: /layers}
+            script: |
+              set -e
+              skopeo copy --authfile $(workspaces.dockerconfig.path)/.dockerconfigjson \
+                "docker://$(params.image)@$(params.digest)" dir:/layers/image
+          - name: no-enterprise-code
+            image: registry.access.redhat.com/ubi9/ubi:latest
+            computeResources:
+              requests: {cpu: 100m, memory: 128Mi}
+            volumeMounts:
+              - {name: layers, mountPath: /layers}
+            script: |
+              set -eu
+              found=0
+              for f in /layers/image/*; do
+                case "$(basename "$f")" in manifest.json|version|*.signature) continue;; esac
+                if tar -tzf "$f" >/dev/null 2>&1; then list=$(tar -tzf "$f"); else list=$(tar -tf "$f" 2>/dev/null || true); fi
+                if printf '%s\n' "$list" | grep -E '(^|/)(enterprise|litellm_enterprise)(/|$)'; then found=1; fi
+              done
+              [ "$found" = 0 ] || { echo "the image holds enterprise code; not tagged"; exit 1; }
+              echo "no enterprise folder in any layer"
           - name: skopeo-tag
             image: registry.redhat.io/rhel9/skopeo:latest
             computeResources:

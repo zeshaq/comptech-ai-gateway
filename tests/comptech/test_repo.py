@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 COMPTECH = ROOT / "gateway" / "comptech"
@@ -115,3 +116,19 @@ def test_main_narrows_the_connection_check_after_the_checks():
     logged = main.index("print(egress.summary(), file=_sys.stderr, flush=True)")
     assert checked < forwarding < stop < narrowed < proved < stopped < logged < main.index("SIGNIN: Final = SignIn(")
     assert main.index("SIGNIN: Final = SignIn(") < main.index("app: Final = RequestFilter(")
+
+
+def test_pipeline_builds_the_gateway_image_only():
+    """The owner's cluster pipeline builds the data-plane image, never LiteLLM's full root image
+    (which holds enterprise/ and the admin screens), and checks for enterprise code before tagging."""
+    text = (ROOT / "deploy" / "pipelines" / "10-pipeline.yaml").read_text()
+    pipeline = yaml.safe_load(text)
+    tasks = {t["name"]: t for t in pipeline["spec"]["tasks"]}
+    build = {p["name"]: p["value"] for p in tasks["build-push"]["params"]}
+    assert build["DOCKERFILE"] == "./gateway/comptech/Dockerfile" and build["CONTEXT"] == "."
+    assert tasks["build-push"]["runAfter"] == ["prepare"]
+    assert "cp gateway/comptech/Dockerfile.dockerignore .dockerignore" in tasks["prepare"]["taskSpec"]["steps"][0]["script"]
+    steps = [s["name"] for s in tasks["check-and-tag"]["taskSpec"]["steps"]]
+    assert steps == ["fetch-layers", "no-enterprise-code", "skopeo-tag"]  # the check comes before any tag
+    assert "./Dockerfile" not in text.replace("./gateway/comptech/Dockerfile", "")
+

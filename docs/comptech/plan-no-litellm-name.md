@@ -25,7 +25,7 @@ The owner's standing rule is to take the recommended answer, so the scope below 
 **Kept, and why:**
 
 - **The licence notice.** LiteLLM's MIT licence requires its copyright notice ("Copyright (c) 2023 Berri AI") to stay with every copy of the software. `LICENSE` stays in the repository and in the image, and the image's notice file names LiteLLM as the source. Removing it would break the licence. The lawyer reads this too.
-- **The package's own name inside the code.** The code says `import litellm` in thousands of places, upstream's and ours. Renaming it would make every upstream merge a large conflict, and upstream's security fixes would arrive late or not at all. Only someone who opens the image's files sees the name (as `/app/litellm`). **This is the one place where the owner may want to decide differently.** A rename is possible, but it costs every future upstream merge.
+- **The package's own name inside the code.** The code says `import litellm` in thousands of places, upstream's and ours. Renaming it would make every upstream merge a large conflict, and upstream's security fixes would arrive late or not at all. Only someone who opens the image's files sees the name (as `/app/litellm`). **The owner decided (15 December 2026): not renamed** ("answer is no"), so that upstream merges, and their security fixes, stay easy.
 - **The engineering records.** These name LiteLLM because their job is to record what was checked in LiteLLM's code, for the lawyer and for reviews: `BRANDING.md`, `docs/comptech/feature-licences.md`, the step plans and `CLAUDE.md`. `CLAUDE.md` is DataMesh's brief and is not edited here.
 - **Upstream's own folders** (`docs/`, `litellm/`, `ui/` and the rest) are LiteLLM's documentation and code as merged. They are not part of the image's pages, since the image serves no documentation.
 
@@ -76,5 +76,5 @@ Image tests search what they collect for "litellm" in any case. Each search is s
 
 ## Not in this piece of work
 
-- Renaming the Python package (the owner's decision, see above).
+- Renaming the Python package (the owner decided against it, see above).
 - Upstream's own documentation and code folders.

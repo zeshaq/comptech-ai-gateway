@@ -108,7 +108,16 @@ def test_clean_litellm_passes(monkeypatch):
 def test_unknown_callback_objects_refused():
     problems = checks.after_start_up_problems(proxy(), ENV, MODELS, litellm_stub(success_callback=[FakeHook()]))
     # Named by its full module path, which an operator needs to find it (not only "FakeHook").
-    assert f"Callbacks beyond the clean start-up set are present: {__name__}.FakeHook." in problems
+    assert (f"Callbacks beyond the clean start-up set are present: {__name__}.FakeHook "
+            '("engine." is the engine\'s package).') in problems
+
+
+def test_an_engine_callback_is_named_by_its_path_with_the_engine_worded():
+    """Fable's verification review, finding 7: the path stays findable, the engine's name does not show."""
+    EngineHook = type("SomeLogger", (), {"__module__": "litellm.integrations.some_logger"})
+    problems = checks.after_start_up_problems(proxy(), ENV, MODELS, litellm_stub(success_callback=[EngineHook()]))
+    line = next(p for p in problems if p.startswith("Callbacks beyond"))
+    assert "engine.integrations.some_logger.SomeLogger" in line and "litellm" not in line.lower()
 
 
 def test_callback_methods_are_named_precisely():

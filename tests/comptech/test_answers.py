@@ -196,14 +196,95 @@ def test_the_row_is_read_from_error_message_and_from_a_stream_frame():
     assert guard.error_kind == "model_server_timeout"
 
 
-def test_a_frame_longer_than_the_limit_ends_the_stream():
-    big = b"data: " + b"x" * (answers.MAX_FRAME + 10)
+def sized_chunk(size: int) -> bytes:
+    """A valid chunk in OpenAI's shape whose frame (without its blank line) is exactly size bytes."""
+    empty = b"data: " + json.dumps({"object": "chat.completion.chunk", "choices": [{"delta": {"content": ""}}]}).encode()
+    frame = b"data: " + json.dumps({"object": "chat.completion.chunk",
+                                     "choices": [{"delta": {"content": "x" * (size - len(empty))}}]}).encode()
+    assert len(frame) == size and frame_allowed(frame)
+    return frame
+
+
+def test_a_valid_chunk_just_over_the_limit_ends_the_stream():
+    """The cap, not the allow-list, must stop it: the frame is a valid chunk."""
+    big = sized_chunk(answers.MAX_FRAME + 1)
     guard, sent = run(play([start(200, b"text/event-stream"), body(big + b"\n\n" + chunk("after"))]))
     assert received(sent) == answers.error_frame(ROWS["model_server_error"]) and guard.error_kind == "model_server_error"
-    # Without a frame end, the run is cut as soon as it passes the limit; nothing more is held.
-    pieces = [body(b"data: " + b"y" * (256 * 1024), more=True) for _ in range(6)]
-    guard, sent = run(play([start(200, b"text/event-stream"), *pieces, body(b"", more=False)]))
-    assert received(sent) == answers.error_frame(ROWS["model_server_error"]) and guard._buffer == b""
+
+
+def test_a_valid_chunk_of_exactly_the_limit_passes():
+    exact = sized_chunk(answers.MAX_FRAME) + b"\n\n"
+    guard, sent = run(play([start(200, b"text/event-stream"), body(exact + chunk("after"))]))
+    assert received(sent) == exact + chunk("after") and guard.error_kind is None
+
+
+@pytest.mark.parametrize("split", [b"\n", b"\r\n\r", b"\r"])
+def test_a_frame_of_exactly_the_limit_passes_when_its_blank_line_arrives_split(split):
+    exact = sized_chunk(answers.MAX_FRAME)
+    end = b"\r\n\r\n" if split.startswith(b"\r") else b"\n\n"
+    rest = end[len(split):]
+    guard, sent = run(play([start(200, b"text/event-stream"), body(exact + split, more=True), body(rest + chunk("after"))]))
+    assert guard.error_kind is None
+    assert received(sent) == exact + b"\n\n" + chunk("after")
+
+
+def test_a_run_with_no_frame_end_closes_at_the_piece_that_crosses_the_limit():
+    """Valid-looking data with no frame end: nothing is passed or held past the limit, and the answer closes at
+    the piece that crosses it, not later."""
+    piece = 256 * 1024
+    head = sized_chunk(answers.MAX_FRAME + 2 * piece)  # never ends: no blank line is ever sent
+    pieces = [head[i:i + piece] for i in range(0, len(head), piece)]
+    sent: list[dict] = []
+
+    async def send(message):
+        sent.append(message)
+
+    async def go():
+        guard = AnswerGuard(send)
+        await guard(start(200, b"text/event-stream"))
+        for number, data in enumerate(pieces, 1):
+            await guard(body(data, more=True))
+            if sum(len(p) for p in pieces[:number]) <= answers.MAX_FRAME:
+                assert sent[-1]["more_body"] is True and sent[-1]["body"] == b"", number
+            else:
+                assert sent[-1]["more_body"] is False, number  # closed by this piece
+                assert sent[-1]["body"] == answers.error_frame(ROWS["model_server_error"])
+                return guard, number
+        raise AssertionError("the run was never cut")
+
+    guard, number = run(go())
+    assert number == answers.MAX_FRAME // piece + 1 and guard._buffer == b"" and guard.error_kind == "model_server_error"
+
+
+def test_the_last_frame_may_end_in_a_single_newline():
+    frames = chunk("a") + b"data: [DONE]\n"
+    guard, sent = run(play([start(200, b"text/event-stream"), body(frames)]))
+    assert guard.error_kind is None and received(sent) == chunk("a") + b"data: [DONE]\n\n"
+
+
+def test_deeply_nested_text_is_an_error_row_not_a_crash():
+    nested = "[" * 100_000 + "]" * 100_000
+    assert row_for(500, nested) is ROWS["model_server_unavailable"]
+    assert frame_allowed(b"data: " + nested.encode()) is False
+    guard, sent = run(play([start(200, b"text/event-stream"), body(b"data: " + nested.encode() + b"\n\n")]))
+    assert guard.error_kind == "model_server_error"
+    shallow = "[" * 20_000 + "]" * 20_000  # under MAX_ERROR_BODY, still too deep for the parser
+    guard, sent = run(play([start(500), body(b'{"error": ' + shallow.encode() + b"}")]))
+    assert guard.error_kind == "model_server_unavailable" and guard.answer_status == 502
+
+
+def test_an_error_body_past_its_limit_is_not_held_and_gets_the_general_row():
+    message = "litellm.ContextWindowExceededError: " + "x" * answers.MAX_ERROR_BODY
+    whole = engine_error(message, 400)
+    pieces = [whole[i:i + 4096] for i in range(0, len(whole), 4096)]
+    guard, sent = run(play([start(400), *[body(p, more=True) for p in pieces], body(b"")]))
+    assert guard.error_kind == "model_server_error" and guard.answer_status == 502
+    assert guard._held == [] and guard._held_bytes <= answers.MAX_ERROR_BODY
+    assert json.loads(received(sent))["error"]["code"] == "model_server_error"
+    # Just under the limit, the class at the start still chooses.
+    small = engine_error("litellm.ContextWindowExceededError: too long", 400)
+    guard, sent = run(play([start(400), body(small)]))
+    assert guard.error_kind == "context_too_long"
 
 
 def test_many_frames_are_read_once():

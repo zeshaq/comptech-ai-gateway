@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from types import SimpleNamespace
 
 from gateway.comptech import guard
+from gateway.comptech.logs import engine_worded
 
 # What a clean start-up holds, seen on 12 December 2026. A change after an upstream
 # merge stops the gateway until someone looks at the new callback and adds it here.
@@ -152,9 +153,12 @@ def after_start_up_problems(
             problems.append("The router must have no fallbacks: a fallback is another model call.")
         unknown = sorted(callback_classes(litellm_module) - ALLOWED_CALLBACK_CLASSES)
         if unknown:
-            # Full module paths: they are what an operator needs to find the cause. A refusal prints on the real
-            # error stream, unchanged (guard.stop), so the engine's name in a path is shown as it is.
-            problems.append(f"Callbacks beyond the clean start-up set are present: {', '.join(unknown)}.")
+            # Full module paths: they are what an operator needs to find the cause. The engine's package is
+            # written "engine" (engine.integrations.x.Y is litellm/integrations/x.py, class Y), so a refusal
+            # names no engine and needs no exception of its own (Fable's verification review, finding 7).
+            shown = ", ".join(engine_worded(name) for name in unknown)
+            problems.append(f"Callbacks beyond the clean start-up set are present: {shown} "
+                            "(\"engine.\" is the engine's package).")
     if getattr(proxy_server, "premium_user", None) is not False:
         problems.append("The engine's paid features are on.")
     if getattr(proxy_server, "user_config_file_path", None) != environ.get("CONFIG_FILE_PATH"):

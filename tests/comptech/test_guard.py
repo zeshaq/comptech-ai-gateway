@@ -670,3 +670,26 @@ def test_guard_sentences_never_name_the_engine():
     assert len(texts) > 60
     for text in texts:
         assert "litellm" not in re.sub(r"LITELLM_[A-Z_]+", "", text).lower(), text
+
+
+# ----- Fable's verification review, finding 2 -----
+def test_enforce_stops_when_the_outside_copy_was_never_kept(monkeypatch, capsys):
+    """In the live process (no arguments), engine_settings.apply() must have kept the environment as it came
+    from outside; without it the outside check would be skipped, so the gateway stops instead."""
+    from gateway.comptech import engine_settings
+
+    monkeypatch.setattr(engine_settings, "_outside", None)
+    with pytest.raises(SystemExit) as stopped:
+        guard.enforce()
+    assert stopped.value.code == 2
+    assert "engine_settings.apply() must run first" in capsys.readouterr().err
+
+
+def test_enforce_judges_the_outside_copy_when_it_was_kept(monkeypatch, capsys):
+    from gateway.comptech import engine_settings
+
+    monkeypatch.setattr(engine_settings, "_outside", {"LITELLM_OFFLINE_MODE": "true"})
+    with pytest.raises(SystemExit):
+        guard.enforce()
+    err = capsys.readouterr().err
+    assert "LITELLM_OFFLINE_MODE" in err and "engine_settings.apply() must run first" not in err

@@ -24,6 +24,8 @@ import uuid
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
+from gateway.comptech.logs import OWN_PREFIXES
+
 SUPPORT = Path(__file__).resolve().parent / "support"
 ISSUER = "https://idp.test.svc/realms/main"  # compared with tokens' iss, never fetched
 STACK_KEY = "stack"  # tests.comptech.tokens.rsa_key name for the stack's issuer
@@ -150,10 +152,12 @@ def run_once(
         docker("rm", "-f", cid or name, check=False)
 
 
-# The engine's name, and its maker's (plan-no-litellm-name.md, point 3). Two stated exceptions, and no other:
+# The engine's name, and its maker's (plan-no-litellm-name.md, point 3). The same two exceptions as logs.py's,
+# and no other:
 # - in a refusal to start ("Comptech AI Gateway will not start:" and its "- " lines), a setting an operator gave
 #   (LITELLM_..., in capitals) may be named, so it can be removed;
-# - the gateway's connection-check lines ("comptech-egress: ...") show a refused name or address exactly.
+# - the gateway's own security lines (logs.OWN_PREFIXES, written by logs.own_line) show a refused name or a
+#   caller's name exactly.
 _ENGINE_NAME = re.compile(r"litellm|berri|\[engine\]", re.IGNORECASE)
 _OPERATOR_SETTING = re.compile(r"LITELLM_[A-Z_]+")
 REFUSAL_HEADER = "Comptech AI Gateway will not start:"
@@ -167,7 +171,7 @@ def engine_name_lines(text: str) -> list[str]:
             in_refusal = True
         elif not (in_refusal and line.startswith("- ")):
             in_refusal = False
-        if line.startswith("comptech-egress:"):
+        if line.startswith(OWN_PREFIXES):
             continue
         searched = _OPERATOR_SETTING.sub("", line) if in_refusal else line
         if _ENGINE_NAME.search(searched):

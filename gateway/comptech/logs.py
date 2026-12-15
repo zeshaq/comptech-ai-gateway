@@ -18,12 +18,15 @@ The engine is the LiteLLM code inside the gateway. Its name is kept out of every
    is counted (``replacements()``). The image tests require that "[engine]" never appears. A few lines the
    engine prints itself are known and reworded cleanly.
 
-Two kinds of line are the gateway's own and pass the last layer unchanged, so that what they report is exact:
+Two kinds of line are the gateway's own and are written straight to the real stream, past the last layer, so
+that what they report is exact. Nothing else is: the wrapper itself trusts no line by its text, so another
+writer cannot get a line through by starting it like one of these.
 
-- **refusals to start** (``guard.stop``) are written to the real error stream, not through the wrapper. They
-  may name a setting the operator gave (``LITELLM_...``) so that it can be removed;
-- **lines with the gateway's own security prefixes** (``OWN_PREFIXES``: the connection check, sign-in, records
-  and events). A refused lookup of a name holding the engine's name, or a caller's name, is shown as it was.
+- **refusals to start** (``guard.stop``). They may name a setting the operator gave (``LITELLM_...``) so that
+  it can be removed;
+- **the gateway's own security lines**, written with ``own_line()``, each starting with one of ``OWN_PREFIXES``:
+  the connection check, sign-in, records, events, and the request filter's refusals. A refused lookup of a name
+  holding the engine's name, or a caller named ``berri-reports``, is shown as it was.
 """
 
 import io
@@ -46,8 +49,10 @@ KNOWN_LINES: Final[tuple[tuple[re.Pattern[str], str], ...]] = (
 )
 
 
-# Lines that are the gateway's own reports, shown exactly (see the module's note).
-OWN_PREFIXES: Final = ("comptech-egress:", "comptech-signin:", "comptech-records:", "comptech-event:")
+# The starts of the gateway's own security lines, which own_line() writes past the last layer (see the
+# module's note). The image tests' search (docker_stack.engine_name_lines) takes the same list.
+OWN_PREFIXES: Final = ("comptech-egress:", "comptech-signin:", "comptech-records:", "comptech-event:",
+                       "comptech-gateway: refused")
 
 
 def _clean_kind(kind: str | None) -> str | None:
@@ -156,9 +161,6 @@ def scrub(text: str) -> str:
         return text
     lines = []
     for line in text.split("\n"):
-        if line.startswith(OWN_PREFIXES):
-            lines.append(line)
-            continue
         for pattern, replacement in KNOWN_LINES:
             if pattern.match(line):
                 line = pattern.sub(replacement, line, count=1)
@@ -212,22 +214,52 @@ def real_stream(stream: TextIO) -> TextIO:
     return stream.inner if isinstance(stream, GuardedStream) else stream  # type: ignore[return-value]
 
 
+def own_line(text: str) -> None:
+    """Write one of the gateway's own security lines to the real error stream, past the last layer, so that a
+    refused name or a caller's name is shown exactly. Only a line that starts with one of OWN_PREFIXES; any other
+    text goes through the wrapper as usual. Never raises: a line that cannot be written must not stop anything."""
+    try:
+        stream = real_stream(sys.stderr) if text.startswith(OWN_PREFIXES) else sys.stderr
+        stream.write(text + "\n")
+        stream.flush()
+    except Exception:
+        pass
+
+
+# The engine's maker as a whole name ("Berri AI", "BerriAI", "berri_ai"), reworded before the single words.
+_MAKER: Final = re.compile(r"berri[\s_-]*ai\b", re.IGNORECASE)
+
+
 def engine_worded(text: str) -> str:
-    """The text with the engine's name, and its maker's, reworded as "engine": for text the gateway expects to
-    hold it (a start-up traceback's file paths), so it is not counted as missed."""
-    return _NAME.sub("engine", text)
+    """The text with the engine's name, and its maker's, reworded: "the engine's maker" for the maker's whole
+    name, "engine" for the rest. For text the gateway expects to hold it (a start-up traceback's file paths,
+    a callback's module path), so it is not counted as missed."""
+    return _NAME.sub("engine", _MAKER.sub("the engine's maker", text))
+
+
+_serving = False
+
+
+def serving_started() -> None:
+    """Called by main.py once the gateway serves calls. From then on, an error nobody caught may come from a
+    call's work, so its text could hold a prompt or a setting's value: only its type is printed."""
+    global _serving
+    _serving = True
 
 
 def _last_resort(kind, value, tb) -> None:
-    """Python's printer of an error nobody caught in the main thread. That happens only at start-up, before any
-    call, so no prompt is in it: the whole traceback is kept, for the operator to fix the cause, with the
-    engine's name reworded in its file paths and lines."""
+    """Python's printer of an error nobody caught in the main thread. Before the gateway serves calls (start-up),
+    no prompt can be in it, so the whole traceback is kept, for the operator to fix the cause, with the engine's
+    name reworded. Once serving has started, only its type (Fable's verification review, finding 8)."""
     import traceback
 
     name = _clean_kind(getattr(kind, "__name__", "Error"))
-    text = engine_worded("".join(traceback.format_exception(kind, value, tb)))
     err = real_stream(sys.stderr)
-    err.write(f"comptech-gateway: stopped by an error nobody caught [{name}]:\n{text}")
+    if _serving:
+        err.write(f"comptech-gateway: stopped by an error nobody caught [{name}]\n")
+    else:
+        text = engine_worded("".join(traceback.format_exception(kind, value, tb)))
+        err.write(f"comptech-gateway: stopped by an error nobody caught [{name}]:\n{text}")
     err.flush()
 
 

@@ -42,13 +42,18 @@ def image(folder: Path, layers) -> Path:
 def test_a_gateway_image_passes(tmp_path):
     folder = image(tmp_path, [(tar_layer(["app/", "app/litellm/proxy/hooks/x.py"]), GZ),
                               (tar_layer(GATEWAY_FILES), GZ),
-                              (tar_layer(["app/enterprise_billing_note.txt"], compress=False),
+                              (tar_layer(["app/litellm/proxy/enterprise_billing/billing_metrics.py",
+                                          "app/litellm/proxy/enterprises_note.txt"], compress=False),
                                "application/vnd.oci.image.layer.v1.tar")])
     assert check_layers.check(folder) == []
 
 
 def test_enterprise_code_stops_it(tmp_path):
-    for path in ("app/enterprise/x.py", "app/litellm/proxy/enterprise", "usr/lib/python3/litellm_enterprise/__init__.py"):
+    for path in ("app/enterprise/x.py", "app/litellm/proxy/enterprise", "usr/lib/python3/litellm_enterprise/__init__.py",
+                 "app/.venv/lib/python3.13/site-packages/litellm_enterprise-0.1.20.dist-info/METADATA",
+                 "tmp/litellm_enterprise-0.1.20-py3-none-any.whl", "opt/litellm-enterprise/x.py",
+                 "app/Enterprise/x.py", "app/ENTERPRISE", "app/my.enterprise.hooks/x.py",
+                 "app/litellm/proxy/enterprise_billing_extra/x.py"):
         folder = tmp_path / path.replace("/", "_")
         folder.mkdir()
         problems = check_layers.check(image(folder, [(tar_layer(GATEWAY_FILES), GZ), (tar_layer([path]), GZ)]))
@@ -93,3 +98,25 @@ def test_main_exit_codes(tmp_path, capsys):
     bad.mkdir()
     assert check_layers.main(["x", str(image(bad, [(tar_layer(["app/enterprise/x"]), GZ)]))]) == 1
     assert "not tagged" in capsys.readouterr().out
+
+
+# ----- Fable's verification review, finding 5 -----
+def test_a_plain_layer_cut_short_stops_it(tmp_path):
+    """A plain tar cut at a member boundary can still be listed without an error; its fingerprint shows it."""
+    whole = tar_layer(GATEWAY_FILES + ("app/enterprise/x.py",), compress=False)
+    cut = whole[:512 * 4]  # the first two members (header and one block each): the enterprise file is cut off
+    folder = image(tmp_path, [(whole, "application/vnd.oci.image.layer.v1.tar")])
+    name = json.loads((folder / "manifest.json").read_text())["layers"][0]["digest"].split(":")[1]
+    (folder / name).write_bytes(cut)
+    assert check_layers.layer_paths(folder / name)  # listing alone does not notice
+    problems = check_layers.check(folder)
+    assert len(problems) == 1 and "fingerprint" in problems[0]
+
+
+def test_a_layer_of_another_size_than_the_manifest_says_stops_it(tmp_path):
+    folder = image(tmp_path, [(tar_layer(GATEWAY_FILES), GZ)])
+    manifest = json.loads((folder / "manifest.json").read_text())
+    manifest["layers"][0]["size"] += 1
+    (folder / "manifest.json").write_text(json.dumps(manifest))
+    problems = check_layers.check(folder)
+    assert len(problems) == 1 and "the manifest says" in problems[0]

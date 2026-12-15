@@ -29,7 +29,7 @@ deep in-app help strings that mention LiteLLM.
 ## CI: OpenShift Pipelines
 
 - `deploy/pipelines/` (namespace, Pipeline `comptech-ai-gateway-build`, PipelineRun template, README): Tekton build of the gateway's data-plane image (`gateway/comptech/Dockerfile`) on `ocp`, pushing to `quay.apps.ocp.comptech-lab.com/zahid/comptech-ai-gateway` under tags that begin `gateway-`.
-- **Not changed, waiting for the owner:** the CD pipeline (`deploy/cd/`, which Argo CD uses to deploy `llm-gateway`) and the DevSecOps pipeline (`deploy/devsecops/`) still build LiteLLM's full image from the `Dockerfile` at the top of the repository. That image holds the `enterprise/` code and LiteLLM's admin screens. Changing them changes a live deployment, so it waits for the owner's decision.
+- **Not changed, waiting for the owner:** the CD pipeline (`deploy/cd/`, which Argo CD uses to deploy `llm-gateway`) and the DevSecOps pipeline (`deploy/devsecops/`) still build LiteLLM's full image: the CD pipeline from the `Dockerfile` at the top of the repository, the DevSecOps pipeline from both `Dockerfile` and `Dockerfile.ubi`. Each of these images copies the `enterprise/` code (`/app/enterprise`) and holds LiteLLM's admin screens. Changing them changes a live deployment, so it waits for the owner's decision.
 
 ## Air-gapped / offline patch set
 

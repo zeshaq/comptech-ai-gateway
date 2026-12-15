@@ -131,12 +131,61 @@ def test_engine_settings_are_set_before_the_engine_is_imported():
     before = main[:applied]
     imported = set(re.findall(r"^from gateway\.comptech import (\w+)", before, re.M))
     assert imported == {"egress", "engine_settings"}, imported
-    for name in imported | {"guard", "logs"}:  # guard and logs come right after apply(), before the engine
-        tree = ast.parse((COMPTECH / f"{name}.py").read_text())
-        for node in ast.walk(tree):
-            modules = ([a.name for a in node.names] if isinstance(node, ast.Import)
-                       else [node.module or ""] if isinstance(node, ast.ImportFrom) else [])
-            assert not any(m == "litellm" or m.startswith(("litellm.", "gateway.main")) for m in modules), (name, modules)
+    # Every gateway module imported before the first engine import, followed through their own imports all the
+    # way down (Fable's verification review, finding 2): none may import the engine, directly or indirectly.
+    early = set(re.findall(r"^from gateway\.comptech import (\w+)", main[:first.start()], re.M))
+    assert {"egress", "engine_settings", "guard", "logs"} <= early, early
+    assert engine_free_closure(early) is True
+
+
+def comptech_imports(name: str) -> tuple[set[str], list[str]]:
+    """The gateway modules a gateway module imports, and any engine modules it imports (anywhere in the file,
+    functions included: the guard's functions run before the engine is imported)."""
+    import ast
+
+    tree = ast.parse((COMPTECH / f"{name}.py").read_text())
+    ours, engine = set(), []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules = [a.name for a in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:  # a relative import, "from . import x" or "from .x import y"
+                base = node.module or ""
+                ours |= {base.split(".")[0]} if base else {a.name for a in node.names}
+                continue
+            modules = [node.module or ""]
+            if node.module == "gateway.comptech":
+                ours |= {a.name for a in node.names}
+        else:
+            continue
+        for m in modules:
+            if m == "litellm" or m.startswith(("litellm.", "gateway.main")) or m == "gateway.main":
+                engine.append(m)
+            elif m.startswith("gateway.comptech."):
+                ours.add(m.split(".")[2])
+    return ours, engine
+
+
+def engine_free_closure(start: set[str]) -> bool:
+    seen, todo = set(), list(start)
+    while todo:
+        name = todo.pop()
+        if name in seen or not (COMPTECH / f"{name}.py").exists():
+            continue
+        seen.add(name)
+        ours, engine = comptech_imports(name)
+        assert not engine, (name, engine)
+        todo.extend(ours - seen)
+    return True
+
+
+def test_the_import_follower_finds_an_engine_import_two_steps_down(tmp_path, monkeypatch):
+    """The follower above, shown able to fail: a module that imports one that imports the engine."""
+    (tmp_path / "a.py").write_text("from gateway.comptech import b\n")
+    (tmp_path / "b.py").write_text("def later():\n    import litellm.proxy\n")
+    monkeypatch.setattr(sys.modules[__name__], "COMPTECH", tmp_path)
+    with pytest.raises(AssertionError, match="litellm.proxy"):
+        engine_free_closure({"a"})
 
 
 def test_pipeline_builds_the_gateway_image_only():
@@ -155,9 +204,13 @@ def test_pipeline_builds_the_gateway_image_only():
     assert "./Dockerfile" not in text.replace("./gateway/comptech/Dockerfile", "")
     # Its tags all begin "gateway-": the plain "latest" is the CD pipeline's (deploy/cd), which still builds the
     # full image until the owner decides.
-    assert build["IMAGE"] == "$(params.image):gateway-$(tasks.clone.results.COMMIT)"
+    # It is pushed as "unchecked-": no gateway- tag names it until the check has passed (Fable's verification
+    # review, finding 4).
+    assert build["IMAGE"] == "$(params.image):unchecked-$(tasks.clone.results.COMMIT)"
+    assert "gateway-" not in build["IMAGE"]
     tag = steps["skopeo-tag"]["script"]
-    assert ':gateway-$SHORT"' in tag and ':gateway-latest"' in tag and ':latest"' not in tag
+    assert ':gateway-$(params.commit)"' in tag and ':gateway-$SHORT"' in tag and ':gateway-latest"' in tag
+    assert ':latest"' not in tag
     # The copy check refuses ADD and copy lines in any letter case (tried in the next test).
     assert "grep -i -E '^[[:space:]]*(copy|add)([[:space:]]|$)'" in tasks["prepare"]["taskSpec"]["steps"][0]["script"]
 

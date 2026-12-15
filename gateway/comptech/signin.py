@@ -21,7 +21,6 @@ import asyncio
 import json
 import re
 import ssl
-import sys
 import time
 import urllib.parse
 from collections.abc import Awaitable, Callable, Mapping
@@ -30,6 +29,8 @@ from typing import Final
 
 import jwt
 from jwt import PyJWK
+
+from gateway.comptech.logs import own_line
 
 ALGORITHMS: Final = frozenset({"RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384"})
 RSA_ALGORITHMS: Final = frozenset(a for a in ALGORITHMS if a[:2] in ("RS", "PS"))
@@ -70,7 +71,7 @@ LOG_PREFIX: Final = "comptech-signin:"
 
 def _log(message: str) -> None:
     try:
-        print(f"{LOG_PREFIX} {message}", file=sys.stderr, flush=True)
+        own_line(f"{LOG_PREFIX} {message}")
     except Exception:
         pass  # a log line that cannot be written must not stop anything
 

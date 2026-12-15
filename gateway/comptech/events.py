@@ -10,11 +10,12 @@ closing event carries that count once the burst has been quiet for 10 seconds.
 """
 
 import json
-import sys
 import time
 from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Final
+
+from gateway.comptech.logs import own_line
 
 FOLD_SECONDS: Final = 10.0
 
@@ -23,7 +24,7 @@ Sink = Callable[[dict], None]
 
 def _log_sink(event: dict) -> None:
     try:
-        print("comptech-event: " + json.dumps(event, sort_keys=True, ensure_ascii=True), file=sys.stderr, flush=True)
+        own_line("comptech-event: " + json.dumps(event, sort_keys=True, ensure_ascii=True))
     except Exception:
         pass  # an event that cannot be written must not stop a call
 

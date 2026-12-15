@@ -48,6 +48,7 @@ from gateway.comptech.allowlist import COMPTECH_EXACT_PATHS
 from gateway.comptech.answers import AnswerGuard
 from gateway.comptech.body_rules import BodyError, check_body
 from gateway.comptech.limits import Limiter, LimitError, estimate
+from gateway.comptech.logs import own_line
 from gateway.comptech.model_rules import ModelRules
 from gateway.comptech.signin import SignIn, SignInError
 from gateway.comptech.signin_hook import RESERVATION_SCOPE_KEY, SCOPE_KEY
@@ -131,7 +132,7 @@ def _clean(text: str, limit: int = 200) -> str:
 def _log_refusal(status: int, reason: str, identity) -> None:
     """One line per refusal: the status, the reason, and who, once known. Never any token text."""
     who = f" caller={_clean(identity.name, 100)}" if identity is not None else ""
-    print(f"comptech-gateway: refused ({status}){who}: {_clean(reason)}", file=sys.stderr, flush=True)
+    own_line(f"comptech-gateway: refused ({status}){who}: {_clean(reason)}")
 
 
 def _header(scope: Scope, name: bytes) -> str | None:

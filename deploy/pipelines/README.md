@@ -11,7 +11,8 @@ BerriAI's commercial licence and LiteLLM's admin screens. CLAUDE.md, rule 1, say
 
 **This is only one of three pipelines.** The CD pipeline (`deploy/cd/`, which Argo CD uses to deploy
 `llm-gateway`) and the DevSecOps pipeline (`deploy/devsecops/`) still build LiteLLM's full image, with the
-`enterprise/` code and admin screens, into the same Quay repository. The CD pipeline writes the plain `latest`
+`enterprise/` code and admin screens, into the same Quay repository: the CD pipeline from `Dockerfile`, the
+DevSecOps pipeline from both `Dockerfile` and `Dockerfile.ubi`. The CD pipeline writes the plain `latest`
 tag, which is why this pipeline's tags begin `gateway-`. Changing those two changes a live deployment, so it waits
 for the owner's decision (`deploy/README.md`).
 
@@ -22,12 +23,14 @@ The run now has four tasks:
    in place as `.dockerignore`, since buildah reads only that name. Stop unless the list starts by letting nothing
    in, and unless the Dockerfile copies only `gateway/`, `litellm/`, `LICENSE` and `NOTICE`: any `ADD` line, and
    any `COPY` line other than the expected ones (in any letter case, or continued onto a next line), stops it.
-3. **build-push:** buildah builds `gateway/comptech/Dockerfile` and pushes it as `gateway-<full commit>`.
+3. **build-push:** buildah builds `gateway/comptech/Dockerfile` and pushes it as `unchecked-<full commit>`. No
+   `gateway-` tag names it yet.
 4. **check-and-tag:** read the image back and list every layer with `check_layers.py`, which fails closed. It
    stops the run if a layer cannot be read in full (including a layer compressed with zstd, which it cannot read),
    if any path holds an `enterprise` or `litellm_enterprise` folder, or if the gateway's own files
-   (`app/gateway/comptech/main.py`, `app/LICENSE`) are not found. Only then are the `gateway-<10 characters>` and
-   `gateway-latest` tags written. (A failed check leaves the image under its `gateway-<full commit>` tag only.)
+   (`app/gateway/comptech/main.py`, `app/LICENSE`) are not found. Only then are the `gateway-<full commit>`,
+   `gateway-<10 characters>` and `gateway-latest` tags written. A failed check leaves the image under its
+   `unchecked-<full commit>` tag only, which nothing deploys; delete it in Quay.
 
 This version has not yet run on the cluster: run it once and check that all four tasks pass.
 

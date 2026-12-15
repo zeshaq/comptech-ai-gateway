@@ -37,6 +37,9 @@ def test_the_search_finds_the_name():
                "- litellm.callbacks.X is present\nafter the refusal: LITELLM_MODE")
     assert engine_name_lines(refusal) == ["- litellm.callbacks.X is present", "after the refusal: LITELLM_MODE"]
     assert engine_name_lines("comptech-egress: refused lookup 'license.litellm.ai'") == []
+    assert engine_name_lines("comptech-gateway: refused (403) caller=a/berri-reports: model rules") == []
+    # Only a line that starts with one of the gateway's own prefixes; the same text later in a line is searched.
+    assert engine_name_lines("x comptech-event: litellm.BadRequestError") == ["x comptech-event: litellm.BadRequestError"]
 
 
 @pytest.fixture(scope="module")

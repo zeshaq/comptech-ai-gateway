@@ -19,7 +19,6 @@ import json
 import os
 import ssl
 import stat
-import sys
 import time
 import uuid
 from collections import deque
@@ -29,6 +28,7 @@ from datetime import datetime, timezone
 from typing import Final
 
 from gateway.comptech import fingerprint as fp
+from gateway.comptech.logs import own_line
 
 GATE_MAX_AGE_SECONDS: Final = 60.0
 GATE_MAX_ENTRIES: Final = 1000
@@ -60,7 +60,7 @@ CALL_KEYS: Final = frozenset(
 
 def _log(message: str) -> None:
     try:
-        print(f"{LOG_PREFIX} {message}", file=sys.stderr, flush=True)
+        own_line(f"{LOG_PREFIX} {message}")
     except Exception:
         pass
 

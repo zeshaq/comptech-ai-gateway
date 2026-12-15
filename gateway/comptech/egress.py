@@ -53,6 +53,8 @@ import threading
 from collections.abc import Iterable
 from typing import Final
 
+from gateway.comptech.logs import own_line
+
 ALLOWED_NETWORKS: Final = tuple(
     ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "fc00::/7", "::1/128")
 )
@@ -166,8 +168,7 @@ def restrict_to(endpoints: Iterable[tuple[str, int]]) -> None:
         try:
             socket.getaddrinfo(name, None, 0, socket.SOCK_STREAM)
         except OSError as error:
-            print(f"{LOG_PREFIX} could not look up {name!r} at start-up ({error}); its first answer will be fixed",
-                  file=sys.stderr, flush=True)
+            own_line(f"{LOG_PREFIX} could not look up {name!r} at start-up ({error}); its first answer will be fixed")
 
 
 def _wrap_lookup() -> None:
@@ -190,7 +191,7 @@ def _wrap_lookup() -> None:
                 _fixed[name] = keys
                 _allowed_endpoints.update((k, p) for k in keys if address_allowed(k) for p in ports)
         if fixed is None:
-            print(f"{LOG_PREFIX} fixed {name!r} at {', '.join(sorted(keys))}", file=sys.stderr, flush=True)
+            own_line(f"{LOG_PREFIX} fixed {name!r} at {', '.join(sorted(keys))}")
         elif not keys <= fixed:
             _refuse("lookup answer", f"{name!r} -> {', '.join(sorted(keys - fixed))}",
                     f"the name was fixed at {', '.join(sorted(fixed))} when the gateway started")
@@ -215,7 +216,7 @@ def self_test() -> str | None:
     try:
         s.connect((address, SELF_TEST_PORT))
     except PermissionError:
-        print(f"{LOG_PREFIX} self-test: the unlisted address {address} was refused", file=sys.stderr, flush=True)
+        own_line(f"{LOG_PREFIX} self-test: the unlisted address {address} was refused")
         return None
     except OSError as error:
         return f"The connection check's self-test could not run: {error}."
@@ -236,7 +237,7 @@ def summary() -> str:
 
 
 def _refuse(what: str, detail: str, reason: str = "it is not on the local network") -> None:
-    print(f"{LOG_PREFIX} refused {what} {detail}", file=sys.stderr, flush=True)
+    own_line(f"{LOG_PREFIX} refused {what} {detail}")
     raise PermissionError(f"Comptech AI Gateway refuses {what} {detail}: {reason}.")
 
 
@@ -266,7 +267,7 @@ def _hook(event: str, args: tuple) -> None:
     if not endpoint_allowed(host, port):
         _refuse(kind, f"{host!r} {port!r}", "it is not a model server, record keeper or key-set address in the rules file")
     if os.environ.get("COMPTECH_GW_EGRESS_LOG") == "all":
-        print(f"{LOG_PREFIX} allowed {kind} {host!r} {port!r}", file=sys.stderr, flush=True)
+        own_line(f"{LOG_PREFIX} allowed {kind} {host!r} {port!r}")
 
 
 def _no_redirects() -> None:

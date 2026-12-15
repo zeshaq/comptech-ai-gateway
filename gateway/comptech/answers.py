@@ -10,11 +10,13 @@ ever reaches a caller (plan-no-litellm-name.md):
   can echo the caller's text, which must not choose the row. When the class is not known, the engine's status
   chooses; when that is not known either, the last row. A
   model server's 401, 404 or 429 becomes 502: passing it on would tell the caller their own token, path or
-  limit was at fault. A call too long for the model stays 400 with ``context_length_exceeded``.
+  limit was at fault. A call too long for the model stays 400 with ``context_length_exceeded``. At most
+  ``MAX_ERROR_BODY`` bytes of an error are held to choose its row; a longer one gets the general row.
 - **Streams: an allow-list of frames.** A stream is cut into its frames (``data: ...`` blocks ending in a
   blank line), joined across the pieces they arrive in, read once from start to end (never searched again
   from the start), and at most ``MAX_FRAME`` bytes long: a longer frame, or a longer run with no frame end,
-  ends the stream with our error frame. Only these pass, unchanged: a chunk in OpenAI's
+  ends the stream with our error frame (a frame of exactly ``MAX_FRAME`` bytes passes, even when its blank
+  line arrives in two pieces). The stream's last frame may end in a single newline. Only these pass, unchanged: a chunk in OpenAI's
   shape, ``data: [DONE]``, and comment lines (keep-alive pings). Anything else (the engine writes errors
   in at least two shapes) is replaced by one error frame of ours, built from the same table, and the
   stream ends there. Nothing inside a chunk is searched or changed: a model may say any word.
@@ -89,7 +91,7 @@ def error_message(text: str) -> str:
         body = body[len("data:"):].strip()
     try:
         parsed = json.loads(body)
-    except ValueError:
+    except (ValueError, RecursionError):  # RecursionError: text nested deeper than Python's parser goes
         return body
     if isinstance(parsed, dict):
         inner = parsed.get("error", parsed)
@@ -130,6 +132,20 @@ CHUNK_OBJECTS: Final = frozenset({"chat.completion.chunk", "text_completion", "t
 _FRAME_END: Final = re.compile(rb"\r?\n\r?\n")
 # The longest frame passed on, in bytes. A chunk is a few hundred bytes; a frame or run past this ends the stream.
 MAX_FRAME: Final = 1024 * 1024
+# The most of an engine error's body held to choose its row. An engine error is a few hundred bytes; past this
+# the rest is dropped and the general row is used (the class sits at the start, but a body this long is not one
+# the table knows).
+MAX_ERROR_BODY: Final = 64 * 1024
+
+
+def _unfinished_length(buffer: bytearray) -> int:
+    """The length of an unfinished frame, not counting the start of a frame end that may have arrived
+    (at most 3 bytes of "\r\n\r\n"): a frame of exactly MAX_FRAME bytes whose blank line arrives split is
+    not too long."""
+    tail = 0
+    while tail < 3 and tail < len(buffer) and buffer[len(buffer) - 1 - tail] in b"\r\n":
+        tail += 1
+    return len(buffer) - tail
 
 
 def frame_allowed(frame: bytes) -> bool:
@@ -148,7 +164,7 @@ def frame_allowed(frame: bytes) -> bool:
         return True
     try:
         chunk = json.loads(data)
-    except ValueError:
+    except (ValueError, RecursionError):
         return False
     return isinstance(chunk, dict) and "error" not in chunk and chunk.get("object") in CHUNK_OBJECTS
 
@@ -168,6 +184,8 @@ class AnswerGuard:
         self.error_kind: str | None = None
         self._mode: str | None = None  # "pass", "error" or "stream"
         self._held: list[bytes] = []
+        self._held_bytes = 0
+        self._held_too_long = False  # an error body past MAX_ERROR_BODY: the general row
         self._buffer = bytearray()  # grows in place: a frame arriving in many small pieces is not copied each time
         self._scanned = 0  # how far into _buffer the frame-end search has already looked
         self._ended = False  # a stream closed by our error frame
@@ -196,9 +214,16 @@ class AnswerGuard:
         more = message.get("more_body", False)
         chunk = message.get("body", b"")
         if self._mode == "error":
-            self._held.append(chunk)
+            if not self._held_too_long:
+                if self._held_bytes + len(chunk) > MAX_ERROR_BODY:
+                    self._held_too_long = True
+                    self._held.clear()  # nothing more is kept
+                else:
+                    self._held.append(chunk)
+                    self._held_bytes += len(chunk)
             if not more:
-                row = row_for(self.engine_status, b"".join(self._held).decode("utf-8", "replace"))
+                row = (ROWS["model_server_error"] if self._held_too_long
+                       else row_for(self.engine_status, b"".join(self._held).decode("utf-8", "replace")))
                 self.error_kind, self.answer_status = row.kind, row.status
                 body = error_body(row)
                 await self.send({"type": "http.response.start", "status": row.status, "headers": [
@@ -230,7 +255,7 @@ class AnswerGuard:
         elif pos:
             del buffer[:pos]  # only the unfinished frame stays
         self._scanned = len(buffer)
-        if not self._ended and len(buffer) > MAX_FRAME:
+        if not self._ended and _unfinished_length(buffer) > MAX_FRAME:
             out.append(self._too_long())
             buffer.clear()
         if not more and not self._ended and buffer.strip():
@@ -247,6 +272,8 @@ class AnswerGuard:
         return error_frame(row)
 
     def _judge(self, frame: bytes) -> bytes:
+        # The stream's last frame may end in a single newline ("data: [DONE]\n") rather than a blank line.
+        frame = frame.rstrip(b"\r\n")
         if not frame.strip():
             return b""
         if frame_allowed(frame):

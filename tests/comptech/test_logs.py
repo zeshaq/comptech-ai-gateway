@@ -137,6 +137,7 @@ def test_a_start_up_crash_keeps_its_traceback_with_the_name_reworded(monkeypatch
     """Fable's review of the no-name build, finding 9: the operator needs the traceback to fix a start-up crash."""
     err = io.StringIO()
     monkeypatch.setattr(sys, "stderr", logs.GuardedStream(err))
+    monkeypatch.setattr(logs, "_serving", False)  # before serving: the whole traceback
     before = logs.replacements()
     logs._last_resort(*raise_from_engine_path())
     text = err.getvalue()
@@ -145,6 +146,24 @@ def test_a_start_up_crash_keeps_its_traceback_with_the_name_reworded(monkeypatch
     assert "RuntimeError: settings in /app/engine/proxy/x.py are wrong" in text
     # Reworded on purpose, so not counted as missed, and no "[engine]" mark for the tests to find.
     assert "litellm" not in text.lower() and "[engine]" not in text and logs.replacements() == before
+
+
+def test_once_serving_an_error_nobody_caught_prints_its_type_only(monkeypatch):
+    """Fable's verification review, finding 8: after start-up, a crash's text could hold a prompt or a setting."""
+    err = io.StringIO()
+    monkeypatch.setattr(sys, "stderr", logs.GuardedStream(err))
+    monkeypatch.setattr(logs, "_serving", False)
+    logs.serving_started()
+    try:
+        raise RuntimeError("canary-secret-value from a call")
+    except RuntimeError as error:
+        logs._last_resort(type(error), error, error.__traceback__)
+    assert err.getvalue() == "comptech-gateway: stopped by an error nobody caught [RuntimeError]\n"
+
+
+def test_the_makers_name_is_reworded_as_a_whole():
+    assert logs.engine_worded("Copyright BerriAI and Berri AI, see litellm/x.py") == (
+        "Copyright the engine's maker and the engine's maker, see engine/x.py")
 
 
 def test_errors_in_threads_and_ignored_errors_print_their_type_only(monkeypatch):
@@ -175,18 +194,45 @@ def test_errors_in_threads_and_ignored_errors_print_their_type_only(monkeypatch)
     assert "comptech-gateway: an error was ignored [KeyError]" in text and "canary" not in text
 
 
-def test_the_gateways_own_lines_pass_the_last_layer_unchanged():
-    """Finding 4: a refused lookup of the licence server is shown exactly, as are sign-in, record and event lines."""
+def test_the_gateways_own_lines_are_written_past_the_last_layer(monkeypatch):
+    """Fable's verification review, finding 6: own_line() writes the gateway's security lines straight to the real
+    stream, so a refused lookup of the licence server, or a caller named berri-reports, is shown exactly."""
+    err = io.StringIO()
+    monkeypatch.setattr(sys, "stderr", logs.GuardedStream(err))
     before = logs.replacements()
-    for line in ("comptech-egress: refused lookup 'license.litellm.ai'",
-                 "comptech-signin: refused a token for caller berri-reports",
-                 "comptech-records: keeper http://keeper:9 did not answer",
-                 'comptech-event: {"caller": "a/berri"}'):
-        assert logs.scrub(line + "\n") == line + "\n"
+    lines = ["comptech-egress: refused lookup 'license.litellm.ai'",
+             "comptech-signin: refused a token for caller berri-reports",
+             "comptech-records: keeper http://keeper:9 did not answer",
+             'comptech-event: {"caller": "a/berri"}',
+             "comptech-gateway: refused (403) caller=berri-reports: model rules"]
+    for line in lines:
+        logs.own_line(line)
+    assert err.getvalue() == "".join(line + "\n" for line in lines)
     assert logs.replacements() == before
-    # Any other line holding the name is still caught and counted, even next to an own line.
-    assert logs.scrub("comptech-egress: ok\nLiteLLM said x") == "comptech-egress: ok\n[engine] said x"
-    assert logs.replacements() == before + 1
+
+
+def test_the_wrapper_trusts_no_line_by_its_text(monkeypatch):
+    """Another writer cannot get a line through by starting it like one of the gateway's own."""
+    before = logs.replacements()
+    assert logs.scrub("x\ncomptech-event: litellm.BadRequestError said y") == "x\ncomptech-event: [engine].BadRequestError said y"
+    assert logs.scrub("comptech-egress: refused lookup 'license.litellm.ai'") == "comptech-egress: refused lookup 'license.[engine].ai'"
+    assert logs.replacements() == before + 2
+    # own_line() itself writes only a line with one of the prefixes past the wrapper; any other goes through it.
+    err = io.StringIO()
+    monkeypatch.setattr(sys, "stderr", logs.GuardedStream(err))
+    logs.own_line("LiteLLM said x")
+    assert err.getvalue() == "[engine] said x\n"
+
+
+def test_a_refusal_line_shows_a_callers_name_as_it_is(monkeypatch):
+    from types import SimpleNamespace
+
+    from gateway.comptech import request_filter
+
+    err = io.StringIO()
+    monkeypatch.setattr(sys, "stderr", logs.GuardedStream(err))
+    request_filter._log_refusal(403, "model rules", SimpleNamespace(name="platform-a/berri-reports"))
+    assert err.getvalue() == "comptech-gateway: refused (403) caller=platform-a/berri-reports: model rules\n"
 
 
 def test_a_refusal_to_start_is_printed_on_the_real_stream_unchanged(monkeypatch):

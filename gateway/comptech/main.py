@@ -245,6 +245,7 @@ async def _comptech_lifespan(
         refreshers.append(asyncio.create_task(_housekeeping(), name="housekeeping"))
         refreshers += [asyncio.create_task(p.run(), name=f"records-{p.label}") for p in PLATFORMS.values()]
         app.ready = True
+        _logs.serving_started()  # an error nobody caught is printed by type only from now on
         for task in refreshers:
             # These tasks must run for the life of the gateway; if one ever ends, stop serving.
             stop_when_ended(task, app, f"the background task {task.get_name()!r}")

@@ -77,7 +77,8 @@ spec:
           - {name: namespace, value: openshift-pipelines}
       params:
         - name: IMAGE
-          value: $(params.image):gateway-$(tasks.clone.results.COMMIT)
+          # Pushed under "unchecked-": no gateway- tag names it until check-and-tag has passed.
+          value: $(params.image):unchecked-$(tasks.clone.results.COMMIT)
         - {name: DOCKERFILE, value: ./gateway/comptech/Dockerfile}
         - {name: CONTEXT, value: .}
         - name: BUILD_EXTRA_ARGS
@@ -88,7 +89,8 @@ spec:
     - name: check-and-tag
       # The image is read back from Quay and every layer is listed by deploy/pipelines/check_layers.py,
       # which fails closed: a layer it cannot read, a path holding an enterprise folder, or an image
-      # without the gateway's own files stops the run before the short and gateway-latest tags are written.
+      # without the gateway's own files stops the run before any gateway- tag is written. Until then the
+      # image is only under unchecked-<commit>.
       runAfter: [build-push]
       params:
         - {name: image, value: $(params.image)}
@@ -131,6 +133,7 @@ spec:
               SHORT=$(echo "$(params.commit)" | cut -c1-10)
               SRC="docker://$(params.image)@$(params.digest)"
               AUTH="--authfile $(workspaces.dockerconfig.path)/.dockerconfigjson"
+              skopeo copy $AUTH --all "$SRC" "docker://$(params.image):gateway-$(params.commit)"
               skopeo copy $AUTH --all "$SRC" "docker://$(params.image):gateway-$SHORT"
               skopeo copy $AUTH --all "$SRC" "docker://$(params.image):gateway-latest"
-              echo "pushed $(params.image):gateway-$SHORT and :gateway-latest @ $(params.digest)"
+              echo "checked; tagged $(params.image):gateway-$(params.commit), :gateway-$SHORT and :gateway-latest @ $(params.digest)"

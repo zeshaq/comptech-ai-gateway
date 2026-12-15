@@ -25,4 +25,11 @@ It serves more than one platform from one gateway, with each platform's callers 
 
 The Comptech AI Gateway is built on LiteLLM (https://github.com/BerriAI/litellm), Copyright (c) 2023 Berri AI, under the MIT licence. That licence and its copyright notice are kept unchanged in [LICENSE](LICENSE), and our own notice is in [NOTICE](NOTICE). Both go with every copy of the software, including the gateway's image.
 
-The `enterprise/` folder is under Berri AI's own commercial licence. The gateway's own image (`gateway/comptech/Dockerfile`) uses nothing in it and holds none of it, and a test checks that. Other images built from this repository are not the gateway's: see `deploy/README.md`. What the gateway uses of the MIT code, and why each part is allowed, is written down in [docs/comptech/feature-licences.md](docs/comptech/feature-licences.md). A lawyer reads the licences before a bank uses the gateway.
+The `enterprise/` folder is under Berri AI's own commercial licence. The gateway's own image (`gateway/comptech/Dockerfile`) uses nothing in it and holds none of it, and a test checks that.
+
+**Other images built from this repository do hold it** (15 December 2026, waiting for the owner's decision):
+
+- **The CD pipeline** (`deploy/cd/`) builds the `Dockerfile` at the top of the repository, which copies the `enterprise/` code into the image (`/app/enterprise`) along with LiteLLM's admin screens. Argo CD deploys that image as the live `llm-gateway`.
+- **The DevSecOps pipeline** (`deploy/devsecops/`) builds two such images, from `Dockerfile` and `Dockerfile.ubi`. Both copy `/app/enterprise`.
+
+These pipelines are not the gateway's image and are not changed here: changing them changes a live deployment. See `deploy/README.md`. What the gateway uses of the MIT code, and why each part is allowed, is written down in [docs/comptech/feature-licences.md](docs/comptech/feature-licences.md). A lawyer reads the licences before a bank uses the gateway.

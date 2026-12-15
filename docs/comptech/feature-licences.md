@@ -125,7 +125,7 @@ Not licence gates, but behaviour of MIT code that decides what reaches a model. 
 - **vLLM** is a separate program in its own container, under **Apache 2.0** (its image label and source say so). The gateway reaches it over HTTP with LiteLLM's `hosted_vllm` provider (MIT, not gated, above). No LiteLLM feature beyond that is used, and no vLLM code enters the gateway image.
 - **The vLLM image (`vllm/vllm-openai:v0.35.0`, pinned by fingerprint) also holds NVIDIA's CUDA libraries**, under NVIDIA's own licence (the CUDA end-user licence agreement), not an open-source one. That licence lets some of its parts be passed on with an application; which parts, and on what terms, is for the lawyer to read with the rest. This repository does not hold or ship the image: it names it by fingerprint, and each server pulls it from vLLM's own registry.
 - **Model weights** are a separate decision of the owner's (rule 4): Apache 2.0 or MIT only, named in `model-server/weights.lock` with their source, revision, size and licence. `fetch_weights.py` compares the licence file with the standard texts in `model-server/licences/`.
-- **NVIDIA's container toolkit** (Apache 2.0), if the owner allows it on the host, is used only to hand the GPU to the container.
+- **NVIDIA's container toolkit** (Apache 2.0), installed on this server on the owner's word (15 December 2026, version 1.20.3), is used only to hand the GPU to the container.
 
 ## Licences of third-party packages in the image, for the lawyer
 

@@ -1,6 +1,6 @@
 # Plan: step 6, a model server behind the gateway
 
-Written on 14 December 2026, after step 5 was finished (`57836c16f3`). Revised on 15 December 2026 after a Fable review at `xhigh` (table at the end). Status: **task 1 built and reviewed by Fable at `xhigh`, its findings fixed** ("Built so far" and the tables at the end); **waiting for the owner's two decisions** for the rest.
+Written on 14 December 2026, after step 5 was finished (`57836c16f3`). Revised on 15 December 2026 after a Fable review at `xhigh` (table at the end). Status: **built, run on the GPU, reviewed by Fable at `xhigh` three times, and done** (results and the review tables at the end). One thing waits for the owner: a one-line confirmation of the model and the lock file (see "The owner's word").
 
 The contract is `datamesh-integration.md`, section "7. A model server behind it", and DataMesh's milestone 20 point 3: "The model server cannot be reached around the gateway."
 
@@ -43,14 +43,14 @@ Looked at and not offered:
 - Google's `gemma-4-E4B-it`. It is Apache 2.0, but at 16.0 GB it leaves too little of the GPU for calls.
 - Mistral's `Ministral-3-8B-Instruct-2512`. It is Apache 2.0, but Bangla is not among its languages.
 
-The download is named in a lock file in this repository: the source, the revision, every file with its size and fingerprint, the model's type, and the licence. The owner's "yes" names the lock file's own fingerprint and is written into this plan.
+The download is named in a lock file in this repository: the source, the revision, every file with its size and fingerprint, the model's type, and the licence. The lock file's own fingerprint is written into this plan next to the owner's word.
 
 ### Decision 2: giving the model server the GPU
 
 This server has NVIDIA's driver (580), but not the container toolkit. Docker (29.3) already looks for CDI files in `/etc/cdi` and `/var/run/cdi`. Neither folder exists yet.
 
 - **A (recommended): install NVIDIA's container toolkit, version 1.20.2, from NVIDIA's package source that this server already has.** A trial run of the install adds four packages and upgrades none: `libnvidia-container1`, `libnvidia-container-tools`, `nvidia-container-toolkit-base` and `nvidia-container-toolkit`. Then make sure a CDI file exists: recent versions of the toolkit write `/var/run/cdi/nvidia.yaml` themselves and remake it after a driver update. If it does not, write it once with `nvidia-ctk cdi generate`. Docker's own settings (`/etc/docker/daemon.json`) are not changed.
-  - **A checked step:** before and after, the start time of every container on the server is recorded. After it, `docker info` must list the GPU (`nvidia.com/gpu`) without Docker being restarted. If it does not, stop and ask the owner. A Docker restart would stop all of DataMesh's containers (56 today), because Docker's "live restore" is off.
+  - **A checked step:** before and after, the start time of every container on the server is recorded. After it, `docker info` must list the GPU (`nvidia.com/gpu`) without Docker being restarted. If it does not, stop and ask the owner. A Docker restart would stop all of DataMesh's containers, because Docker's "live restore" is off.
   - A container then asks for the GPU with `--device nvidia.com/gpu=all`. This is NVIDIA's supported way.
 - **B: change nothing on the host.** Hand the model server the GPU's device files (`/dev/nvidia*`) and the driver's library files, read-only, by hand. This works, but it breaks silently when the driver is updated, and it is not a supported setup.
 
@@ -58,9 +58,9 @@ This server has NVIDIA's driver (580), but not the container toolkit. Docker (29
 
 ### The owner's word (15 December 2026)
 
-The owner answered: "qweb and yes to everything". Read as:
+The owner answered: "qweb and yes to everything", and later: "keep on building … if there is a question, take your recommended answer". Read as:
 
-- **Decision 1: A, `Qwen/Qwen3.5-4B`** (the recommended one; "qweb" is taken to be "Qwen"). The download, in the owner's word, is:
+- **Decision 1: A, `Qwen/Qwen3.5-4B`.** "qweb" is taken to be "Qwen". Three options in the table are Qwen models (A, B and C), so it was read as A, the recommended one. The lock file and its fingerprint below did not exist when the owner answered; they were made afterwards from that answer. **The owner is asked to confirm both in one line** ("A and the lock file 567dfbc6… are right"). The download is:
   - source: `https://huggingface.co/Qwen/Qwen3.5-4B`, revision `851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a`;
   - size: 12 files, 9,342,828,238 bytes;
   - licence: Apache 2.0, in the download's `LICENSE` file. Its one line outside the standard text is "Copyright 2026 Alibaba Cloud";
@@ -72,15 +72,15 @@ The owner answered: "qweb and yes to everything". Read as:
 ### The toolkit install (15 December 2026, 08:09 server time)
 
 - **What was installed:** NVIDIA's package source now offers **1.20.3**, a patch release after the 1.20.2 named above, so 1.20.3 was installed. Four packages were added and nothing was upgraded: `libnvidia-container1`, `libnvidia-container-tools`, `nvidia-container-toolkit-base` and `nvidia-container-toolkit`.
-- **The install scripts were read first.** They write the toolkit's own settings file (`/etc/nvidia-container-runtime/config.toml`), reload udev's and systemd's rules, and start NVIDIA's service that writes the CDI file. They do not touch Docker's settings and do not restart Docker.
+- **The install scripts were read first.** They write the toolkit's own settings file (`/etc/nvidia-container-runtime/config.toml`), and reload the rules of udev (the part of Linux that makes device files such as `/dev/nvidia0`) and of systemd (the part that starts the server's services). Then they start NVIDIA's service that writes the CDI file. They do not touch Docker's settings and do not restart Docker.
 - **The CDI file** is `/var/run/cdi/nvidia.yaml`, written by that service (`nvidia-cdi-refresh.service`). Nothing was written to `/etc/cdi`. `/var/run` is emptied at each boot, and the service writes the file again at each boot.
 - **The checked step passed.**
   - `docker info` lists `nvidia.com/gpu=all`.
   - Docker's and containerd's process numbers and start times are unchanged, so neither restarted.
-  - All 109 running containers kept their start times, except one `datamesh-` container that was already restarting under its own restart policy before the install.
+  - The running containers kept their start times, except a container that was already restarting under its own restart policy before the install.
 - **Two things to know:**
   - The package adds a boot-time rule: Docker and containerd start after the CDI service, which waits at most 90 seconds for the GPU. It changes nothing while the server runs.
-  - The part that remakes the CDI file after a driver update (`nvidia-cdi-refresh.path`) could not start ("Too many open files": the server's limit on file watchers is used up). So after a driver update without a reboot, run `sudo systemctl start nvidia-cdi-refresh.service` once. A reboot does it anyway. The limit was not raised: that is a change to the host beyond the owner's "yes".
+  - The part that remakes the CDI file after a driver update (`nvidia-cdi-refresh.path`) could not start ("Too many open files": the server's limit on file watchers is used up), and shows in `systemctl --failed`. So after a driver update the CDI file must be remade by hand, or by a reboot; the README says how ("After a driver update"). This server installs updates by itself, so this matters. The limit was not raised: that is a change to the host beyond the owner's "yes".
 
 ## Decisions taken on the owner's behalf (the standing rule, recorded here)
 
@@ -131,7 +131,7 @@ The licence file must match, word for word apart from spacing, a standard Apache
 - vLLM 0.35.0 by image fingerprint. It serves the weights under the name `local-model`, the name in the gateway's `config.yaml`. `--trust-remote-code` is never set.
 - It asks for the GPU through CDI and uses at most 85% of its memory. The server's screen uses about 1.2 GB.
 - **A key on every route.** vLLM's own key setting (`VLLM_API_KEY`) guards only some of its routes: in 0.35.0, `POST /invocations` runs the model without a key, and `/tokenize`, `/detokenize` and `/metrics` are open too. So a small guard kept in this repository (`model-server/key_guard.py`, loaded with vLLM's `--middleware` setting) requires the key on every route except `/health`. vLLM's documentation pages are off (`--disable-fastapi-docs`). The key comes from the `.env` file (`COMPTECH_GW_MODEL_API_KEY` in the gateway, `VLLM_API_KEY` in vLLM). The stack refuses to start with a missing key or one shorter than 32 characters; the README's example `none` is replaced.
-- Hardened as the gateway is: a user that is not root, a read-only file system with small scratch folders in memory, no extra Linux powers, no gaining of new powers. Its own shared memory is set by size (`--shm-size`), never shared with the host (`--ipc=host` is never used, though vLLM's own guide uses it).
+- Hardened: a user that is not root, a read-only file system, no extra Linux powers, no gaining of new powers. It has two scratch folders in memory: `/tmp`, where nothing written can run (Docker's default, as for the gateway), and `/jit`, the one place that may hold code that runs (decision 15 below). Its own shared memory is set by size (`--shm-size`), never shared with the host (`--ipc=host` is never used, though vLLM's own guide uses it).
 - Offline settings: `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`, `VLLM_NO_USAGE_STATS=1`, `DO_NOT_TRACK=1`.
 - Prompts are not written to its log: vLLM's request log stays off, and `VLLM_DEBUG_LOG_API_SERVER_RESPONSE` is not set. This matches step 4's rule that prompt text is not kept by default.
 
@@ -158,10 +158,10 @@ Tests wait for a condition (an answer, a log line, a container's state), never f
 |---|---|
 | 1 | Image (no GPU): the stack with the stub in place of vLLM. A probe on the front network reaches the gateway but cannot connect to the stub's address. A probe on its own network, and a program on the server, cannot connect either. `docker inspect` of the running containers: two members, one network for the model server, not the host's network, no published port, no `--ipc=host`. An impostor container named `vllm` on the front network: a call through the gateway reaches the real stub, and the impostor's log shows nothing. GPU: the same with vLLM. |
 | 2 | Image: from inside the model server, and from a process started inside the gateway with `docker exec`: connections to 1.1.1.1:443, to the server's own addresses on the Docker bridges, and to an IPv6 address fail, and a name lookup fails. `ip_forward` is 0 in the gateway. Image: the gateway, asked to call a model whose address is the server's own front-network address, refuses before connecting (its log names the refusal), and a listener there sees nothing. Unit (`egress.py`): the model and keeper addresses are allowed; another private address, the server's own, and a name are refused. Unit (repository): the stack file's offline settings. |
-| 3 | Unit: both programs against a local fake of Hugging Face. Each of these stops with a plain sentence and leaves nothing in place: a wrong size; a wrong fingerprint; a wrong git code for a small file; a missing or wrong `X-Repo-Commit`; a redirect to a host off the list; an extra file; a `.py` or `.bin` file; a name with `../`; `auto_map` in the settings; a different model type; Apache text with an added clause; a GPL licence; a revision that is not 40 characters. The check-only run fails on a changed and on an extra file in the volume. Unit (repository): the lock file's form. |
-| 4 | GPU: the four calls each get a non-empty answer, the Bangla one with Bangla letters; each call's record in the keeper, with token counts; a bad `json_schema` from one application gets 400 while another application's call is answered. |
-| 5 | GPU: a random marker in a good call, a call that is too long, a call with a bad schema and a stream cut short. The test waits for a later log line, then reads the model server's log: the marker is not there. |
-| 6 | Unit (repository): the stack file's image fingerprint, user, read-only, dropped powers, flags, `VLLM_DEBUG_LOG_API_SERVER_RESPONSE` absent. Image: `docker inspect` confirms each of these on the running container. GPU: vLLM's route list is read, and every route except `/health` answers 401 without the key; the same prompt sent twice leaves vLLM's count of cache hits at zero; the key is not in either log; a Qwen answer holds no `<think>`. Unit: `key_guard.py` on its own. |
+| 3 | Unit: both programs against a local fake of Hugging Face. Each of these stops with a plain sentence and leaves nothing in place: a wrong size; a wrong fingerprint; a wrong git code for a small file; a missing or wrong `X-Repo-Commit`; a redirect to a host off the list; an extra file; a `.py` or `.bin` file; a name with `../`; `auto_map` in the settings; a different model type; Apache text with an added clause; a GPL licence; a revision that is not 40 characters. The check-only run fails on a changed and on an extra file in the volume. Unit (repository): the lock file's form, and the committed lock file's fingerprint, source and revision equal the owner's word in this plan. |
+| 4 | GPU: the four calls each get a non-empty answer, the Bangla one with Bangla letters; each call's record in the keeper, with token counts; a bad `json_schema` from one application gets 400 while another application's call is answered. GPU, the stack file itself: `compose.yaml` started with `docker compose` (only names, ranges and the rules file changed), its health check reaches "healthy", and a call through the gateway is answered. |
+| 5 | GPU: a random marker in a good call, a call that is too long for vLLM itself (40,000 answer tokens, under the gateway's own limit; 400), a call with a bad schema (400) and a stream cut short. The test waits until the model server's log shows exactly those calls, then reads it: the marker is not there. |
+| 6 | Unit (repository): the stack file's image fingerprint, user, read-only, dropped powers, flags, `VLLM_DEBUG_LOG_API_SERVER_RESPONSE` absent. Image: `docker inspect` confirms each of these on the running container. GPU: every route on vLLM 0.35.0's list, and two made-up paths, answer 401 without the key and with a wrong one, and `/health` alone answers without; the same prompt sent twice leaves vLLM's count of cache hits at zero; the key is not in either log; no answer holds `<think>` or `</think>`, and "Say OK." takes at most 10 tokens; a picture sent straight to vLLM is refused; the entry point's "passed their checks" line is in vLLM's log and the weights are mounted read-only; the model server's mounts and device files are exactly the expected ones. Unit: `key_guard.py` on its own. |
 | 7 | Every image and GPU run records the start time of every `datamesh-` container, and Docker's own start time, before and after; they must not change. Leftover `comptech-gw-test-` containers or networks fail the run. |
 
 ## Tasks
@@ -189,13 +189,30 @@ Decided while building, and why:
 5. **The thinking-off setting** is vLLM's `--default-chat-template-kwargs`, found in vLLM 0.35.0's source. Whether the chosen model's chat template reads `enable_thinking` is checked by the GPU tests (no `<think>` in an answer).
 6. **The GPU tests' route list** is written out from vLLM 0.35.0's source, because the documentation pages that list routes are switched off. It includes `/openapi.json` and `/docs`, which must answer 401 too.
 7. **The restart check** counts a `datamesh-` container that was started again during the run, by container ID. The one exception is a container already restarting under its own restart policy when the run began (Docker was restarting it, or it had restarted in the last 15 minutes). Any other restart is reported, even one by Docker's restart policy, since the run's load could have caused it.
-8. **Still to confirm when the GPU is reachable:** that Docker Compose passes `devices: ["nvidia.com/gpu=all"]` as a CDI device; that vLLM runs as user 65532 with a read-only file system and its caches in `/tmp`; and that `python3` in vLLM's image runs the entry point.
+8. **Confirmed on the GPU** (15 December 2026): Docker Compose passes `devices: ["nvidia.com/gpu=all"]` as a CDI device; vLLM runs as user 65532 with a read-only file system; `python3` in vLLM's image runs the entry point.
 9. **The weights check is the model server's entry point** (`launch_model.py`), not a separate service. Docker restarts a container after a crash or a reboot without the stack file's start order, so a separate check would be skipped then. The entry point checks the key and the weights at every start, then replaces itself with `vllm serve`. It reads every file, so each start takes longer (about a minute for 9 GB).
 10. **The gateway listens on its front address only** (`--host 10.248.0.10` in the stack file), so the model server finds nothing to call on the gateway. The gateway is also read-only, with a scratch folder in memory, 4 GB of memory, 4 processor cores and 512 processes at most. Both services have a limit on processes.
 11. **The forwarding check applies only to a gateway on more than one network.** Kubernetes and OpenShift treat `net.ipv4.ip_forward` as an unsafe setting; with one network there is nothing to pass traffic to.
 12. **The allow-list** is the plan's names, plus three plain JSON files that the models in the table need: `video_preprocessor_config.json` (A), `special_tokens_map.json` (D and E) and `added_tokens.json` (E). `tokenizer.model` (a binary file), `chat_template.json`, `processor_config.json` and `LICENSE.txt` were removed: no model in the table uses them, and one chat template file is easier to read. The check also refuses anything in the volume beside the model folder, and opens no file through a link.
 13. **The plan's row 2 test** "the gateway, asked to call the server's own front-network address, refuses" is done in two parts. The running gateway cannot be asked to call another address without changing its rules file, and an address written in the rules file is allowed by design. So a new process inside the gateway's container runs the same check with the same list and is refused, and the running gateway's own self-test, read from its log, shows the check is in force there.
 14. **The stack file is tested itself**, with `docker compose` and a second file that changes only names, address ranges, the rules file and the model service (the stub in vLLM's place). The second file uses Compose's `!override` and `!reset`, so it needs Docker Compose 2.24 or later (this server has 5.1).
+15. **One scratch folder may hold code that runs.** Triton (the compiler vLLM uses for its GPU code) and vLLM's own compile step build code at start and then load it. Docker's scratch folders refuse that by default (`noexec`), and vLLM stopped. Only `/jit` allows it (2 GB, writable by vLLM's user only): Triton's, PyTorch's and vLLM's compile caches point there (`TRITON_CACHE_DIR`, `TORCHINDUCTOR_CACHE_DIR`, `VLLM_CACHE_ROOT`). `/tmp` keeps `noexec`. Why this is enough: the container is not root, cannot gain powers and has no route out, and its image already holds Python and a C compiler, so `noexec` never stopped someone who can already run code. What `/jit` adds is that a fault which can only write a file could plant code there; so it is a separate folder, and nothing else writes to it. Python also takes no code from the writable home folder (`PYTHONNOUSERSITE=1`, and `python3 -I` in the health check).
+16. **The GPU tests were made able to fail** (Fable's review of the build): "thinking off" also looks for `</think>` (Qwen puts the opening tag in the prompt) and for a short answer to "Say OK."; the "too long" call is long for vLLM but not for the gateway, so vLLM itself refuses it; counts of records and log lines are exact, so they do not depend on earlier tests.
+17. **The stack file runs vLLM on the GPU in a test** (`test_model_server_gpu_compose.py`): compose itself, with its health check, files and GPU hand-over unchanged. It runs after the other GPU tests' vLLM has stopped: the GPU has room for one vLLM at a time.
+18. **The committed lock file is tested against the owner's word:** its fingerprint, source and revision must equal those written in this plan.
+19. **`make_lock.py` reads at most 64 MB of any file other than the weights**, since it holds each in memory to check it.
+20. **The GPU hand-over gives a little more than CUDA needs** (see Risks). A narrower CDI file is a host change, left for the owner to decide; a GPU test lists exactly what the model server gets, so any change is noticed.
+
+## Results (15 December 2026)
+
+Step 6 is done. Every "done when" point is shown by a test that fails when the property is broken:
+
+- **On the GPU:** vLLM 0.35.0 serves `Qwen/Qwen3.5-4B` behind the gateway. It **used 16,373 MiB of the GPU's memory** (its 85% share of the 20 GB card holds the model, about 7.9 GB, and room for about 214,000 tokens of calls in progress). **The first answer came 145 seconds after the stack began**: the entry point's check of the 9.3 GB of weights, then loading and preparing the model.
+- **Tests:** the GPU tests (`test_model_server_gpu.py`, `test_model_server_gpu_compose.py`) pass on this server: 18. The full suite with them, against the image built from this commit: 1,125 passed, 1 skipped (the old test that needs `uv`), in 19 minutes; nothing was left behind.
+- **Found by running on the GPU, and fixed:**
+  - vLLM stopped at start, because Triton could not load the GPU code it had built in a `noexec` scratch folder (decision 15).
+  - The tests' probe cut every answer at 4,000 characters, so a streamed answer in Bangla (one chunk a letter, three bytes a letter) looked broken. Answers are now kept whole, up to 1 MB.
+  - The prefix-cache test also read a time stamp as a count.
 
 ## Risks
 
@@ -205,6 +222,8 @@ Decided while building, and why:
 - **GPU memory.** If something else on the server takes more of the GPU, the model server fails to start, with vLLM's own message. It never falls back to a hosted model.
 - **The toolkit is a host change.** Option A changes no Docker setting and restarts nothing, which the checked step proves. But it adds four packages that DataMesh's labs also see.
 - **Docker's ranges of addresses are used up on this server.** The stack names its own ranges, and stops with a plain sentence if one is taken.
+- **The GPU hand-over (CDI, `nvidia.com/gpu=all`) gives the model server two things CUDA does not need:** the socket of NVIDIA's persistence program on the server (`/run/nvidia-persistenced/socket`), and the device files of the card that drives the server's screen (`/dev/dri/card0`, `/dev/dri/renderD128`). The network tests cannot see a mounted socket. A narrower CDI file, written for this stack in `/etc/cdi`, would remove them; that is a change to the host, so it is the owner's decision. Until then, a GPU test lists the model server's mounts and device files and fails on any change.
+- **`/jit` can hold code that runs** (decision 15).
 
 ## Not in step 6
 
@@ -250,3 +269,19 @@ The review found no high finding. The shape held: two internal networks, a key g
 | 10 | The forwarding check stopped a gateway on one network, which Kubernetes would refuse to set. | It applies only with more than one network (decision 11); image tests: two networks with forwarding on refuses to start, one network without the setting starts. |
 | 11 | The allow-list had seven names the plan did not; `check` ignored the rest of the volume and opened files after the link test. | Trimmed (decision 12); `check` refuses anything beside the model folder and opens files without following links. |
 | 12 | A failing DataMesh lab container was described; the `chown` helper had no `comptech-gw-` name; "ASGI", "middleware" and "CDI" were not explained. | The description is gone; the helper is `comptech-gw-chown`; the words are explained where they are used. |
+
+## Fable review of the build at `xhigh` (15 December 2026) and what was changed
+
+The review found no high finding: the security shape held, the lock binds what vLLM loads, the toolkit record was accurate. But some proofs could not fail, and the stack file had not run as written. What it found, and what was changed:
+
+| # | Finding | Change |
+|---|---|---|
+| 1 | The "thinking off" test looked for `<think>`, which Qwen puts in the prompt, not the answer. | It also looks for `</think>`, and "Say OK." must take at most 10 tokens (decision 16). |
+| 2 | The "too long" call was refused by the gateway's own limit, so vLLM never saw a failed call; no status was checked; the log wait could be met early. | 40,000 answer tokens: too long for vLLM, not for the gateway; both failed calls must get 400; the test waits for exactly five more log lines. |
+| 3 | The stack file's model service had never run as written: the GPU tests used a `docker run` copy. | A GPU test starts `compose.yaml` itself with vLLM on the GPU, waits for its health check, and makes a call (decision 17). |
+| 4 | No test tied the committed lock file to the owner's word. | A repository test: the lock's fingerprint, source and revision equal those in this plan (decision 18). |
+| 5 | The GPU hand-over also mounts a socket of a program on the server and the display card's device files. | Written under Risks; a GPU test lists the model server's mounts and device files exactly. A narrower CDI file is the owner's decision (decision 20). |
+| 6 | `exec` on all of `/tmp`; a writable home folder Python could take code from. | Only `/jit` allows code that runs; `/tmp` is `noexec` again; `PYTHONNOUSERSITE=1` and `python3 -I` (decision 15). Checked on the GPU. |
+| 7 | Documents behind: the status, the `exec` decision, "hardened as the gateway is", no results, "qweb", a count and a description of DataMesh's containers, unexplained words, the driver-update step, `feature-licences.md`, `BRANDING.md`. | All brought up to date; the owner is asked to confirm the model and the lock file in one line; the driver-update step is in the README. |
+| 8 | Smaller gaps: routes only as written out; no check of the entry point's line or of read-only weights; a count that depended on test order; "text only" shown by the flag alone. | Two made-up paths and a wrong key must get 401 too; the entry point's line and read-only `/weights` are checked; counts are exact; a picture sent straight to vLLM is refused. |
+| 9 | `make_lock.py` read a large non-weights file of any size into memory. | At most 64 MB (decision 19), with a test. |

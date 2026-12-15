@@ -580,20 +580,26 @@ class TwoNetworkStack(Stack):
 
 
 class ComposeStack:
-    """model-server/compose.yaml itself, started with docker compose, with the stub model server in vLLM's place.
+    """model-server/compose.yaml itself, started with docker compose: with the stub model server in vLLM's place
+    (model="stub"), or with vLLM itself on the GPU (model="vllm").
 
     A second file (written here, for this run only) changes only what a test run must: every name (to
     comptech-gw-test-...), the two networks' ranges (free ones from the tests' pool), the fixed addresses that
-    follow from them, the gateway's rules file and records folder, and the model service's image, entry point and
-    files (the stub needs no GPU, weights or check). Everything else (internal and isolated networks, no published
-    port, read-only, powers, limits, the gateway's command and forwarding setting) is the stack file's own.
+    follow from them, and the gateway's rules file and records folder. With the stub, also the model service's
+    image, entry point and files (the stub needs no GPU, weights or check). With vLLM, nothing else of the model
+    service changes: its image, entry point and check, files, GPU through CDI, health check and settings are the
+    stack file's own, and it reads the real weights volume (read-only, as the stack file mounts it). Everything
+    else (internal and isolated networks, no published port, read-only, powers, limits, the gateway's command and
+    forwarding setting) is the stack file's own.
     Secrets come from this process's environment by name, never a file; the stack's own .env is not read.
     Clean-up is "docker compose down" for this run's own project name, which removes that project's containers and
     networks only; no volume is made (both of the stack file's volumes are renamed and left unused).
     """
 
-    def __init__(self, image: str) -> None:
+    def __init__(self, image: str, model: str = "stub", weights_volume: str = "comptech-gw-weights") -> None:
         self.image = image
+        self.model_kind = model
+        self.weights_volume = weights_volume
         self.run_id = uuid.uuid4().hex[:8]
         self.prefix = f"comptech-gw-test-{self.run_id}"
         self.master_key = secrets.token_urlsafe(32)
@@ -673,13 +679,17 @@ class ComposeStack:
                     "volumes": Tagged("!override", [f"{SUPPORT}:/support:ro"]),
                     "healthcheck": {"disable": True},
                     "networks": {"models": {"ipv4_address": self.model_ip}},
+                } if self.model_kind == "stub" else {
+                    "container_name": self.model,
+                    "networks": {"models": {"ipv4_address": self.model_ip}},
                 },
             },
             "networks": {
                 "front": {"name": self.front_net, "ipam": Tagged("!override", {"config": [{"subnet": str(front)}]})},
                 "models": {"name": self.models_net, "ipam": Tagged("!override", {"config": [{"subnet": str(models)}]})},
             },
-            "volumes": {"comptech-gw-weights": {"name": f"{self.prefix}-weights-unused"},
+            "volumes": {"comptech-gw-weights": {"name": f"{self.prefix}-weights-unused" if self.model_kind == "stub"
+                                                else self.weights_volume},
                         "comptech-gw-records": {"name": f"{self.prefix}-records-unused"}},
         }
         return yaml.dump(override, Dumper=Dumper, sort_keys=False)
@@ -708,6 +718,10 @@ class ComposeStack:
 
     def __exit__(self, *exc: object) -> None:
         self.close()
+
+    def model_health(self) -> str:
+        """The model service's state from its health check: starting, healthy or unhealthy."""
+        return docker("inspect", "-f", "{{if .State.Health}}{{.State.Health.Status}}{{end}}", self.model, check=False).stdout.strip()
 
     def _gateway_stopped(self) -> bool:
         return docker("inspect", "-f", "{{.State.Running}}", self.gateway, check=False).stdout.strip() != "true"

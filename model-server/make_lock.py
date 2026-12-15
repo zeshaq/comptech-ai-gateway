@@ -35,6 +35,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fetch_weights as fw  # noqa: E402  (this folder; standard library only)
 
 LEFT_OUT_QUIETLY = (".md", ".gitattributes", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".pdf")
+# Every file except the weights is read into memory to be checked before the lock is written; none may be
+# larger than this (Qwen's tokenizer.json, the largest so far, is 12.8 MB).
+MAX_READ_BYTES = 64 * 1024 * 1024
 
 
 def git_blob_sha1(data: bytes) -> str:
@@ -99,6 +102,9 @@ def make_lock(repo: str, revision: str, licence: str, *, licence_without_file: b
                 sha256, size = lfs.get("oid"), lfs.get("size", item.get("size"))
                 if not (isinstance(sha256, str) and fw.SHA256.fullmatch(sha256) and isinstance(size, int)):
                     raise fw.Stop(f"Hugging Face's record of {item['path']} has no usable fingerprint.")
+                if not item["path"].endswith(".safetensors") and size > MAX_READ_BYTES:
+                    raise fw.Stop(f"{item['path']} is larger than {MAX_READ_BYTES // (1024 * 1024)} MB; only weights "
+                                  "(.safetensors) may be that large.")
                 if not item["path"].endswith(".safetensors"):
                     # A large settings or tokenizer file (Qwen's tokenizer.json is 12.8 MB) is still read
                     # here, so that what it says is checked before the lock is written. Only the weights

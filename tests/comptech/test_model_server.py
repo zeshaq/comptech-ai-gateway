@@ -185,6 +185,31 @@ def test_make_lock_checks_a_large_settings_file_against_its_fingerprint():
             make(h)
 
 
+def test_make_lock_caps_a_large_settings_file(monkeypatch):
+    """A large file other than weights is read into memory to be checked, so its size is capped (64 MB)."""
+    assert ml.MAX_READ_BYTES == 64 * 1024 * 1024
+    monkeypatch.setattr(ml, "MAX_READ_BYTES", 100)
+    with large_tokenizer_hub(json.dumps({"model": {"type": "BPE", "pad": "x" * 200}}).encode()) as h, \
+            pytest.raises(fw.Stop, match="larger than"):
+        make(h)
+
+
+# ----- the committed lock file: the owner's word (plan-step-6.md, "The owner's word") -----
+OWNERS_WORD = {"repo": "Qwen/Qwen3.5-4B", "revision": "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
+               "sha256": "567dfbc626c11ee27bb3849fdb7541725a06ab023e6335739c69e9f13e37bfec"}
+
+
+def test_the_committed_lock_file_is_the_owners_word():
+    text = (MODEL_SERVER / "weights.lock").read_bytes()
+    lock = json.loads(text)
+    assert fw.lock_problems(lock) == []
+    assert hashlib.sha256(text).hexdigest() == OWNERS_WORD["sha256"]
+    assert (lock["repo"], lock["revision"]) == (OWNERS_WORD["repo"], OWNERS_WORD["revision"])
+    assert lock["licence"] == "apache-2.0" and lock["licence_file"] == "LICENSE" and lock["model_type"] == "qwen3_5"
+    plan = (ROOT / "docs" / "comptech" / "plan-step-6.md").read_text()
+    assert all(value in plan for value in OWNERS_WORD.values())
+
+
 # ----- the lock file's form -----
 @pytest.fixture
 def lock(hub):
@@ -578,9 +603,16 @@ def test_model_server_pinned_and_hardened():
     assert MODEL["shm_size"] == "2gb" and MODEL["mem_limit"] == "32g" and MODEL["cpus"] == 8
     assert MODEL["devices"] == ["nvidia.com/gpu=all"]
     assert MODEL["pids_limit"] == 4096
-    # Only vLLM's scratch folder may hold code that runs (Triton's compiled GPU code); the gateway's may not.
-    assert MODEL["tmpfs"] == ["/tmp:size=8g,mode=1777,exec"]
-    assert not any("exec" in option.split(",") for option in GATEWAY["tmpfs"][0].split(":", 1)[1:])
+    # One scratch folder may hold code that runs: vLLM's /jit, for the GPU code Triton and vLLM build at start,
+    # writable by vLLM's user only. /tmp and the gateway's scratch folder keep Docker's default, noexec.
+    assert MODEL["tmpfs"] == ["/tmp:size=8g,mode=1777", "/jit:size=2g,mode=0700,uid=65532,gid=65532,exec"]
+    assert [f for s in SERVICES.values() for f in s["tmpfs"] if "exec" in f.split(":", 1)[1].split(",")] == \
+        ["/jit:size=2g,mode=0700,uid=65532,gid=65532,exec"]
+    env = MODEL["environment"]
+    assert {k: env[k] for k in ("TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR", "VLLM_CACHE_ROOT")} == \
+        {"TRITON_CACHE_DIR": "/jit/triton", "TORCHINDUCTOR_CACHE_DIR": "/jit/inductor", "VLLM_CACHE_ROOT": "/jit/vllm"}
+    # No Python code from the writable home folder, in vLLM or its health check.
+    assert env["PYTHONNOUSERSITE"] == "1" and MODEL["healthcheck"]["test"][1:3] == ["python3", "-I"]
     for name, service in SERVICES.items():
         assert service["cap_drop"] == ["ALL"] and service["logging"]["options"] == {"max-size": "10m", "max-file": "3"}, name
         assert service["read_only"] is True and service["pids_limit"] and service["mem_limit"] and service["cpus"], name

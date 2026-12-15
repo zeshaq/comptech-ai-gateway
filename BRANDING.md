@@ -127,5 +127,6 @@ New files only, outside `gateway/` so they never enter the gateway image. Plan: 
 | `model-server/fetch_weights.py` | Downloads exactly the lock file's files, or checks a download; standard library only |
 | `model-server/make_lock.py` | Writes the lock file from Hugging Face's record of one revision; standard library only |
 | `model-server/key_guard.py` | Loaded into vLLM as a middleware (code its web server runs on every request first): a key on every route except `GET /health` |
+| `model-server/weights.lock` | The lock file: the model the owner chose (`Qwen/Qwen3.5-4B`), its revision, every file with its size and SHA-256, and its licence |
 | `model-server/licences/Apache-2.0.txt`, `MIT.txt` | The standard licence texts a model's licence file is compared with |
 | `model-server/env.example` | The settings `model-server/.env` needs (never committed) |

@@ -53,9 +53,11 @@ services:
     # that the weights are exactly the lock file's, with no network; only then does it become "vllm serve".
     entrypoint: [python3, -I, /comptech/launch_model.py, --lock, /comptech/weights.lock, --weights, /weights, --]
     user: "65532:65532"
-    # vLLM's caches; nothing else is writable. "exec": Triton, the compiler vLLM uses for its GPU code,
-    # writes that code here and loads it, which Docker's default (noexec) refuses (plan-step-6.md).
-    tmpfs: ["/tmp:size=8g,mode=1777,exec"]
+    # Two scratch folders in memory; nothing else is writable. /tmp keeps Docker's default "noexec": nothing
+    # written there can run. /jit is the one place that may hold code that runs: the GPU code that Triton (the
+    # compiler vLLM uses) and vLLM's own compile step build at start and then load. Only vLLM's user can
+    # write there (plan-step-6.md, decision 11).
+    tmpfs: ["/tmp:size=8g,mode=1777", "/jit:size=2g,mode=0700,uid=65532,gid=65532,exec"]
     shm_size: 2gb  # its own shared memory, never the host's (no ipc: host)
     devices: ["nvidia.com/gpu=all"]  # through CDI (plan-step-6.md, decision 2)
     mem_limit: 32g
@@ -66,7 +68,10 @@ services:
       HOME: /tmp/home
       XDG_CACHE_HOME: /tmp/cache
       HF_HOME: /tmp/hf
-      VLLM_CACHE_ROOT: /tmp/vllm
+      VLLM_CACHE_ROOT: /jit/vllm  # vLLM's compile cache, which holds built GPU code
+      TRITON_CACHE_DIR: /jit/triton
+      TORCHINDUCTOR_CACHE_DIR: /jit/inductor
+      PYTHONNOUSERSITE: "1"  # no Python code is taken from the writable home folder
       PYTHONPATH: /comptech
       HF_HUB_OFFLINE: "1"
       TRANSFORMERS_OFFLINE: "1"
@@ -93,7 +98,7 @@ services:
       - --disable-fastapi-docs
       - --middleware=key_guard.KeyGuard  # a key on every route except /health
     healthcheck:
-      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"]
+      test: ["CMD", "python3", "-I", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"]
       interval: 15s
       timeout: 10s
       retries: 3

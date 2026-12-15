@@ -1,2 +1,4 @@
 *.ipynb linguist-vendored
 ui/litellm-dashboard/src/lib/http/schema.d.ts linguist-generated
+# Our own front page: an upstream merge keeps it (needs: git config merge.ours.driver true; see BRANDING.md).
+README.md merge=ours

@@ -48,23 +48,15 @@ COPY LICENSE NOTICE /app/
 # gateway's user and by group 0, for an arbitrary user ID.
 RUN chmod -R a+rX /app && mkdir -p /records && chown 65532:0 /records && chmod 0770 /records
 
-# Offline settings from BRANDING.md, lazy routes registered at start-up, and
-# LITELLM_MODE=PRODUCTION so LiteLLM never reads a .env file.
-# The guard (gateway/comptech/guard.py) refuses to start if any is not true.
+# The engine's own settings (the offline settings from BRANDING.md, its mode, its User-Agent) are not set here:
+# gateway/comptech/engine_settings.py sets them inside the gateway's process, before the engine loads, and the
+# guard refuses any of them given from outside.
 ENV PATH="/app/.venv/bin:${PATH}" \
     PYTHONPATH="/app" \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     HOME=/home/nonroot \
-    CONFIG_FILE_PATH=/app/gateway/comptech/config.yaml \
-    LITELLM_OFFLINE_MODE=true \
-    LITELLM_LOCAL_MODEL_COST_MAP=true \
-    LITELLM_LOCAL_BLOG_POSTS=true \
-    LITELLM_DISABLE_LATEST_RELEASE_CHECK=true \
-    LITELLM_TELEMETRY_DISABLED=true \
-    LITELLM_DONT_SHOW_FEEDBACK_BOX=true \
-    LITELLM_DISABLE_LAZY_ROUTES=true \
-    LITELLM_MODE=PRODUCTION
+    CONFIG_FILE_PATH=/app/gateway/comptech/config.yaml
 
 WORKDIR /app
 USER 65532:65532

@@ -71,7 +71,7 @@ def _api_key_problem(value: object, environ: Mapping[str, str]) -> str | None:
     if not isinstance(value, str) or not value:
         return None
     if value.lower().startswith(("os.environ/", "oidc/")):
-        return "it is another reference, which LiteLLM would resolve again"
+        return "it is another reference, which the engine would resolve again"
     master = environ.get(guard.MASTER_KEY_ENV)
     if master and master in value:
         return "it is the master key, which must never leave the gateway"
@@ -110,7 +110,7 @@ def renaming_problems(router: object, litellm_module: object | None, proxy_serve
         checks += [(router, name, "The router's") for name in RENAMING_ROUTER_SETTINGS]
         checks.append((getattr(router, "pattern_router", None), "patterns", "The router's wildcard"))
     if litellm_module is not None:
-        checks += [(litellm_module, name, "LiteLLM's") for name in RENAMING_LITELLM_SETTINGS]
+        checks += [(litellm_module, name, "The engine's") for name in RENAMING_LITELLM_SETTINGS]
     if proxy_server is not None:
         checks += [(proxy_server, name, "The proxy's") for name in RENAMING_PROXY_SETTINGS]
     return [p for p in (_empty_or_problem(*c) for c in checks) if p]
@@ -137,9 +137,9 @@ def after_start_up_problems(
             if missing:
                 problems.append(f"The gateway's own callbacks are missing from {list_name}: {', '.join(missing)}.")
         if getattr(litellm_module, "turn_off_message_logging", False):
-            problems.append("LiteLLM's message logging must stay on: without it every fingerprint would be of redacted text.")
+            problems.append("The engine's message logging must stay on: without it every fingerprint would be of redacted text.")
         if getattr(litellm_module, "num_retries", None) != 0:
-            problems.append("LiteLLM's retries must be off (num_retries 0): a retry is model work it reports as 0 tokens.")
+            problems.append("The engine's retries must be off (num_retries 0): a retry is model work it reports as 0 tokens.")
     router_for_retries = getattr(proxy_server, "llm_router", None)
     if router_for_retries is not None:
         if getattr(router_for_retries, "num_retries", None) != 0:  # missing counts as on
@@ -152,11 +152,12 @@ def after_start_up_problems(
             problems.append("The router must have no fallbacks: a fallback is another model call.")
         unknown = sorted(callback_classes(litellm_module) - ALLOWED_CALLBACK_CLASSES)
         if unknown:
-            problems.append(f"Callbacks beyond the clean start-up set are present: {', '.join(unknown)}.")
+            # Class names only: the engine's module paths would name it.
+            problems.append(f"Callbacks beyond the clean start-up set are present: {', '.join(c.rsplit('.', 1)[-1] for c in unknown)}.")
     if getattr(proxy_server, "premium_user", None) is not False:
-        problems.append("LiteLLM's paid features are on.")
+        problems.append("The engine's paid features are on.")
     if getattr(proxy_server, "user_config_file_path", None) != environ.get("CONFIG_FILE_PATH"):
-        problems.append("LiteLLM did not load the settings file the guard checked.")
+        problems.append("The engine did not load the settings file the guard checked.")
     if getattr(proxy_server, "open_telemetry_logger", None) is not None:
         problems.append("OpenTelemetry export is set up. Step 1 sends nothing out.")
     logging_obj = getattr(proxy_server, "proxy_logging_obj", None)
@@ -165,11 +166,11 @@ def after_start_up_problems(
     general = getattr(proxy_server, "general_settings", None) or {}
     extra_general = sorted(set(general) - ALLOWED_LOADED_GENERAL_SETTINGS)
     if extra_general:
-        problems.append(f"LiteLLM loaded general settings beyond the allow-list: {', '.join(extra_general)}.")
+        problems.append(f"The engine loaded general settings beyond the allow-list: {', '.join(extra_general)}.")
     from gateway.comptech import signin_hook
 
     if getattr(proxy_server, "user_custom_auth", None) is not signin_hook.user_api_key_auth:
-        problems.append("LiteLLM did not load the gateway's own sign-in hook.")
+        problems.append("The engine did not load the gateway's own sign-in hook.")
     router = getattr(proxy_server, "llm_router", None)
     if getattr(getattr(router, "cache", None), "redis_cache", None) is not None:
         problems.append("The router has a Redis cache. Step 1 runs without one.")
@@ -193,7 +194,7 @@ def after_start_up_problems(
         if key_problem:
             problems.append(f"The model {name!r} has an api_key that cannot be used: {key_problem}.")
     if deployments and loaded != set(expected_models):
-        problems.append("LiteLLM loaded different models from the ones the guard checked.")
+        problems.append("The engine loaded different models from the ones the guard checked.")
     problems += renaming_problems(router, litellm_module, proxy_server)
     return problems
 
@@ -204,3 +205,19 @@ def _host(address: object) -> str:
     if isinstance(address, str) and address.startswith("os.environ/"):
         return ""  # LiteLLM resolves references while loading; an unresolved one matches no host
     return host_of(address) if isinstance(address, str) else ""
+
+
+def engine_settings_problems(environ: Mapping[str, str], http_headers: Mapping[str, str]) -> list[str]:
+    """After start-up: the engine's own settings still have the values engine_settings.py set, and the
+    headers its HTTP client made while loading carry the gateway's User-Agent."""
+    from gateway.comptech import engine_settings
+
+    problems = [
+        f"The engine's setting {name} changed during start-up."
+        for name, value in engine_settings.SETTINGS.items()
+        if environ.get(name) != value
+    ]
+    if dict(http_headers) != {"User-Agent": engine_settings.USER_AGENT}:
+        problems.append("The engine's HTTP client did not take the gateway's User-Agent.")
+    return problems
+

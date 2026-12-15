@@ -3,6 +3,7 @@
 import asyncio
 import io
 import json
+from pathlib import Path
 import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -264,12 +265,36 @@ def test_write_ahead_then_final_with_the_contract_fields():
     write_ahead, final = a.keeper.entries
     assert write_ahead["phase"] == "write_ahead" and write_ahead["prompt_fingerprint"].startswith("hmac-sha256:k1:")
     assert final["phase"] == "final" and final["outcome"] == "answered" and final["total_tokens"] == 33
-    assert final["cost"] is None and final["model_kind"] == "own" and final["litellm_named_caller"] is True
-    assert write_ahead["model_kind"] == "own" and final["litellm_model_matches"] is True
+    assert final["cost"] is None and final["model_kind"] == "own" and final["engine_named_caller"] is True
+    assert write_ahead["model_kind"] == "own" and final["engine_model_matches"] is True
     assert final["answer_fingerprint"].startswith("hmac-sha256:k1:") and final["duration_ms"] == 500
     text = json.dumps(a.keeper.entries)
     assert "hello" not in text and "hi there" not in text and "secret" not in text and "u1" not in text
     assert b.keeper.entries == []  # the other platform's keeper gets nothing
+
+
+def test_a_rewritten_error_keeps_the_engine_status_and_the_table_row():
+    """The caller got the gateway's 502; the record keeps what the engine answered and the error table's row,
+    and the outcome follows the engine (plan-no-litellm-name.md)."""
+    ledger, a, _, clock = ledger_with()
+    run(ledger.start(1, "platform-a/report-writer", "local-model", "chat", CHAT))
+    ledger.note_report(1, report(), None)
+    ledger.note_end(1, 401, False, answer_status=502, error_kind="model_server_refused")
+    run(ledger.start(2, "platform-a/report-writer", "local-model", "chat", CHAT))
+    ledger.note_report(2, report(), None)
+    ledger.note_end(2, 200, False)
+    run(a.drain_once())
+    finals = [e for e in a.keeper.entries if e.get("phase") == "final"]
+    assert finals[0]["status"] == 502 and finals[0]["engine_status"] == 401
+    assert finals[0]["error_kind"] == "model_server_refused" and finals[0]["outcome"] == "model_refused"
+    assert finals[1]["status"] == 200 and finals[1]["engine_status"] is None and finals[1]["error_kind"] is None
+
+
+def test_no_record_field_or_event_names_the_engine():
+    assert not [k for k in records.CALL_KEYS if "litellm" in k.lower()]
+    assert records.RECORD_VERSION == 2
+    source = Path(records.__file__).read_text()
+    assert '"type": "litellm' not in source
 
 
 def test_keep_text_for_one_application_only():
@@ -297,7 +322,7 @@ def test_final_waits_for_the_report_or_the_wait_time():
     ledger.sweep()
     run(a.drain_once())
     final = a.keeper.entries[-1]
-    assert final["outcome"] == "unknown" and final["litellm_named_caller"] is None and final["total_tokens"] is None
+    assert final["outcome"] == "unknown" and final["engine_named_caller"] is None and final["total_tokens"] is None
 
 
 def test_another_caller_named_raises_an_event(monkeypatch):
@@ -308,7 +333,7 @@ def test_another_caller_named_raises_an_event(monkeypatch):
     ledger, a, _, _ = ledger_with()
     run(ledger.start(1, "platform-a/report-writer", "m", "chat", CHAT))
     ledger.note_report(1, report(alias="platform-a/sql-helper"), None)
-    assert sent and sent[0]["type"] == "litellm_named_another_caller"
+    assert sent and sent[0]["type"] == "engine_named_another_caller"
 
 
 def test_the_model_kind_comes_from_the_model_rules():
@@ -341,8 +366,8 @@ def test_litellm_calling_another_model_is_recorded_and_raises_an_event(monkeypat
     ledger.stop_all()  # no report from LiteLLM: not known
     run(a.drain_once())
     finals = [e for e in a.keeper.entries if e["phase"] == "final"]
-    assert [f["litellm_model_matches"] for f in finals] == [False, None]
-    assert [e["type"] for e in sent] == ["litellm_called_another_model"] and sent[0]["model"] == "local-model"
+    assert [f["engine_model_matches"] for f in finals] == [False, None]
+    assert [e["type"] for e in sent] == ["engine_called_another_model"] and sent[0]["model"] == "local-model"
 
 
 def test_model_rule_refusals_carry_the_model_and_fold_per_model():
@@ -459,7 +484,7 @@ def test_litellm_prompt_comparison():
     ledger.note_end(2, 200, False)
     run(a.drain_once())
     finals = [e for e in a.keeper.entries if e.get("phase") == "final"]
-    assert [f["litellm_prompt_matches"] for f in finals] == [True, False]
+    assert [f["engine_prompt_matches"] for f in finals] == [True, False]
 
 
 def test_streamed_completion_answers_use_the_message_content():
@@ -547,7 +572,7 @@ def test_a_file_owned_by_another_user_is_refused_plainly(tmp_path, monkeypatch):
     assert "another user" in str(e.value)
 
 
-def test_litellm_model_matches_compares_the_address_and_keeps_a_mismatch(monkeypatch):
+def test_engine_model_matches_compares_the_address_and_keeps_a_mismatch(monkeypatch):
     from gateway.comptech import events
 
     sent = []
@@ -566,9 +591,9 @@ def test_litellm_model_matches_compares_the_address_and_keeps_a_mismatch(monkeyp
     ledger.note_report(3, {**report(), "api_base": "http://VLLM:8000/v1/"}, None)
     ledger.note_end(3, 200, False)
     run(a.drain_once())
-    finals = {e["call"]: e["litellm_model_matches"] for e in a.keeper.entries if e["phase"] == "final"}
+    finals = {e["call"]: e["engine_model_matches"] for e in a.keeper.entries if e["phase"] == "final"}
     assert [finals[n] for n in sorted(finals)] == [False, None, True]
-    assert [e["type"] for e in sent] == ["litellm_called_another_model"]  # once, for the first mismatch
+    assert [e["type"] for e in sent] == ["engine_called_another_model"]  # once, for the first mismatch
 
 
 def test_model_mismatch_edges(monkeypatch):
@@ -602,12 +627,12 @@ def test_model_mismatch_edges(monkeypatch):
     ledger.note_report(4, {**good, "api_base": "http://relay.svc:8000/v1"}, None)
     ledger.note_report(4, {**good, "api_base": "http://relay.svc:8000/v1"}, None)
     run(a.drain_once())
-    finals = {e["call"]: e["litellm_model_matches"] for e in a.keeper.entries if e["phase"] == "final"}
+    finals = {e["call"]: e["engine_model_matches"] for e in a.keeper.entries if e["phase"] == "final"}
     assert [finals[n] for n in sorted(finals)] == [False, True, False, True]
-    model_events = [e for e in sent if e["type"] == "litellm_called_another_model"]
+    model_events = [e for e in sent if e["type"] == "engine_called_another_model"]
     assert len(model_events) == 3 and model_events[-1]["after_final"] is True
     # Finished calls are forgotten after a while.
     clock.now += records.LATE_REPORT_SECONDS
     ledger.sweep()
     ledger.note_report(4, {**good, "api_base": "http://relay.svc:8000/v1"}, None)
-    assert len([e for e in sent if e["type"] == "litellm_called_another_model"]) == 3
+    assert len([e for e in sent if e["type"] == "engine_called_another_model"]) == 3

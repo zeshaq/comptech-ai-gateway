@@ -5,8 +5,11 @@ Run with:
 
 Order matters:
 0. The connection check (egress.py) is installed before anything else, so every
-   connection from here on is judged by its address.
-1. The guard runs next, before LiteLLM is imported (see guard.py).
+   connection from here on is judged by its address. Then the engine's own settings
+   are set inside this process (engine_settings.py), after a copy of the environment
+   as given from outside is kept for the guard.
+1. The guard runs next, before LiteLLM is imported (see guard.py). Then both output
+   streams are wrapped, so no line shows the engine's name (logs.py).
 2. ``gateway.main`` (upstream) builds the app and trims its routes at start-up.
    The guard runs again right after that import. Then the settings and rules
    files are read once and checked again, traffic forwarding must be off, and
@@ -30,9 +33,17 @@ from gateway.comptech import egress
 
 egress.install()
 
+from gateway.comptech import engine_settings  # noqa: E402
+
+engine_settings.apply()  # before the engine is imported: it reads these while it loads
+
 from gateway.comptech import guard  # noqa: E402
 
-guard.enforce()
+guard.enforce()  # its refusals may name a setting the operator gave, so they print before the wrapping below
+
+from gateway.comptech import logs as _logs  # noqa: E402
+
+_logs.guard_output_streams()
 
 import os as _os  # noqa: E402
 import signal as _signal  # noqa: E402
@@ -71,7 +82,9 @@ hide_details()
 from starlette.types import Lifespan  # noqa: E402
 
 from gateway.comptech.allowlist import is_allowed  # noqa: E402
-from gateway.comptech.checks import after_start_up_problems, callback_classes, loop_problem  # noqa: E402
+from gateway.comptech.checks import (  # noqa: E402
+    after_start_up_problems, callback_classes, engine_settings_problems, loop_problem,
+)
 from gateway.comptech import events as _events  # noqa: E402
 from gateway.comptech import records as _records  # noqa: E402
 from gateway.comptech.events import RefusalEvents  # noqa: E402
@@ -82,6 +95,9 @@ from gateway.comptech.usage import UsageRecorder  # noqa: E402
 from gateway.comptech.signin import SignIn, build_issuers  # noqa: E402
 from gateway.main import app as litellm_app  # noqa: E402
 
+# The engine is loaded: name its new loggers and point its new log handlers at the guarded streams.
+_logs.rename_engine_loggers()
+_logs.guard_output_streams()
 guard.enforce()
 
 # Read both files once more and check exactly what was read, then build from it: a file rewritten during
@@ -194,6 +210,9 @@ async def _comptech_lifespan(
                     ids.setdefault(deployment.get("model_name"), set()).add(str(deployment_id))
             LEDGER.deployment_ids = {name: frozenset(v) for name, v in ids.items()}
         problems = after_start_up_problems(proxy_server, os.environ, MODEL_NAMES, litellm, expected_hosts=RULES.hosts)
+        from litellm.llms.custom_httpx import http_handler
+
+        problems += engine_settings_problems(os.environ, http_handler.headers)
         loop_reason = loop_problem(asyncio.get_running_loop())
         if loop_reason:
             problems.append(loop_reason)
@@ -202,7 +221,8 @@ async def _comptech_lifespan(
         # Each platform's record keeper must take a start note, or nothing could be recorded.
         if not problems:
             for platform in PLATFORMS.values():
-                note = platform.make("gateway_started", start_up_id=START_UP_ID, on_keeper_failure=(
+                note = platform.make("gateway_started", start_up_id=START_UP_ID, record_version=_records.RECORD_VERSION,
+                                     on_keeper_failure=(
                     "refuse" if platform.refuse else "allow"), keep_text=sorted(platform.keep_text),
                     at=_records.utc_text(time.time()), **RULES.start_note(platform.label))
                 if not await platform.write_now(note):
@@ -218,7 +238,9 @@ async def _comptech_lifespan(
             f"comptech-gateway: premium_user={proxy_server.premium_user!r} routes=" + json.dumps(route_paths(app_)),
             flush=True,
         )
-        print("comptech-gateway: callbacks=" + json.dumps(sorted(callback_classes(litellm))), flush=True)
+        # Class names only, without the engine's module paths.
+        print("comptech-gateway: callbacks=" + json.dumps(sorted(c.rsplit(".", 1)[-1] for c in callback_classes(litellm))),
+              flush=True)
         refreshers = [asyncio.create_task(f.run(), name=f"keys-{f.label}") for f in SIGNIN.fetchers()]
         refreshers.append(asyncio.create_task(_housekeeping(), name="housekeeping"))
         refreshers += [asyncio.create_task(p.run(), name=f"records-{p.label}") for p in PLATFORMS.values()]

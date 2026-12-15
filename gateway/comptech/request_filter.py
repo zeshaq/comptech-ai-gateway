@@ -26,6 +26,9 @@ Every request passes through ``RequestFilter`` before LiteLLM sees it:
   application, from the same rules; LiteLLM never answers it.
 - **Answer headers:** only a short list goes back. LiteLLM adds headers that
   name the model server's address (``x-litellm-model-api-base``) and more.
+- **Answers to model calls** (answers.py): an error from the engine (LiteLLM) is
+  replaced by our own, from a fixed table; a stream passes frame by frame, only
+  frames in OpenAI's shape. No text of the engine's reaches a caller.
 
 A refusal is a plain JSON answer; the request never reaches LiteLLM.
 """
@@ -42,6 +45,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from gateway.comptech.allowlist import COMPTECH_EXACT_PATHS
+from gateway.comptech.answers import AnswerGuard
 from gateway.comptech.body_rules import BodyError, check_body
 from gateway.comptech.limits import Limiter, LimitError, estimate
 from gateway.comptech.model_rules import ModelRules
@@ -326,15 +330,23 @@ class RequestFilter:
                 caller_left.append(True)  # the caller went away before the answer was complete
             return message
 
+        outgoing = _filter_answer_headers(send_and_note)
+        # Model calls: the engine's errors and stream frames are judged before anything reaches the caller.
+        answer = AnswerGuard(outgoing) if data is not None else None
         try:
             await self.inner({**scope, "headers": headers, "state": state}, receive_and_note,
-                             _filter_answer_headers(send_and_note))
+                             answer if answer is not None else outgoing)
         finally:
-            status = answer_status[0] if answer_status else None
+            # Limits and the record's outcome follow the engine's own status; the record also keeps what the
+            # caller got and the error table's row.
+            status = answer.engine_status if answer is not None else (answer_status[0] if answer_status else None)
             if reservation is not None:
                 self.limiter.end(reservation, status)
                 if self.ledger is not None:
-                    self.ledger.note_end(reservation, status, bool(caller_left))
+                    changed = answer is not None and answer.answer_status != answer.engine_status
+                    self.ledger.note_end(reservation, status, bool(caller_left),
+                                         answer_status=answer.answer_status if changed else None,
+                                         error_kind=answer.error_kind if answer is not None else None)
 
     async def _check(self, scope: Scope, receive: Receive, counted: list):
         """Raise _Refusal, or return (identity, checked body data, body size); data is None for a GET,

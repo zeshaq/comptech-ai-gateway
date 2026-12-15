@@ -91,7 +91,9 @@ Plan: `docs/comptech/plan-step-1.md`. Licence findings: `docs/comptech/feature-l
 |---|---|
 | `gateway/comptech/__init__.py` | New package |
 | `gateway/comptech/main.py` | Entry point `gateway.comptech.main:app`: guard, upstream app, guard again, Comptech route trim, checks after start-up, request filter |
-| `gateway/comptech/guard.py` | Start-up guard: no licence by any route, no enterprise modules, strong master key, offline settings exactly on, `LITELLM_MODE=PRODUCTION`, no `.env`, no proxy settings, an allow-list for the settings file, local model servers at local addresses only |
+| `gateway/comptech/guard.py` | Start-up guard: no licence by any route, no enterprise modules, strong master key (`COMPTECH_GW_MASTER_KEY`), no engine setting (`LITELLM_*`) given from outside, the engine's settings exactly as set inside, no `.env`, no proxy settings, an allow-list for the settings file, local model servers at local addresses only |
+| `gateway/comptech/engine_settings.py` | The engine's own settings (the offline settings, its mode, the `User-Agent` the model server sees), set inside the process before the engine loads, not in the image; keeps the environment as given from outside for the guard |
+| `gateway/comptech/answers.py` | What callers get back from model calls: the engine's errors replaced by a fixed table of our own, and streams passed frame by frame, only frames in OpenAI's shape |
 | `gateway/comptech/allowlist.py` | Exact data-plane paths |
 | `gateway/comptech/request_filter.py` | Outermost layer: paths, methods, request and answer headers, and bodies checked at every request |
 | `gateway/comptech/body_rules.py` | Allow-list for model-call bodies, field by field and value by value (text only, function tools) |
@@ -104,17 +106,18 @@ Plan: `docs/comptech/plan-step-1.md`. Licence findings: `docs/comptech/feature-l
 | `gateway/comptech/usage.py` | The usage recorder: a LiteLLM callback reading real token counts from LiteLLM's record of each call |
 | `gateway/comptech/records.py` | The record of every call: file and HTTP keepers, per-platform queues and gates, the call ledger |
 | `gateway/comptech/fingerprint.py` | Fingerprints of prompts and answers (version 1), and an offline tool to compute them |
-| `gateway/comptech/logs.py` | Log filters: LiteLLM's and uvicorn's lines without prompt text, addresses, query strings or tracebacks |
+| `gateway/comptech/logs.py` | Log filters: the engine's and uvicorn's lines without prompt text, addresses, query strings or tracebacks; the engine's loggers renamed "engine"; both output streams wrapped as the last line of defence against the engine's name |
 | `gateway/comptech/egress.py` | Connection check: an audit hook judging every connection, datagram and name lookup (private addresses and approved model hosts only, then only the endpoints the rules file names, with names fixed at their first lookup and a self-test at start; reverse lookups refused), and no redirects in httpx, httpx2 or requests |
 | `gateway/comptech/config.yaml` | Default settings, no hosted model |
 | `gateway/comptech/Dockerfile` | Image built without `enterprise/`, pinned base, packages and hashes |
-| `gateway/comptech/Dockerfile.dockerignore` | Build context limited to `gateway/` and `litellm/`, without upstream's sample settings files |
+| `gateway/comptech/Dockerfile.dockerignore` | Build context limited to `gateway/`, `litellm/`, `LICENSE` and `NOTICE`, without upstream's sample settings files |
 | `gateway/comptech/image-packages.txt` | The packages the image must hold; checked by tests and `check-reproducible.sh` |
 | `gateway/comptech/apk-packages.txt` | Pinned Wolfi packages |
 | `gateway/comptech/requirements.txt` | Hashed Python packages from `uv.lock`, without `litellm-enterprise` |
 | `gateway/comptech/make_requirements.py` | Makes `requirements.txt` |
 | `gateway/comptech/check-reproducible.sh` | Two no-cache builds compared |
-| `gateway/comptech/README.md` | How to build, run and test |
+| `gateway/comptech/README.md` | How it is built and checked (the engineering page) |
+| `gateway/comptech/OPERATING.md` | The operator's guide: settings, the rules file, records, errors, the model server; names nothing of the engine |
 
 ## Comptech model server (`model-server/`, step 6)
 
@@ -130,3 +133,15 @@ New files only, outside `gateway/` so they never enter the gateway image. Plan: 
 | `model-server/weights.lock` | The lock file: the model the owner chose (`Qwen/Qwen3.5-4B`), its revision, every file with its size and SHA-256, and its licence |
 | `model-server/licences/Apache-2.0.txt`, `MIT.txt` | The standard licence texts a model's licence file is compared with |
 | `model-server/env.example` | The settings `model-server/.env` needs (never committed) |
+
+## No visible "LiteLLM" (`docs/comptech/plan-no-litellm-name.md`)
+
+The gateway's image shows LiteLLM's name nowhere a caller, the model server or an operator meets it, except the licence notice (`LICENSE`, `NOTICE`, copied unchanged into the image at `/app`). The package keeps its name `litellm` inside the code: the owner decided so (15 December 2026), to keep upstream merges easy.
+
+| File | Change |
+|---|---|
+| `README.md` | Replaced by the Comptech AI Gateway's own front page, with a licence section naming LiteLLM and Berri AI |
+| `.gitattributes` | `README.md merge=ours`: an upstream merge keeps our front page. Each clone needs, once: `git config merge.ours.driver true` |
+| `deploy/pipelines/10-pipeline.yaml`, `README.md` | The cluster pipeline builds `gateway/comptech/Dockerfile` (not upstream's full image with `enterprise/`) and checks every layer for enterprise code before tagging |
+| Settings | `LITELLM_MASTER_KEY` became `COMPTECH_GW_MASTER_KEY`; `general_settings.master_key` must name it |
+| Records | `litellm_named_caller`, `litellm_prompt_matches`, `litellm_model_matches` became `engine_*`; the events `litellm_named_another_caller` and `litellm_called_another_model` became `engine_*`; `error_kind` and `engine_status` were added; start notes say `record_version: 2` |

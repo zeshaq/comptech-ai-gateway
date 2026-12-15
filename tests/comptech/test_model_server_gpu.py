@@ -109,7 +109,7 @@ def test_records_say_own_matching_and_counted(gpu):
     finals = answered_finals(gpu)
     assert len(finals) == count + 2
     for entry in finals:
-        assert entry["model_kind"] == "own" and entry["litellm_model_matches"] is True, entry
+        assert entry["model_kind"] == "own" and entry["engine_model_matches"] is True, entry
         assert entry["prompt_tokens"] > 0 and entry["completion_tokens"] > 0, entry
 
 

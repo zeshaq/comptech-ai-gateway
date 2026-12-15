@@ -532,8 +532,8 @@ class RecordingLedger:
         self.hosts = getattr(self, "hosts", []) + [model_host]
         return True
 
-    def note_end(self, rid, status, caller_left):
-        pass
+    def note_end(self, rid, status, caller_left, answer_status=None, error_kind=None):
+        self.ends = getattr(self, "ends", []) + [(status, answer_status, error_kind)]
 
 
 def rules_client(rules=None, identity=IDENTITY):

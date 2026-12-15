@@ -30,6 +30,14 @@ RECORDS: list = []  # the stub's HTTP record keeper: every entry it accepted, du
 RECORD_POSTS: dict = {}  # how many times each idempotency key was posted
 RECORDS_STATE = {"flaky": False}  # "records-flaky": the first POST of each entry answers 500
 CHAT_STATE = {"fail": False, "slow": False, "echo_fail": False}  # "fail-chat": model calls answer 500; "slow-chat": they wait 6 s
+# Other ways to fail (plan-no-litellm-name.md, point 1), set with /control/mode-<name>, cleared by /control/serve-chat:
+# answer-400/401/404/429 (that status, with text naming the engine and an address), broken (200, not JSON),
+# drop (close the connection with no answer), stream-break (a stream that stops after one chunk), and
+# stream-error (a stream with an error frame after one chunk).
+MODES = ("answer-400", "answer-401", "answer-404", "answer-429", "broken", "drop", "stream-break", "stream-error")
+MODE = {"name": None}
+# Every model call the stub received: its path, headers and body, so tests can see what the model server saw.
+SEEN_REQUESTS: list = []
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -56,6 +64,9 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/seen":
             with COUNTS_LOCK:
                 self._send(200, list(SEEN_AUTHORIZATION))
+        elif self.path == "/seen-requests":
+            with COUNTS_LOCK:
+                self._send(200, list(SEEN_REQUESTS))
         elif self.path == "/jwks":
             with COUNTS_LOCK:
                 COUNTS["/jwks"] += 1
@@ -71,7 +82,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         length = int(self.headers.get("content-length", 0))
-        request = json.loads(self.rfile.read(length) or b"{}")
+        raw = self.rfile.read(length)
+        request = json.loads(raw or b"{}")
+        if self.path.startswith("/v1/"):
+            with COUNTS_LOCK:
+                SEEN_REQUESTS.append({"path": self.path, "headers": dict(self.headers.items()),
+                                      "body": raw.decode("utf-8", "replace")})
         if self.path == "/records-api":
             if not (self.headers.get("authorization") or "").startswith("Bearer record-token-"):
                 self._send(401, {"error": "no token"})
@@ -95,13 +111,47 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/control/"):
             if self.path in ("/control/hang-jwks", "/control/serve-jwks"):
                 JWKS_STATE["hang"] = self.path == "/control/hang-jwks"
+            if self.path.startswith("/control/mode-") and self.path.removeprefix("/control/mode-") in MODES:
+                MODE["name"] = self.path.removeprefix("/control/mode-")
             if self.path in ("/control/fail-chat", "/control/slow-chat", "/control/echo-fail-chat", "/control/serve-chat"):
+                MODE["name"] = None
                 CHAT_STATE["fail"] = self.path == "/control/fail-chat"
                 CHAT_STATE["slow"] = self.path == "/control/slow-chat"
                 CHAT_STATE["echo_fail"] = self.path == "/control/echo-fail-chat"
             if self.path in ("/control/records-flaky", "/control/records-steady"):
                 RECORDS_STATE["flaky"] = self.path == "/control/records-flaky"
             self._send(200, {"ok": True})
+            return
+        mode = MODE["name"] if self.path.startswith("/v1/") else None
+        if mode and mode.startswith("answer-"):
+            status = int(mode.removeprefix("answer-"))
+            self._send(status, {"error": {"message": f"litellm-like text from http://stub:8000 ({status})", "code": status}})
+            return
+        if mode == "broken":
+            data = b"this is not json from http://stub:8000"
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        if mode == "drop":
+            self.close_connection = True
+            self.connection.shutdown(2)
+            return
+        if mode in ("stream-break", "stream-error") and request.get("stream"):
+            self.send_response(200)
+            self.send_header("content-type", "text/event-stream")
+            self.end_headers()
+            chunk = {"id": "stub-1", "object": "chat.completion.chunk", "created": 0, "model": request.get("model"),
+                     "choices": [{"index": 0, "delta": {"role": "assistant", "content": REPLY}, "finish_reason": None}]}
+            self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+            if mode == "stream-error":
+                self.wfile.write(b'data: {"error": {"message": "the model server broke at http://stub:8000"}}\n\n')
+            self.wfile.flush()
+            self.close_connection = True
+            if mode == "stream-break":
+                self.connection.shutdown(2)
             return
         if CHAT_STATE["echo_fail"] and self.path.startswith("/v1/"):
             # A model server whose error echoes the request, as validation errors do.

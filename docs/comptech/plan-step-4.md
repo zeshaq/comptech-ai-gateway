@@ -104,7 +104,7 @@ Guard rules: `record` required; exactly one of `file` or `url`; `file` under `/r
 | 2 | Image: a read-only keeper folder or an HTTP keeper answering 500 refuses calls with 503 and gives back limits; the other platform keeps working; the probes stay 200; with `allow` the call runs with an event. Unit: gate limits (60 seconds, 1,000 entries, 50 MB) with an injected clock, and recovery. |
 | 3 | Unit: fingerprint definition, per-application keys, the offline tool. Image: canary strings in the prompt, answer, `user` field, token and a model error body appear in no keeper entry and no log line; with `keep_text` on, only that application's records hold text. |
 | 4 | Image: a limit refusal flood gives one refusal record and a folded count. |
-| 5 | Image: `litellm_named_caller` is true. |
+| 5 | Image: `engine_named_caller` is true. |
 | 6 | Unit: file keeper (append, batch flush, rotation, 0600, no symbolic link); HTTP keeper (2xx only, time limit, no redirects, token, idempotency key). Image: the HTTP keeper against the stub, a retried entry stored once; a killed gateway leaves a write-ahead explained by the next start note. |
 | 7 | Unit: the outcome table. Image: a caller leaving a stream gives `caller_left`; a shutdown gives `gateway_stopped` finals. |
 
@@ -155,7 +155,7 @@ The review confirmed the core: no model call ran without a write-ahead record; r
 | 6 | The guard compared setting names, not values. | Keys, tokens, files and keeper addresses (normalised) are compared by value across platforms. |
 | 7 | A full disk left half a line. | A failed write is cut back to the earlier size. |
 | 8 | Shutdown waited without limit for open calls, and drained platforms one after another. | uvicorn's graceful stop is limited to 20 seconds (`gateway_stopped` finals for calls still running); platforms drain together. README: give the container a stop grace period of at least 40 seconds. Image test: a stop during a call writes a `gateway_stopped` final. |
-| 9 | `litellm_named_caller` proved little on its own. | Final records also say whether the messages LiteLLM recorded match the write-ahead's (`litellm_prompt_matches`, chat calls). |
+| 9 | `engine_named_caller` proved little on its own. | Final records also say whether the messages LiteLLM recorded match the write-ahead's (`engine_prompt_matches`, chat calls). |
 | 10 | Cost was always 0.0. | 0.0 (a model with no price) is recorded as unknown (`null`). |
 | 11 | Calls refused by the keeper's gate left no record; `/records` passed with no volume mounted. | Gate refusals are recorded (folded) once the keeper is back; the guard requires a separate volume at `/records`. |
 | 12 | Tests that passed with the property broken. | Answer fingerprints checked against the definition; the shutdown test has an open call; the HTTP keeper test forces retries and counts posts; unit tests for the deadline, the gate, pacing, per-platform numbers, the prompt comparison, the half-line cut, value comparisons and the volume check. |

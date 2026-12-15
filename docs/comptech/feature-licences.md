@@ -149,3 +149,12 @@ These matter for the data-plane image.
 
 - Re-run these checks after each upstream merge. A simple test can help: count imports of `litellm_enterprise` and `enterprise`, `premium_user` checks and reads of `LITELLM_LICENSE`, and fail when a count changes.
 - Before a bank uses the gateway, a lawyer reads the licence (owner's rule 1).
+
+## No visible "LiteLLM" (15 December 2026)
+
+Checked for `docs/comptech/plan-no-litellm-name.md`. No new LiteLLM feature is used; these are plain MIT code, not gated:
+
+- **`LITELLM_USER_AGENT`** (`litellm/llms/custom_httpx/http_handler.py:147-166`): the `User-Agent` the engine's own HTTP client sends, read once while the engine loads (`headers` at line 166). Set to `comptech-ai-gateway/1` by `gateway/comptech/engine_settings.py` before the engine is imported; `checks.py` confirms after start-up that the client took it. Chat and embedding calls to the model server carry it. Completions go through the OpenAI client inside the engine, which sends its own `AsyncOpenAI/Python <version>`: it names no engine, and was left as it is.
+- **The offline settings and `LITELLM_MODE`** are the same settings as before (see "Offline settings" in BRANDING.md), now set inside the process instead of in the image's `ENV`. The engine reads them from the process environment, so the effect is the same; the guard refuses any of them given from outside.
+- **`general_settings.master_key: os.environ/COMPTECH_GW_MASTER_KEY`**: the settings file may name any environment setting for the master key (`litellm/proxy/proxy_server.py`, where the settings file's `master_key` is read). Without the setting, the engine reads `LITELLM_MASTER_KEY` itself (`litellm/proxy/auth/master_key_boot_check.py:17`), so the guard requires it.
+- **Error answers and streams** are judged by the gateway's own request filter (`gateway/comptech/answers.py`), outside the engine: no engine feature is used or changed. The engine's stream error shapes were read from `litellm/proxy/proxy_server.py` (`async_data_generator`, from line 10422): a raw `data: <error text>` frame, an error object, and a fallback event. None of them passes.

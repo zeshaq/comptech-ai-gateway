@@ -6,12 +6,13 @@ Rules from CLAUDE.md that this file keeps:
 - clean-up removes only the IDs this run created, never by name filter, never ``prune``;
 - every wait polls for a condition with a deadline, never a fixed sleep;
 - the master key never appears on a command line: it is passed by name
-  (``-e LITELLM_MASTER_KEY``) through the docker client's environment, and the
+  (``-e COMPTECH_GW_MASTER_KEY``) through the docker client's environment, and the
   probe reads it on stdin.
 """
 
 import ipaddress
 import json
+import re
 import os
 import random
 import secrets
@@ -149,6 +150,17 @@ def run_once(
         docker("rm", "-f", cid or name, check=False)
 
 
+# The engine's name, and its maker's (plan-no-litellm-name.md, point 3). A refusal may name a setting an operator
+# gave (LITELLM_..., in capitals) so it can be removed: that is the one stated exception.
+_ENGINE_NAME = re.compile(r"litellm|berri|\[engine\]", re.IGNORECASE)
+_OPERATOR_SETTING = re.compile(r"LITELLM_[A-Z_]+")
+
+
+def engine_name_lines(text: str) -> list[str]:
+    """Lines of a gateway's log that show the engine's name, or that the last line of defence had to change."""
+    return [line for line in text.splitlines() if _ENGINE_NAME.search(_OPERATOR_SETTING.sub("", line))]
+
+
 class Stack:
     def __init__(
         self,
@@ -249,7 +261,7 @@ class Stack:
             # A gateway on two networks checks that it forwards nothing (step 6).
             *(["--sysctl", "net.ipv4.ip_forward=0"] if self.forwarding_off else []),
             *self.gateway_args,
-            "-e", "LITELLM_MASTER_KEY",
+            "-e", "COMPTECH_GW_MASTER_KEY",
             "-e", f"COMPTECH_GW_MODEL_API_BASE={api_base}",
             "-e", "COMPTECH_GW_MODEL_API_KEY",
             "-e", "COMPTECH_GW_EGRESS_LOG=all",
@@ -270,7 +282,7 @@ class Stack:
             args += ["--entrypoint", PYTHON]
             command = ["-c", WITNESS, *(command or ["--host", "0.0.0.0", "--port", "4000", "--loop", "asyncio"])]
         self.gateway = self._run("gw", args, command, env={
-            "LITELLM_MASTER_KEY": self.master_key,
+            "COMPTECH_GW_MASTER_KEY": self.master_key,
             "COMPTECH_GW_RECORD_KEY_PLATFORM_A": self.record_key,
             "COMPTECH_GW_RECORD_TOKEN_PLATFORM_A": "record-token-" + self.run_id + "x" * 8,
             **more_env,
@@ -304,8 +316,14 @@ class Stack:
         return state != "true"
 
     def close(self) -> None:
-        """Remove what this run created, by exact name or ID. Report anything that could not be removed."""
+        """Remove what this run created, by exact name or ID. Report anything that could not be removed.
+        First, the gateway's whole log (both streams) must not show the engine's name: every image test that
+        starts a gateway checks this (plan-no-litellm-name.md, point 3)."""
         failures = []
+        if self.gateway:
+            shown = engine_name_lines(self.logs())
+            if shown:
+                failures.append("the gateway's log shows the engine's name: " + " | ".join(shown[:5]))
         for name in reversed(self.containers):  # exact names, never a filter
             result = docker("rm", "-f", name, check=False)
             if result.returncode != 0 and "No such container" not in result.stderr:
@@ -320,7 +338,7 @@ class Stack:
             self.records_dir.chmod(0o733)
             shutil.rmtree(self.records_dir, ignore_errors=True)
         if failures:
-            raise RuntimeError("clean-up left things behind: " + "; ".join(failures))
+            raise RuntimeError("clean-up found problems: " + "; ".join(failures))
 
     # ----- use -----
     def logs(self) -> str:
@@ -382,6 +400,10 @@ class Stack:
         code = f"import socket\ntry:\n    socket.getaddrinfo({CANARY!r}, 80)\nexcept OSError:\n    pass\n"
         docker("exec", self.gateway, PYTHON, "-c", code, check=False)
         wait_for(lambda: CANARY in self.dns_queries(), 30, "the canary lookup to reach the name-server logger")
+
+    def stub_seen_requests(self) -> list[dict]:
+        """Every model call the stub received: path, headers and body (what the model server saw)."""
+        return json.loads(self.probe("GET", "http://127.0.0.1:8000/seen-requests")["body"])
 
     def stub_counts(self) -> dict[str, int]:
         """How many requests each path of the stub model server has received."""
@@ -613,7 +635,7 @@ class ComposeStack:
         self.started = False
 
     def _env(self) -> dict[str, str]:
-        return {**os.environ, "COMPTECH_GW_IMAGE": self.image, "LITELLM_MASTER_KEY": self.master_key,
+        return {**os.environ, "COMPTECH_GW_IMAGE": self.image, "COMPTECH_GW_MASTER_KEY": self.master_key,
                 "COMPTECH_GW_MODEL_API_KEY": self.model_key, "COMPTECH_GW_RECORD_KEY_PLATFORM_A": self.record_key,
                 "COMPTECH_GW_SIGNIN_DIR": str(self.signin_dir)}
 
@@ -661,7 +683,7 @@ class ComposeStack:
                     "env_file": Tagged("!reset", []),
                     "command": Tagged("!override", command),
                     "environment": {
-                        "LITELLM_MASTER_KEY": "${LITELLM_MASTER_KEY}",
+                        "COMPTECH_GW_MASTER_KEY": "${COMPTECH_GW_MASTER_KEY}",
                         "COMPTECH_GW_RECORD_KEY_PLATFORM_A": "${COMPTECH_GW_RECORD_KEY_PLATFORM_A}",
                         "COMPTECH_GW_MODEL_API_BASE": f"http://{self.model_ip}:8000/v1",
                         "COMPTECH_GW_EGRESS_LOG": "all",
@@ -732,6 +754,10 @@ class ComposeStack:
 
     def close(self) -> None:
         failures = []
+        if self.started:
+            shown = engine_name_lines(self.logs())
+            if shown:
+                failures.append("the gateway's log shows the engine's name: " + " | ".join(shown[:5]))
         result = docker("rm", "-f", self.caller, check=False)
         if result.returncode != 0 and "No such container" not in result.stderr:
             failures.append(f"container {self.caller}: {result.stderr.strip()}")

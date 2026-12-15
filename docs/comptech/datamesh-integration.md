@@ -46,7 +46,7 @@ These are DataMesh's milestone 20 points. Build so that each can be shown by a t
   - its audience: the gateway's own name;
   - that it has not expired.
 - The application is identified by a fixed claim in the token.
-- No shared master key is used by callers. LiteLLM's master key stays inside the gateway's own network, for its own setup only.
+- No shared master key is used by callers. The gateway's master key stays inside the gateway's own network, for its own setup only.
 - Check whether LiteLLM's built-in JWT sign-in is gated as a premium feature. If it is, write a small sign-in hook of your own in `gateway/` instead.
 
 ### 3. Limits per application

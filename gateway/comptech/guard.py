@@ -45,10 +45,10 @@ from typing import Final
 
 import yaml
 
-from gateway.comptech import model_rules, signin
+from gateway.comptech import engine_settings, model_rules, signin
 from gateway.comptech.egress import address_allowed, allow_names
 
-MASTER_KEY_ENV: Final = "LITELLM_MASTER_KEY"
+MASTER_KEY_ENV: Final = "COMPTECH_GW_MASTER_KEY"
 SIGNIN_FILE_ENV: Final = "COMPTECH_GW_SIGNIN_FILE"
 # The shortest gap between early key fetches, in seconds (1 to 3600; 60 when unset).
 EARLY_FETCH_ENV: Final = "COMPTECH_GW_SIGNIN_EARLY_FETCH_SECONDS"
@@ -58,18 +58,12 @@ MIN_MASTER_KEY_LENGTH: Final = 32
 
 # Settings that must be exactly "true": BRANDING.md's offline patch set, plus the
 # switch that makes lazy routes register at start-up so they are trimmed.
-REQUIRED_TRUE_ENV: Final[tuple[str, ...]] = (
-    "LITELLM_OFFLINE_MODE",
-    "LITELLM_LOCAL_MODEL_COST_MAP",
-    "LITELLM_LOCAL_BLOG_POSTS",
-    "LITELLM_DISABLE_LATEST_RELEASE_CHECK",
-    "LITELLM_TELEMETRY_DISABLED",
-    "LITELLM_DONT_SHOW_FEEDBACK_BOX",
-    "LITELLM_DISABLE_LAZY_ROUTES",
-)
-
-# Any value but DEV stops LiteLLM reading a .env file (litellm/_process_defaults.py).
-REQUIRED_EXACT_ENV: Final[Mapping[str, str]] = {"LITELLM_MODE": "PRODUCTION"}
+REQUIRED_TRUE_ENV: Final[tuple[str, ...]] = engine_settings.OFFLINE
+# The engine's other settings with one right value (engine_settings.py sets them all inside the process):
+# its mode (any value but DEV stops it reading a .env file) and the User-Agent the model server sees.
+REQUIRED_EXACT_ENV: Final[Mapping[str, str]] = {
+    name: value for name, value in engine_settings.SETTINGS.items() if name not in engine_settings.OFFLINE
+}
 
 # Environment names that must not be present at all, with the reason.
 FORBIDDEN_ENV: Final[Mapping[str, str]] = {
@@ -140,8 +134,8 @@ def check_environment(environ: Mapping[str, str]) -> list[str]:
     for name in sorted(environ):
         if LICENCE_MARKER in name.upper():
             problems.append(
-                f"{name} is set. Remove it: a LiteLLM licence turns on paid features and calls "
-                "license.litellm.ai, even when empty."
+                f"{name} is set. Remove it: a licence for the engine turns on paid features and calls "
+                "its maker's licence server, even when empty."
             )
     for name, reason in FORBIDDEN_ENV.items():
         if name in environ:
@@ -157,7 +151,7 @@ def check_environment(environ: Mapping[str, str]) -> list[str]:
         ):
             problems.append(
                 f"{name} is set. Remove it: only known settings and {OWN_ENV_PREFIX}* may be in this gateway's "
-                "environment, because LiteLLM acts on many others without a settings-file entry."
+                "environment, because the engine acts on many others without a settings-file entry."
             )
     for name in REQUIRED_TRUE_ENV:
         if environ.get(name) != "true":
@@ -167,15 +161,15 @@ def check_environment(environ: Mapping[str, str]) -> list[str]:
             problems.append(f"{name} must be {value!r}, the image's own value, or unset.")
     for name in sorted(environ):
         if (name.startswith(OWN_ENV_PREFIX) or name == MASTER_KEY_ENV) and environ[name].strip().lower().startswith(REFERENCE_PREFIXES):
-            problems.append(f"{name} holds a reference ({environ[name].split('/', 1)[0]}/...). LiteLLM would resolve it again, for example by fetching a cloud token.")
+            problems.append(f"{name} holds a reference ({environ[name].split('/', 1)[0]}/...). The engine would resolve it again, for example by fetching a cloud token.")
     for name, value in REQUIRED_EXACT_ENV.items():
         if environ.get(name) != value:
-            problems.append(f'{name} must be exactly "{value}", so LiteLLM never reads a .env file.')
+            problems.append(f'{name} must be exactly "{value}", the value the gateway sets for the engine.')
     key = environ.get(MASTER_KEY_ENV, "")
     if len(key) < MIN_MASTER_KEY_LENGTH or key.startswith("os.environ/"):
         problems.append(
             f"{MASTER_KEY_ENV} must be set to a random secret of at least {MIN_MASTER_KEY_LENGTH} characters. "
-            "Without one, LiteLLM answers anyone."
+            "Without one, the engine answers anyone."
         )
     if not environ.get(SIGNIN_FILE_ENV):
         problems.append(f"{SIGNIN_FILE_ENV} must name the rules file: callers sign in with tokens, and it holds the model rules.")
@@ -186,7 +180,7 @@ def check_environment(environ: Mapping[str, str]) -> list[str]:
     if not path:
         problems.append("CONFIG_FILE_PATH must name the settings file.")
     elif not path.lower().endswith(SETTINGS_ENDINGS):
-        problems.append("CONFIG_FILE_PATH must end in .yaml or .yml. LiteLLM silently ignores any other file.")
+        problems.append("CONFIG_FILE_PATH must end in .yaml or .yml. The engine silently ignores any other file.")
     return problems
 
 
@@ -293,10 +287,10 @@ def check_model(entry: object, environ: Mapping[str, str], resolve=None) -> list
         problems.append(f"The model name {label} must be 1 to 64 ASCII letters, digits, dots, underscores, colons or hyphens.")
     params = entry.get("litellm_params")
     if not isinstance(params, Mapping):
-        return problems + [f"The model {label} needs litellm_params."]
+        return problems + [f"The model {label} needs its settings (where it is and how to reach it)."]
     extra = _unexpected(params, ALLOWED_MODEL_PARAMS)
     if extra:
-        problems.append(f"The model {label} has litellm_params this gateway does not accept: {', '.join(extra)}.")
+        problems.append(f"The model {label} has settings this gateway does not accept: {', '.join(extra)}.")
     model = params.get("model")
     if not isinstance(model, str) or not model.startswith(LOCAL_PROVIDERS):
         problems.append(
@@ -306,8 +300,8 @@ def check_model(entry: object, environ: Mapping[str, str], resolve=None) -> list
     address = _resolve(params.get("api_base"), environ)
     if not address:
         problems.append(
-            f"The model {label} has no address (litellm_params.api_base, or the environment setting it names, "
-            "is empty). LiteLLM would send its calls to a hosted service."
+            f"The model {label} has no address (its api_base, or the environment setting it names, "
+            "is empty). The engine would send its calls to a hosted service."
         )
     else:
         reason = local_address_problem(address)
@@ -354,7 +348,7 @@ def check_settings(settings: object, environ: Mapping[str, str], resolve=None) -
     for where, node, allowed in (
         ("The settings file", settings, ALLOWED_SECTIONS),
         ("general_settings", settings.get("general_settings") or {}, ALLOWED_GENERAL_SETTINGS),
-        ("litellm_settings", settings.get("litellm_settings") or {}, ALLOWED_LITELLM_SETTINGS),
+        ("The settings file's engine section", settings.get("litellm_settings") or {}, ALLOWED_LITELLM_SETTINGS),
     ):
         if not isinstance(node, Mapping):
             problems.append(f"{where} must be a mapping.")
@@ -362,24 +356,27 @@ def check_settings(settings: object, environ: Mapping[str, str], resolve=None) -
         extra = _unexpected(node, allowed)
         if extra:
             problems.append(f"{where} has settings this gateway does not accept: {', '.join(extra)}.")
+    master_reference = f"os.environ/{MASTER_KEY_ENV}"
+    if sum(1 for value in _strings(settings) if value == master_reference) > 1:
+        problems.append(f"Only general_settings.master_key may read {MASTER_KEY_ENV}: the master key never leaves the gateway.")
     for value in _strings(settings):
-        if value.startswith("os.environ/") and value != f"os.environ/{MASTER_KEY_ENV}" and not ENV_REFERENCE.fullmatch(value):
+        if value.startswith("os.environ/") and not ENV_REFERENCE.fullmatch(value):
             problems.append(
                 f"The settings value {value!r} must read the environment as os.environ/{OWN_ENV_PREFIX}NAME. "
-                "LiteLLM treats other forms, such as os.environ/oidc/..., as instructions to fetch cloud tokens."
+                "The engine treats other forms, such as os.environ/oidc/..., as instructions to fetch cloud tokens."
             )
     general = settings.get("general_settings") or {}
     if not isinstance(general, Mapping) or general.get("custom_auth") != HOOK_PATH:
         problems.append(f"general_settings.custom_auth must be exactly {HOOK_PATH}: callers sign in through it.")
     master_key = general.get("master_key") if isinstance(general, Mapping) else None
-    if master_key is not None and master_key != f"os.environ/{MASTER_KEY_ENV}":
+    if master_key != master_reference:
         problems.append(
-            f"general_settings.master_key must be absent or exactly os.environ/{MASTER_KEY_ENV}. "
-            "Never put the key itself in the file."
+            f"general_settings.master_key must be exactly os.environ/{MASTER_KEY_ENV}. "
+            "Never put the key itself in the file; without the setting, the engine looks for a key of its own."
         )
     litellm_settings = settings.get("litellm_settings") or {}
     if not isinstance(litellm_settings, Mapping) or litellm_settings.get("telemetry") is not False:
-        problems.append("litellm_settings.telemetry must be false.")
+        problems.append("The settings file must keep the engine's telemetry off (telemetry: false).")
     models = settings.get("model_list")
     if not isinstance(models, list) or not models:
         problems.append("model_list must list at least one model.")
@@ -494,7 +491,7 @@ def check_enterprise_absent(
         if find_spec(name) is not None:
             problems.append(f"The Python module '{name}' can be found. Enterprise code must not be in this image.")
     if litellm_dir is not None and os.path.lexists(litellm_dir / "proxy" / "enterprise"):
-        problems.append("litellm/proxy/enterprise exists. Enterprise code must not be in this image.")
+        problems.append("The engine's link to the enterprise folder (proxy/enterprise) exists. Enterprise code must not be in this image.")
     return problems
 
 
@@ -504,7 +501,7 @@ def check_no_dotenv(litellm_dir: Path | None, cwd: Path) -> list[str]:
     if litellm_dir is not None:
         places |= {litellm_dir, *litellm_dir.parents}
     return [
-        f"{place / '.env'} exists. Remove it: LiteLLM may read settings from it that the guard never sees."
+        f"{place / '.env'} exists. Remove it: the engine may read settings from it that the guard never sees."
         for place in sorted(places)
         if (place / ".env").exists()
     ]
@@ -661,10 +658,10 @@ def check_hook_not_shadowed(config_path: str) -> list[str]:
     real = os.path.join(os.path.dirname(os.path.abspath(__file__)), "signin_hook.py")
     if os.path.exists(real) and os.path.realpath(shadow) == os.path.realpath(real):
         return [
-            "Move the settings file out of /app: from there LiteLLM would load a second copy of the "
+            "Move the settings file out of /app: from there the engine would load a second copy of the "
             "gateway's sign-in hook as a separate module, which the start-up checks cannot vouch for."
         ]
-    return [f"{shadow} exists. Remove it: LiteLLM would load it in place of the gateway's own sign-in hook."]
+    return [f"{shadow} exists. Remove it: the engine would load it in place of the gateway's own sign-in hook."]
 
 
 def collect_problems(environ: Mapping[str, str]) -> list[str]:
@@ -707,8 +704,12 @@ def stop(problems: list[str]) -> None:
     raise SystemExit(2)
 
 
-def enforce(environ: Mapping[str, str] | None = None) -> None:
-    """Stop the process with a plain message if any check fails."""
-    problems = collect_problems(os.environ if environ is None else environ)
+def enforce(environ: Mapping[str, str] | None = None, outside: Mapping[str, str] | None = None) -> None:
+    """Stop the process with a plain message if any check fails. `outside` is the environment as it came from
+    outside the gateway (engine_settings.apply() keeps it); no engine setting may be in it."""
+    if outside is None and environ is None:
+        outside = engine_settings.outside()
+    problems = (engine_settings.outside_problems(outside) if outside is not None else [])
+    problems += collect_problems(os.environ if environ is None else environ)
     if problems:
         stop(problems)

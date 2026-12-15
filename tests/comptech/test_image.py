@@ -79,7 +79,7 @@ def python_in_image(*command: str, user: str | None = None) -> str:
 def start_and_expect_refusal(env: dict[str, str | None], extra_args: list[str] | None = None,
                              records_volume: bool = True, issuer_changes: dict | None = None) -> str:
     """Start the gateway with this environment; it must stop with exit code 2 before any network use."""
-    merged = {**GOOD_ENV, "LITELLM_MASTER_KEY": TEST_KEY, "COMPTECH_GW_EGRESS_LOG": "all", **env}
+    merged = {**GOOD_ENV, "COMPTECH_GW_MASTER_KEY": TEST_KEY, "COMPTECH_GW_EGRESS_LOG": "all", **env}
     signin_dir = make_signin_dir(model_host="10.247.0.2:8000", issuer_changes=issuer_changes)
     records_dir = tempfile.mkdtemp(prefix="comptech-gw-test-records-")
     os.chmod(records_dir, 0o733)
@@ -174,11 +174,16 @@ def test_premium_is_false(stack):
     [
         ({"LITELLM_LICENSE": ""}, "LITELLM_LICENSE is set"),
         ({"LITELLM_SECRET_AWS_KMS_LITELLM_LICENSE": "x"}, "LITELLM_SECRET_AWS_KMS_LITELLM_LICENSE is set"),
-        ({"LITELLM_MASTER_KEY": None}, "LITELLM_MASTER_KEY must be set"),
+        ({"COMPTECH_GW_MASTER_KEY": None}, "COMPTECH_GW_MASTER_KEY must be set"),
         ({"COMPTECH_GW_MODEL_API_BASE": None}, "has no address"),
         ({"CONFIG_FILE_PATH": "/app/gateway/comptech/README.md"}, "must end in .yaml or .yml"),
-        ({"LITELLM_OFFLINE_MODE": "1"}, 'LITELLM_OFFLINE_MODE must be exactly "true"'),
-        ({"LITELLM_MODE": "DEV"}, 'LITELLM_MODE must be exactly "PRODUCTION"'),
+        # The engine's own settings are set inside the gateway: given from outside, even with the right value,
+        # they stop it (plan-no-litellm-name.md, point 5).
+        ({"LITELLM_OFFLINE_MODE": "1"}, "LITELLM_OFFLINE_MODE is set from outside the gateway"),
+        ({"LITELLM_OFFLINE_MODE": "true"}, "LITELLM_OFFLINE_MODE is set from outside the gateway"),
+        ({"LITELLM_MODE": "DEV"}, "LITELLM_MODE is set from outside the gateway"),
+        ({"LITELLM_USER_AGENT": "x"}, "LITELLM_USER_AGENT is set from outside the gateway"),
+        ({"LITELLM_MASTER_KEY": TEST_KEY}, "LITELLM_MASTER_KEY is set from outside the gateway"),
         ({"LITELLM_WORKER_STARTUP_HOOKS": "x:y"}, "LITELLM_WORKER_STARTUP_HOOKS is set"),
         ({"COMPTECH_GW_MODEL_API_BASE": "https://api.openai.com/v1"}, "its host name is not a local one"),
         ({"HTTPS_PROXY": "http://proxy.internal:3128"}, "HTTPS_PROXY is set"),
@@ -192,7 +197,7 @@ def test_premium_is_false(stack):
         ({"COMPTECH_GW_MODEL_API_BASE": "http://metadata.google.internal/v1"}, "cloud metadata address"),
         ({"COMPTECH_GW_MODEL_API_BASE": "http://ws:8000/v1"}, "'ws' does not resolve"),
         ({"COMPTECH_GW_MODEL_API_BASE": "http://169.254.169.254/v1"}, "not in a private address range"),
-        ({"LITELLM_MASTER_KEY": "oidc/google/" + "x" * 40}, "LITELLM_MASTER_KEY holds a reference"),
+        ({"COMPTECH_GW_MASTER_KEY": "oidc/google/" + "x" * 40}, "COMPTECH_GW_MASTER_KEY holds a reference"),
         ({"COMPTECH_GW_MODEL_API_KEY": "os.environ/oidc/google/x"}, "holds a reference"),
         ({"COMPTECH_GW_MODEL_API_KEY": TEST_KEY}, "would send the master key"),
         ({"COMPTECH_GW_MODEL_API_KEY": "Bearer " + TEST_KEY}, "would send the master key"),
@@ -202,9 +207,10 @@ def test_premium_is_false(stack):
 def test_guard_refuses_in_image(env, message):
     stderr = start_and_expect_refusal(env)
     assert message in stderr
-    # Only the change under test is refused: the good model address is a literal, so there is
-    # one problem for each setting the case changes, and no other.
-    assert 1 <= stderr.count("\n- ") <= len(env), stderr
+    # Only the change under test is refused: the good model address is a literal, so there are at most
+    # two problems for each setting the case changes (an engine setting given from outside is refused as
+    # that, and may also break a rule of its own), and no other.
+    assert 1 <= stderr.count("\n- ") <= 2 * len(env), stderr
 
 
 @pytest.mark.parametrize(
@@ -216,6 +222,7 @@ def test_guard_refuses_in_image(env, message):
         ("general_settings:\n", "general_settings:\n  enable_jwt_auth: true\n", "enable_jwt_auth"),
         ("os.environ/COMPTECH_GW_MODEL_API_KEY", "os.environ/oidc/google/x", "oidc/google/x"),
         ("os.environ/COMPTECH_GW_MODEL_API_KEY", "os.environ/LITELLM_MASTER_KEY", "never the master key"),
+        ("os.environ/COMPTECH_GW_MODEL_API_KEY", "os.environ/COMPTECH_GW_MASTER_KEY", "Only general_settings.master_key"),
     ],
 )
 def test_guard_refuses_settings_in_image(tmp_path, old, new, message):
@@ -646,7 +653,7 @@ def test_a_timeout_keeps_the_day_charged(tmp_path):
     with Stack(IMAGE, config=_config_with_timeout(tmp_path, 2), limits={"tokens_per_day": 1500}) as s:
         s.stub_control("slow-chat")
         answer = s.gateway_call("POST", "/v1/chat/completions", body)
-        assert answer["status"] == 408, answer
+        assert answer["status"] == 504 and "did not answer in time" in answer["body"], answer  # the engine said 408
         s.stub_control("serve-chat")
         wait_for(lambda: "usage_unreported" in s.logs(), 90, "the timed-out call to close with no count")
         later = s.gateway_call("POST", "/v1/chat/completions", body)
@@ -702,12 +709,12 @@ def test_more_than_one_process_refused_in_image():
     try:
         result = run_once(
             IMAGE,
-            ["--network", "none", "--sysctl", "net.ipv4.ip_forward=0", "-e", "LITELLM_MASTER_KEY",
+            ["--network", "none", "--sysctl", "net.ipv4.ip_forward=0", "-e", "COMPTECH_GW_MASTER_KEY",
              "-e", "COMPTECH_GW_MODEL_API_BASE=http://10.247.0.2:8000/v1",
              "-e", "COMPTECH_GW_MODEL_API_KEY=none", "-e", "COMPTECH_GW_SIGNIN_FILE=/signin/signin.yaml",
              "-e", "COMPTECH_GW_RECORD_KEY_PLATFORM_A", "-v", f"{signin_dir}:/signin:ro", "-v", f"{records_dir}:/records"],
             ["--host", "0.0.0.0", "--port", "4000", "--loop", "asyncio", "--workers", "2"],
-            env={"LITELLM_MASTER_KEY": TEST_KEY, "COMPTECH_GW_RECORD_KEY_PLATFORM_A": "r" * 40},
+            env={"COMPTECH_GW_MASTER_KEY": TEST_KEY, "COMPTECH_GW_RECORD_KEY_PLATFORM_A": "r" * 40},
             timeout=240,
         )
     finally:
@@ -750,7 +757,7 @@ def test_every_call_is_recorded_without_text_in_image():
             assert final["model_kind"] == "own" and final["outcome"] == "answered" and final["status"] == 200
             assert isinstance(final["total_tokens"], int) and isinstance(final["duration_ms"], int)
             assert final["prompt_fingerprint"].startswith("hmac-sha256:k1:")
-            assert final["litellm_named_caller"] is True  # step 2's last check
+            assert final["engine_named_caller"] is True  # step 2's last check
         text = json.dumps(entries) + s.logs()
         for secret in (CANARY_PROMPT, CANARY_USER, token, s.master_key, s.record_key, "comptech-stub-reply"):
             assert secret not in text, secret
@@ -849,7 +856,7 @@ def test_answer_fingerprints_follow_the_definition_in_image():
                                   [{"content": "comptech-stub-reply", "reasoning_content": None, "tool_calls": None}])
         assert chat["answer_fingerprint"] == expected
         assert first["answer_fingerprint"] and first["answer_fingerprint"] != second["answer_fingerprint"]
-        assert chat["litellm_prompt_matches"] is True
+        assert chat["engine_prompt_matches"] is True
 
 
 def test_model_error_text_never_reaches_the_log_in_image():
@@ -964,10 +971,10 @@ def test_the_model_rules_in_image(tmp_path):
         # LiteLLM called the checked model at its own address, on every path; a failed call is true or not known.
         answered = [e for e in calls if e["outcome"] == "answered"]
         assert sorted(e["kind"] for e in answered) == ["chat", "chat", "completion", "embedding"], calls
-        assert all(e["litellm_model_matches"] is True for e in answered), answered
+        assert all(e["engine_model_matches"] is True for e in answered), answered
         failed = [e for e in calls if e["outcome"] != "answered"]
-        assert len(failed) == 1 and failed[0]["litellm_model_matches"] in (True, None), failed
-        assert "litellm_called_another_model" not in json.dumps(s.record_entries())
+        assert len(failed) == 1 and failed[0]["engine_model_matches"] in (True, None), failed
+        assert "engine_called_another_model" not in json.dumps(s.record_entries())
         note = next(e for e in s.record_entries() if e.get("entry") == "gateway_started")
         assert note["models"] == RELAY_MODELS
         assert note["model_rules"]["applications"]["sql-helper"] == {"model_kinds": [], "models": []}
@@ -1011,17 +1018,17 @@ def test_image_command_starts_on_python_loop():
         assert "Run it with --loop asyncio" not in s.logs()
 
 
-def test_offline_settings_baked():
-    env = json.loads(docker("image", "inspect", "-f", "{{json .Config.Env}}", IMAGE).stdout)
-    values = dict(e.split("=", 1) for e in env)
-    for name in (
-        "LITELLM_OFFLINE_MODE", "LITELLM_LOCAL_MODEL_COST_MAP", "LITELLM_LOCAL_BLOG_POSTS",
-        "LITELLM_DISABLE_LATEST_RELEASE_CHECK", "LITELLM_TELEMETRY_DISABLED",
-        "LITELLM_DONT_SHOW_FEEDBACK_BOX", "LITELLM_DISABLE_LAZY_ROUTES",
-    ):
-        assert values.get(name) == "true", name
-    assert values.get("LITELLM_MODE") == "PRODUCTION"
-    assert not any("LITELLM_LICENSE" in name for name in values)
+def test_engine_settings_are_not_in_the_image():
+    """The engine's settings are set inside the gateway (engine_settings.py): docker inspect and docker history
+    of the image show none of them, nor the engine's name anywhere (plan-no-litellm-name.md, point 5).
+    The positive check first: what is read holds the image's own settings and command."""
+    inspected = docker("image", "inspect", IMAGE).stdout
+    history = docker("history", "--no-trunc", "--format", "{{.CreatedBy}}", IMAGE).stdout
+    config = json.loads(inspected)[0]["Config"]
+    assert "CONFIG_FILE_PATH=/app/gateway/comptech/config.yaml" in config["Env"]
+    assert "gateway.comptech.main:app" in json.dumps(config["Entrypoint"]) and "CONFIG_FILE_PATH" in history
+    for text in (inspected, history):
+        assert "litellm" not in text.lower() and "berri" not in text.lower()
 
 
 # ----- point 6: safe to run -----

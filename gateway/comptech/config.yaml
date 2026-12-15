@@ -10,7 +10,7 @@ model_list:
       api_key: os.environ/COMPTECH_GW_MODEL_API_KEY
 
 general_settings:
-  master_key: os.environ/LITELLM_MASTER_KEY
+  master_key: os.environ/COMPTECH_GW_MASTER_KEY
   # Callers sign in with tokens, checked by the request filter; this hook passes LiteLLM
   # the checked identity (gateway/comptech/signin_hook.py). The master key never leaves the gateway.
   custom_auth: gateway.comptech.signin_hook.user_api_key_auth

@@ -43,12 +43,17 @@ FOLD_SECONDS: Final = 10.0
 LATE_REPORT_SECONDS: Final = 120.0  # how long a finished call is kept, to catch a report that comes after its final
 LOG_PREFIX: Final = "comptech-records:"
 
+# The form of the records. 2 (15 December 2026): the engine_* names in place of names holding the engine's own
+# name, and error_kind and engine_status in final records (plan-no-litellm-name.md). In the start note.
+RECORD_VERSION: Final = 2
+
 CALL_KEYS: Final = frozenset(
     {
         "entry", "id", "phase", "call", "platform", "caller", "model", "model_kind", "kind", "started", "ended",
         "duration_ms", "outcome", "status", "prompt_tokens", "completion_tokens", "total_tokens", "cost",
-        "prompt_fingerprint", "answer_fingerprint", "fingerprint_key_id", "litellm_named_caller", "reason",
-        "prompt_text", "answer_text", "folded", "start_up_id", "litellm_prompt_matches", "litellm_model_matches",
+        "prompt_fingerprint", "answer_fingerprint", "fingerprint_key_id", "engine_named_caller", "reason",
+        "prompt_text", "answer_text", "folded", "start_up_id", "engine_prompt_matches", "engine_model_matches",
+        "error_kind", "engine_status",
     }
 )
 
@@ -334,7 +339,9 @@ class Call:
     model_host: str | None = None  # the model's host and port in the rules file, to compare with LiteLLM's address
     messages_fingerprint: str | None = None  # of the chat messages alone, to compare with LiteLLM's record
     prompt_text: object = None
-    status: int | None = None
+    status: int | None = None  # the engine's answer status (outcome and limits follow it)
+    answer_status: int | None = None  # the status the caller got, when the gateway's error table changed it
+    error_kind: str | None = None  # the error table's row (request_filter.py), when the engine answered an error
     ended: float | None = None
     caller_left: bool = False
     reports: int = 0
@@ -419,11 +426,15 @@ class Ledger:
             call.ended = self.clock()
             self._final(rid, call, "refused", reason="keeper_unavailable")
 
-    def note_end(self, rid: int, status: int | None, caller_left: bool) -> None:
+    def note_end(self, rid: int, status: int | None, caller_left: bool, answer_status: int | None = None,
+                 error_kind: str | None = None) -> None:
+        """status: the engine's answer status. answer_status and error_kind: what the gateway's error table made
+        of an error (request_filter.py), when it did."""
         call = self._calls.get(rid)
         if call is None:
             return
         call.status, call.ended, call.caller_left = status, self.clock(), caller_left
+        call.answer_status, call.error_kind = answer_status, error_kind
         if call.reports:
             self._final(rid, call)
 
@@ -468,9 +479,9 @@ class Ledger:
             from gateway.comptech.events import emit_event
 
             if not call.named_caller:
-                emit_event({"type": "litellm_named_another_caller", "caller": call.caller, "at": utc_text(self.wall())})
+                emit_event({"type": "engine_named_another_caller", "caller": call.caller, "at": utc_text(self.wall())})
             if first_mismatch:
-                emit_event({"type": "litellm_called_another_model", "caller": call.caller, "model": call.model,
+                emit_event({"type": "engine_called_another_model", "caller": call.caller, "model": call.model,
                             "at": utc_text(self.wall())})
         if call.ended is not None:
             self._final(rid, call)
@@ -485,12 +496,14 @@ class Ledger:
         entry = call.platform.make(
             "call", phase="final", call=call.number, caller=call.caller, model=call.model, model_kind=call.model_kind, kind=call.kind,
             started=utc_text(call.started_wall), duration_ms=int((ended - call.started) * 1000),
-            outcome=outcome or outcome_of(call), status=call.status, cost=call.cost,
+            outcome=outcome or outcome_of(call),
+            status=call.answer_status if call.answer_status is not None else call.status, cost=call.cost,
             prompt_tokens=call.tokens.get("prompt_tokens"), completion_tokens=call.tokens.get("completion_tokens"),
             total_tokens=call.tokens.get("total_tokens"), prompt_fingerprint=call.prompt_fingerprint,
             answer_fingerprint=call.answer_fingerprint, fingerprint_key_id=call.platform.key_id,
-            litellm_named_caller=call.named_caller, litellm_prompt_matches=call.prompt_matches,
-            litellm_model_matches=call.model_matches,
+            engine_named_caller=call.named_caller, engine_prompt_matches=call.prompt_matches,
+            engine_model_matches=call.model_matches, error_kind=call.error_kind,
+            engine_status=call.status if call.error_kind is not None else None,
         )
         if reason:
             entry["reason"] = reason
@@ -507,7 +520,7 @@ class Ledger:
             call.model_matches = False
             from gateway.comptech.events import emit_event
 
-            emit_event({"type": "litellm_called_another_model", "caller": call.caller, "model": call.model,
+            emit_event({"type": "engine_called_another_model", "caller": call.caller, "model": call.model,
                         "after_final": True, "at": utc_text(self.wall())})
 
     def sweep(self) -> None:

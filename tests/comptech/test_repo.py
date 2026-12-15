@@ -132,3 +132,24 @@ def test_pipeline_builds_the_gateway_image_only():
     assert steps == ["fetch-layers", "no-enterprise-code", "skopeo-tag"]  # the check comes before any tag
     assert "./Dockerfile" not in text.replace("./gateway/comptech/Dockerfile", "")
 
+
+
+def test_the_product_pages_never_name_the_engine():
+    """plan-no-litellm-name.md, point 6: the front page (but its licence section), the operator's guide and the
+    stack's files. Positive check first: each page holds what it is for."""
+    names = re.compile(r"litellm|berri", re.IGNORECASE)
+    front = (ROOT / "README.md").read_text()
+    body, licence = front.split("\n## Licence\n", 1)
+    assert "Comptech AI Gateway" in body and "Copyright (c) 2023 Berri AI" in licence and "MIT" in licence
+    operating = (COMPTECH / "OPERATING.md").read_text()
+    compose = (ROOT / "model-server" / "compose.yaml").read_text()
+    example = (ROOT / "model-server" / "env.example").read_text()
+    assert "COMPTECH_GW_MASTER_KEY" in operating and "COMPTECH_GW_MASTER_KEY" in example and "services:" in compose
+    for name, text in (("README.md", body), ("OPERATING.md", operating), ("compose.yaml", compose), ("env.example", example)):
+        assert names.findall(text) == [], name
+
+
+def test_front_page_kept_on_upstream_merges():
+    attributes = (ROOT / ".gitattributes").read_text().splitlines()
+    assert "README.md merge=ours" in attributes
+    assert "git config merge.ours.driver true" in (ROOT / "BRANDING.md").read_text()

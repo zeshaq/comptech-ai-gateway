@@ -144,7 +144,7 @@ def test_secret_manager_refused():
 )
 def test_loaded_api_keys_checked(api_key, env, text):
     deployment = {"model_name": "local-model", "litellm_params": {"model": "hosted_vllm/x", "api_base": "http://stub:8000/v1", "api_key": api_key}}
-    environ = {**ENV, "LITELLM_MASTER_KEY": "the-master-key", **env}
+    environ = {**ENV, "COMPTECH_GW_MASTER_KEY": "the-master-key", **env}
     problems = checks.after_start_up_problems(proxy(llm_router=SimpleNamespace(model_list=[deployment], disable_cooldowns=True)), environ, MODELS)
     assert any(text in p for p in problems)
 
@@ -226,7 +226,7 @@ def test_router_wildcard_patterns_refused():
 def test_litellm_renaming_settings_must_be_empty(name):
     module = litellm_stub(**{name: {"local-model": "relay-model"} if name == "model_alias_map" else ["x"]})
     problems = checks.renaming_problems(None, module)
-    assert problems == [f"LiteLLM's {name} must be empty: it would call a model other than the one checked."]
+    assert problems == [f"The engine's {name} must be empty: it would call a model other than the one checked."]
 
 
 @pytest.mark.parametrize("name", checks.RENAMING_PROXY_SETTINGS)
@@ -293,3 +293,16 @@ def test_a_missing_retry_or_fallback_setting_is_a_problem(name):
     loaded = router()
     delattr(loaded, name)
     assert checks.after_start_up_problems(proxy(llm_router=loaded), ENV, MODELS)
+
+
+def test_engine_settings_after_start_up():
+    from gateway.comptech import engine_settings
+    from gateway.comptech.checks import engine_settings_problems
+
+    good = dict(engine_settings.SETTINGS)
+    headers = {"User-Agent": engine_settings.USER_AGENT}
+    assert engine_settings_problems(good, headers) == []
+    assert engine_settings_problems({**good, "LITELLM_OFFLINE_MODE": "1"}, headers) == [
+        "The engine's setting LITELLM_OFFLINE_MODE changed during start-up."]
+    assert engine_settings_problems(good, {"User-Agent": "litellm/1.0"}) == [
+        "The engine's HTTP client did not take the gateway's User-Agent."]

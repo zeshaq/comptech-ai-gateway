@@ -14,7 +14,7 @@ SHIPPED = Path(__file__).resolve().parents[2] / "gateway" / "comptech" / "config
 def good_env(**changes: str | None) -> dict[str, str]:
     env = {name: "true" for name in guard.REQUIRED_TRUE_ENV}
     env.update(guard.REQUIRED_EXACT_ENV)
-    env["LITELLM_MASTER_KEY"] = GOOD_KEY
+    env["COMPTECH_GW_MASTER_KEY"] = GOOD_KEY
     env["CONFIG_FILE_PATH"] = "/app/gateway/comptech/config.yaml"
     env["COMPTECH_GW_MODEL_API_BASE"] = "http://model-server:8000/v1"
     env["COMPTECH_GW_SIGNIN_FILE"] = "/config/signin.yaml"
@@ -34,7 +34,7 @@ def good_settings(**changes: object) -> dict:
                 "litellm_params": {"model": "hosted_vllm/local-model", "api_base": "os.environ/COMPTECH_GW_MODEL_API_BASE"},
             }
         ],
-        "general_settings": {"master_key": "os.environ/LITELLM_MASTER_KEY", "custom_auth": guard.HOOK_PATH},
+        "general_settings": {"master_key": "os.environ/COMPTECH_GW_MASTER_KEY", "custom_auth": guard.HOOK_PATH},
         "litellm_settings": {"telemetry": False},
     }
     settings.update(changes)
@@ -74,7 +74,7 @@ def test_litellm_mode_must_be_production(value):
 
 @pytest.mark.parametrize("key", [None, "", "short", "os.environ/" + "x" * 40])
 def test_master_key_required_and_strong(key):
-    assert has(guard.check_environment(good_env(LITELLM_MASTER_KEY=key)), "LITELLM_MASTER_KEY")
+    assert has(guard.check_environment(good_env(COMPTECH_GW_MASTER_KEY=key)), "COMPTECH_GW_MASTER_KEY")
 
 
 def test_config_path_required():
@@ -240,8 +240,10 @@ def test_routes_through_other_machines_refused(name):
     assert has(guard.check_environment(good_env(**{name: "x"})), name)
 
 
-@pytest.mark.parametrize("key", ["sk-literal-key", "os.environ/OTHER_KEY"])
+@pytest.mark.parametrize("key", ["sk-literal-key", "os.environ/OTHER_KEY", "os.environ/LITELLM_MASTER_KEY", None])
 def test_master_key_in_file_refused(key):
+    """It must be exactly os.environ/COMPTECH_GW_MASTER_KEY: without the setting, the engine would look for
+    a key of its own (LITELLM_MASTER_KEY)."""
     settings = good_settings(general_settings={"master_key": key, "custom_auth": guard.HOOK_PATH})
     assert has(guard.check_settings(settings, good_env()), "master_key")
 
@@ -289,7 +291,7 @@ def test_model_api_key_must_not_hold_the_master_key(value):
 
 
 def test_master_key_must_not_be_a_reference():
-    assert has(guard.check_environment(good_env(LITELLM_MASTER_KEY="oidc/google/" + "x" * 40)), "holds a reference")
+    assert has(guard.check_environment(good_env(COMPTECH_GW_MASTER_KEY="oidc/google/" + "x" * 40)), "holds a reference")
 
 
 def test_model_host_names_are_judged_by_what_they_resolve_to():
@@ -316,6 +318,7 @@ def test_address_literals_are_not_resolved():
     [
         "os.environ/oidc/google/x", "os.environ/oidc/github/x", "os.environ/oidc/azure/x",
         "os.environ/LITELLM_MASTER_KEY", "os.environ/OPENAI_API_KEY", "os.environ/comptech_gw_lower",
+        "os.environ/COMPTECH_GW_MASTER_KEY",
     ],
 )
 def test_model_api_key_reference_must_be_our_own_name(value):
@@ -390,7 +393,7 @@ def test_enterprise_link_refused(tmp_path: Path):
     (tmp_path / "proxy").mkdir()
     (tmp_path / "proxy" / "enterprise").symlink_to("../../does-not-exist")  # a dangling link counts too
     problems = guard.check_enterprise_absent(find_spec=lambda n: None, litellm_dir=tmp_path)
-    assert has(problems, "litellm/proxy/enterprise")
+    assert has(problems, "link to the enterprise folder (proxy/enterprise)")
 
 
 def test_no_enterprise_passes(tmp_path: Path):
@@ -608,3 +611,62 @@ def test_network_interfaces_leave_out_loopback(monkeypatch):
     assert guard.network_interfaces() is None
     on = {"/proc/sys/net/ipv4/ip_forward": "1\n", "/proc/sys/net/ipv6/conf/all/forwarding": "0\n"}.__getitem__
     assert len(guard.forwarding_problems(on)) == 1  # cannot tell how many networks: forwarding must be off
+
+
+# ----- the engine's settings, set inside the gateway (plan-no-litellm-name.md) -----
+def test_engine_settings_are_set_inside_and_the_outside_copy_is_kept():
+    from gateway.comptech import engine_settings
+
+    env = {"PATH": "/x", "LITELLM_OFFLINE_MODE": "true"}
+    engine_settings._outside = None
+    try:
+        outside = engine_settings.apply(env)
+        assert dict(outside) == {"PATH": "/x", "LITELLM_OFFLINE_MODE": "true"}
+        assert all(env[name] == value for name, value in engine_settings.SETTINGS.items())
+        assert env["LITELLM_USER_AGENT"] == "comptech-ai-gateway/1"
+        env["NEW"] = "1"
+        assert engine_settings.apply(env) is outside  # only the first copy counts
+    finally:
+        engine_settings._outside = None
+
+
+@pytest.mark.parametrize("name", ["LITELLM_OFFLINE_MODE", "LITELLM_LOG", "litellm_anything", "X_LITELLM_Y", "LITELLM_USER_AGENT"])
+def test_engine_settings_given_from_outside_are_refused(name):
+    """Even with the right value: the engine's settings are the gateway's to set. The sentence names the setting."""
+    from gateway.comptech import engine_settings
+
+    problems = engine_settings.outside_problems({name: "true", "PATH": "/x"})
+    assert len(problems) == 1 and problems[0].startswith(f"{name} is set from outside the gateway")
+    assert engine_settings.outside_problems({"PATH": "/x", "COMPTECH_GW_MASTER_KEY": "k"}) == []
+
+
+def test_enforce_judges_the_outside_copy(capsys):
+    outside = {"LITELLM_OFFLINE_MODE": "true"}
+    with pytest.raises(SystemExit):
+        guard.enforce(good_env(CONFIG_FILE_PATH="/nowhere/config.yaml"), outside=outside)
+    assert "LITELLM_OFFLINE_MODE is set from outside the gateway" in capsys.readouterr().err
+
+
+def test_only_general_settings_may_read_the_master_key():
+    settings = good_settings()
+    settings["model_list"][0]["litellm_params"]["api_key"] = "os.environ/COMPTECH_GW_MASTER_KEY"
+    assert has(guard.check_settings(settings, good_env()), "Only general_settings.master_key may read COMPTECH_GW_MASTER_KEY")
+
+
+def test_guard_sentences_never_name_the_engine():
+    """Our own refusals call it "the engine". The only names allowed are settings an operator must remove
+    (LITELLM_..., in capitals)."""
+    import ast
+    import re
+
+    from gateway.comptech import checks
+
+    texts = []
+    for module in (guard, checks):
+        for node in ast.walk(ast.parse(Path(module.__file__).read_text())):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "append"
+                    and getattr(node.func.value, "id", None) == "problems"):
+                texts += [c.value for c in ast.walk(node) if isinstance(c, ast.Constant) and isinstance(c.value, str)]
+    assert len(texts) > 60
+    for text in texts:
+        assert "litellm" not in re.sub(r"LITELLM_[A-Z_]+", "", text).lower(), text

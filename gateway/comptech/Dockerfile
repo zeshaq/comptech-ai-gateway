@@ -40,6 +40,9 @@ USER root
 COPY gateway/comptech/apk-packages.txt /tmp/apk-packages.txt
 RUN apk add --no-cache $(cat /tmp/apk-packages.txt) && rm /tmp/apk-packages.txt
 COPY --from=builder /app /app
+# LiteLLM's MIT licence ("Copyright (c) 2023 Berri AI") and our notice, unchanged: the MIT licence
+# requires the notice to go with every copy of the software.
+COPY LICENSE NOTICE /app/
 # Readable by any user: OpenShift runs images as an arbitrary user ID in group 0.
 # /records: where the file record keeper writes (mount a volume there); writable by the
 # gateway's user and by group 0, for an arbitrary user ID.

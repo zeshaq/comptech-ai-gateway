@@ -3,6 +3,9 @@
 *
 !gateway/
 !litellm/
+# LiteLLM's MIT licence and our notice go with every copy of the software (MIT licence).
+!LICENSE
+!NOTICE
 litellm/proxy/enterprise
 litellm/proxy/_experimental/out
 # Upstream sample settings files that name hosted models; ours is gateway/comptech/config.yaml.

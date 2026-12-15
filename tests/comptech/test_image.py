@@ -124,6 +124,16 @@ def test_no_enterprise_files():
     assert report["licence_hits"] == []
 
 
+def test_licence_notice_in_image():
+    """LiteLLM's MIT licence and our notice are in the image, byte for byte (the MIT licence requires it)."""
+    code = ("import hashlib, json\n"
+            "print(json.dumps({n: hashlib.sha256(open('/app/' + n, 'rb').read()).hexdigest() for n in ('LICENSE', 'NOTICE')}))\n")
+    found = json.loads(python_in_image("-c", code).strip().splitlines()[-1])
+    expected = {n: hashlib.sha256((ROOT / n).read_bytes()).hexdigest() for n in ("LICENSE", "NOTICE")}
+    assert found == expected
+    assert b"Copyright (c) 2023 Berri AI" in (ROOT / "LICENSE").read_bytes()
+
+
 def test_enterprise_names_not_importable():
     code = (
         "import importlib.util, json\n"

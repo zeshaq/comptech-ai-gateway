@@ -58,9 +58,10 @@ def test_requirements_match_lock():
 
 def test_dockerignore_keeps_enterprise_and_secrets_out():
     ignore = [l for l in (COMPTECH / "Dockerfile.dockerignore").read_text().splitlines() if l and not l.startswith("#")]
-    # Later lines win in a .dockerignore, so "*" must come first and the two "!" lines straight after it.
-    assert ignore[:3] == ["*", "!gateway/", "!litellm/"]
-    assert not any(l.startswith("!") for l in ignore[3:])
+    # Later lines win in a .dockerignore, so "*" must come first and the "!" lines straight after it:
+    # the two code folders, and the licence and notice that go with every copy (MIT licence).
+    assert ignore[:5] == ["*", "!gateway/", "!litellm/", "!LICENSE", "!NOTICE"]
+    assert not any(l.startswith("!") for l in ignore[5:])
     for line in ["litellm/proxy/enterprise", "litellm/proxy/*.yaml", "**/.env", "**/.env.*"]:
         assert line in ignore
     assert "COPY . " not in DOCKERFILE

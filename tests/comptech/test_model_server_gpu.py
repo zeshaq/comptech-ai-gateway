@@ -126,7 +126,8 @@ def test_no_shared_memory_of_earlier_calls(gpu):
         assert gpu.gateway_call("POST", "/v1/chat/completions", chat(prompt, max_tokens=5))["status"] == 200
     metrics = probe_from(gpu.gateway, [{"method": "GET", "url": f"http://{gpu.model_ip}:8000/metrics", "body": None,
                                         "token": gpu.model_key}])[0]["body"]
-    hits = [float(l.rsplit(" ", 1)[1]) for l in metrics.splitlines() if l.startswith("vllm:prefix_cache_hits")]
+    # Only the count itself, vllm:prefix_cache_hits_total{...}, not its "_created" time stamp.
+    hits = [float(l.rsplit(" ", 1)[1]) for l in metrics.splitlines() if l.startswith("vllm:prefix_cache_hits_total{")]
     assert hits and all(h == 0 for h in hits), [l for l in metrics.splitlines() if "prefix_cache" in l]
 
 

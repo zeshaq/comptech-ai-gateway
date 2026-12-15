@@ -53,7 +53,9 @@ services:
     # that the weights are exactly the lock file's, with no network; only then does it become "vllm serve".
     entrypoint: [python3, -I, /comptech/launch_model.py, --lock, /comptech/weights.lock, --weights, /weights, --]
     user: "65532:65532"
-    tmpfs: ["/tmp:size=8g,mode=1777"]  # vLLM's caches; nothing else is writable
+    # vLLM's caches; nothing else is writable. "exec": Triton, the compiler vLLM uses for its GPU code,
+    # writes that code here and loads it, which Docker's default (noexec) refuses (plan-step-6.md).
+    tmpfs: ["/tmp:size=8g,mode=1777,exec"]
     shm_size: 2gb  # its own shared memory, never the host's (no ipc: host)
     devices: ["nvidia.com/gpu=all"]  # through CDI (plan-step-6.md, decision 2)
     mem_limit: 32g

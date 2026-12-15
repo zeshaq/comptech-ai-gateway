@@ -578,6 +578,9 @@ def test_model_server_pinned_and_hardened():
     assert MODEL["shm_size"] == "2gb" and MODEL["mem_limit"] == "32g" and MODEL["cpus"] == 8
     assert MODEL["devices"] == ["nvidia.com/gpu=all"]
     assert MODEL["pids_limit"] == 4096
+    # Only vLLM's scratch folder may hold code that runs (Triton's compiled GPU code); the gateway's may not.
+    assert MODEL["tmpfs"] == ["/tmp:size=8g,mode=1777,exec"]
+    assert not any("exec" in option.split(",") for option in GATEWAY["tmpfs"][0].split(":", 1)[1:])
     for name, service in SERVICES.items():
         assert service["cap_drop"] == ["ALL"] and service["logging"]["options"] == {"max-size": "10m", "max-file": "3"}, name
         assert service["read_only"] is True and service["pids_limit"] and service["mem_limit"] and service["cpus"], name

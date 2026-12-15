@@ -100,5 +100,7 @@ for item in json.load(sys.stdin):
         status, text, headers = e.code, e.read().decode(errors="replace"), dict(e.headers)
     except (urllib.error.URLError, OSError) as e:
         status, text, headers = -1, str(e), {}
-    answers.append({"status": status, "body": text[:4000], "headers": {k.lower(): v for k, v in headers.items()}})
+    # Whole answers up to 1 MB: a streamed answer in Bangla (three bytes a letter, one chunk a letter) or vLLM's
+    # counters are longer than the 4,000 characters once kept here, and a cut answer reads as a broken stream.
+    answers.append({"status": status, "body": text[:1_000_000], "headers": {k.lower(): v for k, v in headers.items()}})
 print(json.dumps(answers))

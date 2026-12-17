@@ -16,6 +16,7 @@ It serves more than one platform from one gateway, with each platform's callers 
 
 ## Where to start
 
+- The [gateway roadmap](docs/comptech/roadmap.md) covers the current milestone, owners, release decisions and product handoffs
 - **Running it:** [gateway/comptech/OPERATING.md](gateway/comptech/OPERATING.md), the operator's guide.
 - **The model server:** `model-server/` and the operator's guide.
 - **How it is built and checked:** [gateway/comptech/README.md](gateway/comptech/README.md), the engineering page, and the plans in `docs/comptech/`.

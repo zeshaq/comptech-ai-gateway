@@ -12,7 +12,9 @@ of the four staged snapshots qualifies. Keep live traffic closed
 
 ## Next development plan
 
-Start the first two tasks in parallel. Keep working with the stand-in
+The [gateway roadmap](roadmap.md) covers the product handoffs and the
+decisions for the first release. Start the first two tasks below in
+parallel. Keep working with the stand-in
 until both pass. Use the [local checks](#review-and-local-checks-on-17-december-2026)
 as the baseline for each change
 
@@ -121,6 +123,26 @@ the isolated front network
 Reader owns the page limits, grouping and coordinate checks. Gateway checks
 and accounts for one explicitly granted crop per request. A digest for a
 full page grants no crop access. Neither side grants access to real pages
+
+### Repeat the gateway half of task 1B
+
+Use the CPU image test's isolated networks, HTTPS stand-in and an invented
+page. Start the packaged gateway with two issuers sharing an application
+name and key ID. Give each its own signing key, record key and file.
+Change the grants only while the gateway is stopped
+
+1. **Independent access.** Try both enabled, each enabled alone and both
+   disabled. Compare each signed model list with the permitted names.
+   A revoked caller must get 403 before uploading the page. A caller with
+   the wrong installation must get 403 without reaching the model
+2. **Separate records.** Match every successful receipt to one write-ahead
+   record and one final in its own file and startup. Check the charge,
+   fingerprints and absence of the other caller's trace. Refusals get no
+   receipt or model call
+3. **Private connections.** Account for one authenticated readiness check
+   per startup plus accepted model requests. Verify no DNS or other
+   outbound traffic, published ports, or content or credentials in logs.
+   Keep the independent Reader client trial as a separate requirement
 
 ## Implementation and acceptance criteria
 
@@ -459,11 +481,18 @@ line still leave the word boxes, scores, copy version and native JSON unproven
 Handwriting v1 changed Bangla digits on four mixed lines. Both early
 Gemma Bangla text replies (`85e877da`) failed strict JSON in Reader's
 `bench/gpu-trials.md`. Evaluate extraction separately with source spans
-and absent fields. For the first offline vision comparison, ask the owner
-to confirm the existing [step 6 lock](../../model-server/weights.lock)
-and authorise a separate evaluation by Bengali AI. Its current use is a
-text control with `--language-model-only`. No new download, transfer,
-GPU allocation or vision deployment has been approved
+and absent fields
+
+**The gateway already has a separate candidate.** On 17 December I
+checked all 12 local `Qwen/Qwen3.5-4B` files at `851bf6e8` against the
+[step 6 lock](../../model-server/weights.lock) using the existing checker
+on a read-only volume without a GPU. The sizes and hashes matched. The
+configuration includes an image token and vision settings, and the weight
+index lists 297 visual tensors. The text stack uses `--language-model-only`.
+No image was sent to Qwen. Ask the owner to confirm the
+[lock and revision](plan-step-6.md) before a separate offline vision
+evaluation by Bengali AI. No new download, transfer, GPU allocation or
+vision deployment follows from this check
 
 **Bengali AI supplies the release evidence.** Obtain the owner's approval
 before any download or transfer, naming the source, full immutable revision,

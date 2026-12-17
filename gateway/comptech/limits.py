@@ -1,41 +1,31 @@
-"""Limits per application: requests per minute, tokens per minute and tokens per day.
+"""Per-application limits for the last 60 seconds and the UTC day.
 
-The plan is docs/comptech/plan-step-3.md. In short:
+Reserve before dispatch and refund a refusal. Count each text attempt once.
+Conflicting reports retain at least the estimate. Corrections expire after
+CORRECTION_SECONDS and affect the original day. Once the original minute
+expires, only new excess is charged to the current second.
 
-- Windows are 60 one-second counters ("the last 60 seconds"); the day is the UTC day.
-- Requests are counted at sign-in; refused calls are not counted.
-- Each call reserves an estimate of its tokens before it runs (``estimate()``).
-  Reports from LiteLLM (``report()``) are added up; once their sum is above zero
-  it replaces the estimate. A sum of zero never lowers the charge: LiteLLM
-  reports 0 for a failed attempt, and a model server may leave its usage out.
-- When the call ends (``end()``), it is closed REPORT_GRACE_SECONDS later. With
-  no count above zero by then, the minute keeps the estimate. The day keeps it
-  too, unless the answer shows no model work could have been done
-  (DAY_BACK_STATUSES: a refusal such as 400 or 429, or a failure of the model
-  server, 5xx, so an outage does not use up the day). A timeout (408), a caller
-  who left (499), or an answer with no count keeps it: the model may have
-  worked. (LiteLLM sends no report at all when a caller leaves a completions
-  stream.) A late report still counts; an amount reported after the call's
-  minute has passed is charged to the current second.
-- Tokens are always charged to the second and the day the call started, so a
-  correction after midnight never changes the new day.
-- A refusal raises ``LimitError`` with a plain sentence and, when waiting helps,
-  the whole seconds to wait (at least 1).
+Reader uses one verified reply instead of text callbacks. Without a positive
+count after dispatch, the minute keeps the reservation. The day refunds
+DAY_BACK_STATUSES except Reader timeouts.
 """
 
+import hashlib
 import math
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from itertools import count
-from typing import Final
+from itertools import chain, count
+from typing import Final, Literal, TypeAlias
 
 from gateway.comptech.events import RefusalEvents
+from gateway.comptech.fingerprint import canonical
 
 WINDOW_SECONDS: Final = 60
 REPORT_GRACE_SECONDS: Final = 30.0
 CLOSED_MEMORY_SECONDS: Final = 600.0  # how long a closed call still accepts a late report
+CORRECTION_SECONDS: Final = REPORT_GRACE_SECONDS + CLOSED_MEMORY_SECONDS
 DEFAULT_MAX_TOKENS: Final = 1024
 LIMIT_NAMES: Final = ("requests_per_minute", "tokens_per_minute", "tokens_per_day")
 # Answers after which a call with no count gives its estimate back to the day: refusals before any
@@ -89,17 +79,117 @@ class Window:
         return WINDOW_SECONDS
 
 
+_Action: TypeAlias = Literal["counted", "duplicate", "conflict", "unreported", "wrong_caller"]
+
+
+@dataclass(frozen=True, slots=True)
+class Charge:
+    reserved: int
+    reported: int
+    minute: int
+    day: int
+    action: _Action
+    conflict: bool
+
+    def fields(self, status: int | None = None) -> Mapping[str, int]:
+        minute, day = (self.minute, self.day) if self.reported else final_charge(self.reserved, 0, status)
+        return {"reserved_tokens": self.reserved, "charged_minute_tokens": minute, "charged_day_tokens": day}
+
+
+def final_charge(estimate: int, reported: int, status: int | None, *, reader: bool = False) -> tuple[int, int]:
+    if reported > 0:
+        return reported, reported
+    refund: Final = status in DAY_BACK_STATUSES and not (reader and status == 504)
+    return estimate, 0 if refund else estimate
+
+
+def caller_matches(record: Mapping[str, object], caller: str) -> bool:
+    metadata: Final = record.get("metadata")
+    alias: Final = metadata.get("user_api_key_alias") if isinstance(metadata, dict) else None
+    return type(alias) is str and alias == caller
+
+
+def _attempt(record: Mapping[str, object] | None, tokens: int) -> bytes:
+    source: Final = record or {}
+    call_id: Final = source.get("litellm_call_id")
+    response_id: Final = source.get("id")
+    started: Final = source.get("startTime")
+    identity: Final = next(
+        (value for value in (call_id, response_id) if isinstance(value, str) and value and value != "None"), None,
+    )
+    when: Final = started if type(started) in (int, float) else None
+    key: Final = (identity, when) if identity else (tokens, dict(source))
+    return hashlib.sha256(canonical(key)).digest()
+
+
+def _usage(tokens: object, record: Mapping[str, object] | None) -> tuple[int, int | None] | None:
+    if type(tokens) is not int or tokens <= 0:
+        return None
+    if record is None:
+        return tokens, None
+    prompt, completion = record.get("prompt_tokens", 0), record.get("completion_tokens", 0)
+    if type(prompt) is not int or type(completion) is not int:
+        return None
+    if not 0 <= prompt <= tokens or not 0 <= completion <= tokens:
+        return None
+    if "prompt_tokens" not in record:
+        return tokens, tokens - completion if "completion_tokens" in record else None
+    if "completion_tokens" in record and prompt + completion != tokens:
+        return None
+    return tokens, prompt
+
+
 @dataclass
 class Reservation:
     caller: str
     estimate: int
     start_second: int
     start_day: str
-    minute_charged: int  # what this call currently counts in the minute window
+    minute_charged: int
     day_charged: int  # what this call currently counts in its day
     reported: int = 0  # the sum of reports so far
     ended_at: float | None = None
     status: int | None = None  # the answer's HTTP status, when the call ended
+    reader: bool = False
+    attempts: Mapping[bytes, tuple[int, int | None]] = field(default_factory=dict)
+    conflict: bool = False
+
+    def expired(self, now: float) -> bool:
+        return self.ended_at is not None and now - self.ended_at >= CORRECTION_SECONDS
+
+    def adjust(self, minute: int, day: int, *, active: bool) -> tuple[int, int]:
+        effective: Final = minute if active else max(minute, self.minute_charged)
+        delta: Final = effective - self.minute_charged, day - self.day_charged
+        self.minute_charged, self.day_charged = effective, day
+        return delta
+
+    def count(self, tokens: object, record: Mapping[str, object] | None) -> _Action:
+        if record is not None and not caller_matches(record, self.caller):
+            return "wrong_caller"
+        usage: Final = _usage(tokens, record)
+        if usage is None:
+            return "unreported"
+        total, prompt = usage
+        if self.reader:
+            if self.reported:
+                return "duplicate"
+            self.reported = total
+            return "counted"
+        key: Final = _attempt(record, total)
+        prior, split = self.attempts.get(key, (0, None))
+        if self.conflict and prior >= total:
+            return "duplicate"
+        if prior == total and (split is None or prompt is None or split == prompt):
+            if split is None and prompt is not None:
+                self.attempts = {**self.attempts, key: usage}
+            return "duplicate"
+        if total >= prior:
+            self.attempts = {**self.attempts, key: usage}
+            self.reported += total - prior
+        if prior:
+            self.conflict = True
+            return "conflict"
+        return "counted"
 
 
 @dataclass
@@ -145,7 +235,7 @@ class Limiter:
         self.wall = wall
         self._apps: dict[str, _AppState] = {}
         self._open: dict[int, Reservation] = {}
-        self._closed: dict[int, tuple[Reservation, float]] = {}
+        self._closed = dict[int, Reservation]()
         self._ids = count(1)
         self.unreported: dict[str, int] = {}  # calls closed with no count, per caller, since the last event
 
@@ -184,7 +274,7 @@ class Limiter:
         """Hand back a request counted by check_request, for a call refused afterwards."""
         self._state(caller).requests.add(second, -1, self._second())
 
-    def reserve(self, caller: str, tokens: int) -> int:
+    def reserve(self, caller: str, tokens: int, *, reader: bool = False) -> int:
         """Set tokens aside for a call, or refuse it. Returns the reservation number."""
         limits = self.limits_for(caller)
         state, second, today = self._state(caller), self._second(), self._today()
@@ -204,7 +294,7 @@ class Limiter:
             self._refuse(caller, f"This application has used its {limits.tokens_per_day} tokens for today (UTC). "
                          "It can call again after midnight UTC.", "tokens_per_day", limits.tokens_per_day, retry)
         rid = next(self._ids)
-        self._open[rid] = Reservation(caller, tokens, second, today, tokens, tokens)
+        self._open[rid] = Reservation(caller, tokens, second, today, tokens, tokens, reader=reader)
         state.tokens.add(second, tokens, second)
         state.days[today] = state.days.get(today, 0) + tokens
         return rid
@@ -212,57 +302,69 @@ class Limiter:
     # ----- reports and the end of a call -----
     def _set(self, r: Reservation, minute: int, day: int) -> None:
         state, now = self._state(r.caller), self._second()
-        delta = minute - r.minute_charged
-        if r.start_second > now - WINDOW_SECONDS:
+        active: Final = r.start_second > now - WINDOW_SECONDS
+        delta, day_delta = r.adjust(minute, day, active=active)
+        if active:
             state.tokens.add(r.start_second, delta, now)
         elif delta > 0:
             state.tokens.add(now, delta, now)  # the call's minute has passed: charge the extra to this second
-        state.days[r.start_day] = max(0, state.days.get(r.start_day, 0) + day - r.day_charged)
-        r.minute_charged, r.day_charged = minute, day
+        state.days[r.start_day] = max(0, state.days.get(r.start_day, 0) + day_delta)
 
-    def report(self, rid: object, tokens: object) -> None:
-        """A count from LiteLLM's record of the call. Every report is added (retries report more than once);
-        their sum replaces the estimate, in the call's own second and day."""
-        if not isinstance(rid, int) or isinstance(tokens, bool) or not isinstance(tokens, int) or tokens < 0:
-            return
-        r = self._open.get(rid) or (self._closed.get(rid, (None, 0.0))[0])
-        if r is None:
-            return
-        r.reported += tokens
-        if r.reported > 0:  # a sum of zero never lowers the charge
-            self._set(r, r.reported, r.reported)
+    def report(
+        self, rid: object, tokens: object, *, record: Mapping[str, object] | None = None,
+    ) -> Charge | None:
+        if type(rid) is not int:
+            return None
+        r: Final = self._open.get(rid) or self._closed.get(rid)
+        if r is None or r.expired(self.clock()) or (r.reader and record is not None):
+            return None
+        action: Final = r.count(tokens, record)
+        if action in ("counted", "conflict"):
+            charged: Final = max(r.reported, r.estimate) if r.conflict else r.reported
+            self._set(r, charged, charged)
+        return Charge(r.estimate, r.reported, r.minute_charged, r.day_charged, action, r.conflict)
 
     def cancel(self, rid: int) -> None:
         """A reserved call that never ran (refused afterwards): give back its minute and day."""
+        if type(rid) is not int:
+            return
         r = self._open.pop(rid, None)
         if r is not None:
             self._set(r, 0, 0)
 
     def end(self, rid: int, status: int | None = None) -> None:
+        if type(rid) is not int:
+            return
         r = self._open.get(rid)
         if r is not None and r.ended_at is None:
             r.ended_at = self.clock()
             r.status = status
+            if r.reader:
+                self._close(rid, r)
+
+    def _close(self, rid: int, reservation: Reservation) -> None:
+        if reservation.reported == 0:
+            minute, day = final_charge(reservation.estimate, 0, reservation.status, reader=reservation.reader)
+            self._set(reservation, minute, day)
+            if day:
+                caller: Final = reservation.caller
+                self.unreported[caller] = self.unreported.get(caller, 0) + 1
+        del self._open[rid]
 
     def sweep(self) -> None:
         """Close calls that ended more than REPORT_GRACE_SECONDS ago; forget closed calls after a while."""
         now = self.clock()
         for rid, r in list(self._open.items()):
             if r.ended_at is not None and now - r.ended_at >= REPORT_GRACE_SECONDS:
-                if r.reported == 0:
-                    if r.status in DAY_BACK_STATUSES:
-                        self._set(r, r.minute_charged, 0)  # no model work was possible: the day gets it back
-                    else:
-                        self.unreported[r.caller] = self.unreported.get(r.caller, 0) + 1
-                del self._open[rid]
-                self._closed[rid] = (r, now)
-        for rid, (_, closed_at) in list(self._closed.items()):
-            if now - closed_at >= CLOSED_MEMORY_SECONDS:
+                self._close(rid, r)
+                self._closed[rid] = r
+        for rid, closed in list(self._closed.items()):
+            if closed.expired(now):
                 del self._closed[rid]
         today = self._today()
         for state in self._apps.values():
             for day in [d for d in state.days if d < today]:
-                if not any(r.start_day == day for r in self._open.values()):
+                if not any(r.start_day == day for r in chain(self._open.values(), self._closed.values())):
                     del state.days[day]
 
     def flush_unreported(self) -> None:

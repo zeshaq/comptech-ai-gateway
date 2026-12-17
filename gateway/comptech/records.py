@@ -9,7 +9,7 @@ The plan is docs/comptech/plan-step-4.md. In short:
   also gets it as an Idempotency-Key header. A "keeper_check" note is written only to test a keeper
   after a failed write-ahead record, before the gate opens again.
 - A model call gets a write-ahead record before it runs (the call waits for it) and a final record
-  once it has ended and LiteLLM has reported, or REPORT_WAIT_SECONDS after the end.
+  on completion. Text calls can wait REPORT_WAIT_SECONDS for reports and link later corrections.
 - Entries are built from a closed list of keys; no token, key, header, address or error text. (Start notes
   name each model's host and port from the rules file, so the rules in force are on record.)
 """
@@ -23,29 +23,33 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from types import MappingProxyType
 from typing import Final
 
 from gateway.comptech import fingerprint as fp
+from gateway.comptech import limits
 from gateway.comptech.logs import own_line
 
 GATE_MAX_AGE_SECONDS: Final = 60.0
 GATE_MAX_ENTRIES: Final = 1000
 GATE_MAX_BYTES: Final = 50 * 1024 * 1024
-REPORT_WAIT_SECONDS: Final = 30.0
+REPORT_WAIT_SECONDS: Final = limits.REPORT_GRACE_SECONDS
 RETRY_SECONDS: Final = 3.0
 WRITE_AHEAD_SECONDS: Final = 5.0  # one deadline for a write-ahead record, from the moment it is sent
 BATCH: Final = 100
 HTTP_TIMEOUT_SECONDS: Final = 5.0
 SHUTDOWN_DRAIN_SECONDS: Final = 10.0
 FOLD_SECONDS: Final = 10.0
-LATE_REPORT_SECONDS: Final = 120.0  # how long a finished call is kept, to catch a report that comes after its final
+LATE_REPORT_SECONDS: Final = limits.CORRECTION_SECONDS
 LOG_PREFIX: Final = "comptech-records:"
 
-# The form of the records. 2 (15 December 2026): the engine_* names in place of names holding the engine's own
-# name, and error_kind and engine_status in final records (plan-no-litellm-name.md). In the start note.
-RECORD_VERSION: Final = 2
+RECORD_VERSION: Final = 3
+READER_KEYS: Final = frozenset({
+    "installation", "product", "feature", "call_id", "correlation_id", "reader_version", "copy_version", "line_index",
+    "model_policy", "sensitivity",
+})
 
 CALL_KEYS: Final = frozenset(
     {
@@ -53,7 +57,8 @@ CALL_KEYS: Final = frozenset(
         "duration_ms", "outcome", "status", "prompt_tokens", "completion_tokens", "total_tokens", "cost",
         "prompt_fingerprint", "answer_fingerprint", "fingerprint_key_id", "engine_named_caller", "reason",
         "prompt_text", "answer_text", "folded", "start_up_id", "engine_prompt_matches", "engine_model_matches",
-        "error_kind", "engine_status",
+        "error_kind", "engine_status", "gateway_call_id", "expected_model_revision", "model_revision",
+        "reserved_tokens", "charged_minute_tokens", "charged_day_tokens", *READER_KEYS,
     }
 )
 
@@ -81,43 +86,27 @@ class FileKeeper:
         from concurrent.futures import ThreadPoolExecutor
 
         self.path = path
-        self._fd: int | None = None
         # A thread of its own: a disk that hangs blocks only this keeper, never the shared thread pool
         # (other platforms' keepers, name lookups). One thread also means one write at a time.
         self._thread = ThreadPoolExecutor(max_workers=1, thread_name_prefix="comptech-records")
 
-    def _open(self) -> int:
-        # O_NONBLOCK: opening a FIFO (or other special file) for writing must fail, never wait.
-        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
-        fd = os.open(self.path, flags, 0o600)
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            os.close(fd)
-            raise KeeperError("the record file is not a regular file")
-        try:
-            os.fchmod(fd, 0o600)  # also for a file that was there before
-        except OSError:
-            os.close(fd)
-            raise KeeperError("the record file cannot be made private (is it owned by another user?)") from None
-        return fd
-
-    def _fd_current(self) -> int:
-        """Reopen when the file was moved away or replaced (rotation)."""
-        if self._fd is not None:
-            try:
-                on_disk = os.stat(self.path, follow_symlinks=False)
-                mine = os.fstat(self._fd)
-                if (on_disk.st_ino, on_disk.st_dev) == (mine.st_ino, mine.st_dev):
-                    return self._fd
-            except FileNotFoundError:
-                pass
-            os.close(self._fd)
-            self._fd = None
-        self._fd = self._open()
-        return self._fd
-
     def _write_sync(self, lines: bytes) -> None:
-        fd = self._fd_current()
-        size = os.fstat(fd).st_size
+        flags: Final = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+        fd: Final = os.open(self.path, flags, 0o600)
+        try:
+            opened: Final = os.fstat(fd)
+            if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1:
+                raise KeeperError("the record file must be a regular file with a single link")
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                raise KeeperError("the record file cannot be made private (is it owned by another user?)") from None
+            self._append(fd, lines, opened.st_size)
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _append(fd: int, lines: bytes, size: int) -> None:
         try:
             view = memoryview(lines)
             while view:
@@ -140,9 +129,6 @@ class FileKeeper:
 
     async def close(self) -> None:
         self._thread.shutdown(wait=False, cancel_futures=True)
-        if self._fd is not None:
-            os.close(self._fd)
-            self._fd = None
 
 
 class HttpKeeper:
@@ -324,6 +310,38 @@ class PlatformRecords:
 
 
 # ----- calls -----
+@dataclass(frozen=True, slots=True)
+class ReaderAttempt:
+    gateway_call_id: str
+    metadata: Mapping[str, str | int]
+    revision: str
+    reserved_tokens: int
+
+    def __post_init__(self) -> None:
+        fields: Final = {k: v for k, v in self.metadata.items() if k in READER_KEYS and type(v) in (str, int)}
+        object.__setattr__(self, "metadata", MappingProxyType(fields))
+
+    def fields(self) -> Mapping[str, str | int]:
+        return {
+            **self.metadata,
+            "gateway_call_id": self.gateway_call_id,
+            "expected_model_revision": self.revision,
+            "reserved_tokens": self.reserved_tokens,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class _Receipt:
+    caller: str
+    model: str
+    model_host: str | None
+    model_matches: bool | None
+    number: int
+    started_wall: float
+    ended: float
+    named_caller: bool | None
+
+
 @dataclass
 class Call:
     platform: PlatformRecords
@@ -346,7 +364,7 @@ class Call:
     caller_left: bool = False
     reports: int = 0
     failed_report: bool = False
-    tokens: dict = field(default_factory=dict)
+    tokens: Mapping[str, int] = field(default_factory=dict)
     cost: float | None = None
     answer_fingerprint: str | None = None
     answer_text: object = None
@@ -354,6 +372,45 @@ class Call:
     prompt_matches: bool | None = None
     model_matches: bool | None = None  # LiteLLM's model group is the checked model (step 5)
     final_written: bool = False
+    reader: ReaderAttempt | None = None
+    charge: limits.Charge | None = None
+    reserved_tokens: int | None = None
+
+    def reservation_fields(self) -> Mapping[str, str | int]:
+        if self.reader is not None:
+            return self.reader.fields()
+        return {} if self.reserved_tokens is None else {"reserved_tokens": self.reserved_tokens}
+
+    def note_caller(self, matches: bool) -> None:
+        self.named_caller = self.named_caller is not False and matches
+
+    def apply_report(
+        self, record: Mapping[str, object], response_cost: object, charge: limits.Charge | None,
+    ) -> None:
+        self.reports += 1
+        if record.get("status") == "failure":
+            self.failed_report = True
+        if charge is not None:
+            self.charge = charge
+        if charge is not None and charge.conflict:
+            self.tokens = {"total_tokens": charge.reported}
+            self.cost = None
+        elif charge is None or charge.action == "counted":
+            totals: Final = {
+                key: self.tokens.get(key, 0) + count
+                for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+                if type(count := record.get(key)) is int and count >= 0
+            }
+            self.tokens = {**self.tokens, **totals}
+            if isinstance(response_cost, (int, float)) and not isinstance(response_cost, bool) and response_cost > 0:
+                self.cost = (self.cost or 0.0) + float(response_cost)
+        answer: Final = fp.answer_content(self.kind, record.get("response"))
+        if answer is not None:
+            self.answer_fingerprint = fp.fingerprint(
+                self.platform.key, self.platform.key_id, self.application, "answer", answer,
+            )
+            if self.application in self.platform.keep_text:
+                self.answer_text = answer
 
 
 def outcome_of(call: Call, refused: bool = False) -> str:
@@ -361,9 +418,13 @@ def outcome_of(call: Call, refused: bool = False) -> str:
         return "refused"
     if call.caller_left:
         return "caller_left"
+    if call.error_kind == "gateway_stopped":
+        return "gateway_stopped"
     status = call.status
-    if status == 408:
+    if status == 408 or (call.reader is not None and (status == 504 or call.error_kind == "delivery_timeout")):
         return "timed_out"
+    if call.reader is not None and call.error_kind is not None and status is not None and status < 400:
+        return "model_failed"
     if status is not None and 200 <= status < 300:
         if call.failed_report:
             return "stream_failed"
@@ -387,7 +448,7 @@ class Ledger:
         # (caller, reason, model) -> [last sent, folded, last refusal, status, model kind]. The model is always one
         # of the caller's platform's models or None (model_rules.py), so the keys stay few.
         self._folds: dict[tuple[str, str, str | None], list] = {}
-        self._finished: dict[int, tuple[Call, float]] = {}  # calls whose final is written, for late reports
+        self._finished = dict[int, _Receipt]()
         # Each model's deployment ids in LiteLLM's router (set by main.py after start-up): two models on one host
         # and port are told apart by these.
         self.deployment_ids: Mapping[str, frozenset[str]] = {}
@@ -398,75 +459,109 @@ class Ledger:
     def gate_closed(self, caller: str) -> bool:
         return self.platform_of(caller).gate_closed()
 
-    async def start(self, rid: int, caller: str, model: str, kind: str, body: dict, model_kind: str | None = None,
-                    model_host: str | None = None) -> bool:
+    async def start(
+        self, rid: int, caller: str, model: str, kind: str, body: Mapping[str, object], model_kind: str | None = None,
+        model_host: str | None = None, *, reader: ReaderAttempt | None = None, reserved_tokens: int | None = None,
+    ) -> bool:
         """Write the write-ahead record. False when it could not be written."""
+        if type(rid) is not int:
+            return False
         platform = self.platform_of(caller)
         application = caller.split("/", 1)[1]
-        content = fp.prompt_content(kind, body)
+        if reader is not None and (
+            not platform.refuse or application in platform.keep_text or isinstance(platform.keeper, HttpKeeper)
+        ):
+            return False
+        content: Final = fp.prompt_content(kind, dict(body))
         call = Call(platform, caller, application, model, kind, self.wall(), self.clock(),
                     fp.fingerprint(platform.key, platform.key_id, application, "prompt", content),
-                    number=platform.new_call_number(), model_kind=model_kind, model_host=model_host,
+                    number=platform.new_call_number(), model_kind=model_kind, model_host=model_host, reader=reader,
+                    reserved_tokens=reader.reserved_tokens if reader is not None else reserved_tokens,
                     prompt_text=content if application in platform.keep_text else None)
-        if kind == "chat":
+        if kind == "chat" and reader is None:
             call.messages_fingerprint = fp.fingerprint(platform.key, platform.key_id, application, "messages",
                                                        body.get("messages"))
         self._calls[rid] = call
-        entry = platform.make("call", phase="write_ahead", call=call.number, caller=caller, model=model, model_kind=model_kind,
-                              kind=kind, started=utc_text(call.started_wall), prompt_fingerprint=call.prompt_fingerprint,
-                              fingerprint_key_id=platform.key_id)
+        entry: Final = platform.make(
+            "call", phase="write_ahead", call=call.number, caller=caller, model=model, model_kind=model_kind,
+            kind=kind, started=utc_text(call.started_wall), prompt_fingerprint=call.prompt_fingerprint,
+            fingerprint_key_id=platform.key_id, **call.reservation_fields(),
+        )
         if call.prompt_text is not None:
             entry["prompt_text"] = call.prompt_text
         return await platform.write_now(entry)
 
     def keeper_refused(self, rid: int) -> None:
         """The write-ahead could not be written and the call was refused: queue its final, in case it was stored."""
-        call = self._calls.pop(rid, None)
-        if call is not None:
-            call.ended = self.clock()
-            self._final(rid, call, "refused", reason="keeper_unavailable")
+        self._refuse(rid, "keeper_unavailable", 503)
+
+    def cancel_before_dispatch(self, rid: int, status: int, error_kind: str | None = None) -> bool:
+        return self._refuse(rid, "cancelled_before_dispatch", status, error_kind)
+
+    def _refuse(self, rid: int, reason: str, status: int, error_kind: str | None = None) -> bool:
+        call: Final = self._calls.get(rid) if type(rid) is int else None
+        if call is None or call.ended is not None:
+            return False
+        call.ended = self.clock()
+        call.answer_status = status
+        call.error_kind = error_kind
+        self._final(rid, call, "refused", reason=reason)
+        return True
+
+    def reader_answer(
+        self, rid: int, content: str, prompt_tokens: int, completion_tokens: int,
+        *, charge: limits.Charge | None = None,
+    ) -> None:
+        call: Final = self._calls.get(rid) if type(rid) is int else None
+        if call is None or call.reader is None or call.reports:
+            return
+        answer: Final = fp.answer_content("chat", {"choices": [{"message": {"content": content}}]})
+        call.answer_fingerprint = fp.fingerprint(
+            call.platform.key, call.platform.key_id, call.application, "answer", answer,
+        )
+        call.tokens = {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+        }
+        call.charge = charge
+        call.reports = 1
 
     def note_end(self, rid: int, status: int | None, caller_left: bool, answer_status: int | None = None,
                  error_kind: str | None = None) -> None:
         """status: the engine's answer status. answer_status and error_kind: what the gateway's error table made
         of an error (request_filter.py), when it did."""
-        call = self._calls.get(rid)
+        call: Final = self._calls.get(rid) if type(rid) is int else None
         if call is None:
             return
         call.status, call.ended, call.caller_left = status, self.clock(), caller_left
         call.answer_status, call.error_kind = answer_status, error_kind
-        if call.reports:
+        if call.reports or call.reader is not None:
             self._final(rid, call)
 
-    def note_report(self, rid: object, record: Mapping, response_cost: object) -> None:
-        call = self._calls.get(rid) if isinstance(rid, int) else None
-        if call is None or call.final_written:
-            finished = self._finished.get(rid) if isinstance(rid, int) else None
-            if finished is not None:
-                self._late_report(finished[0], record)
+    def note_report(
+        self, rid: object, record: Mapping[str, object], response_cost: object, *, charge: limits.Charge | None = None,
+    ) -> None:
+        if type(rid) is not int:
             return
-        call.reports += 1
-        if record.get("status") == "failure":
-            call.failed_report = True
-        for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
-            value = record.get(key)
-            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
-                call.tokens[key] = call.tokens.get(key, 0) + value
-        # LiteLLM gives 0.0 for a model with no price (every local model): that is "not known", so null.
-        if isinstance(response_cost, (int, float)) and not isinstance(response_cost, bool) and response_cost > 0:
-            call.cost = (call.cost or 0.0) + float(response_cost)
-        answer = fp.answer_content(call.kind, record.get("response"))
-        if answer is not None:
-            call.answer_fingerprint = fp.fingerprint(call.platform.key, call.platform.key_id, call.application, "answer", answer)
-            if call.application in call.platform.keep_text:
-                call.answer_text = answer
-        metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
-        named = metadata.get("user_api_key_alias")
-        call.named_caller = named == call.caller
+        call: Final = self._calls.get(rid) or self._finished.get(rid)
+        if call is None or (isinstance(call, Call) and call.reader is not None):
+            return
+        if (charge is not None and charge.action == "wrong_caller") or not limits.caller_matches(record, call.caller):
+            self._wrong_caller(rid, call)
+            return
+        if isinstance(call, _Receipt):
+            self._late_report(rid, call, record, charge)
+            return
+        if charge is None or charge.action != "duplicate":
+            call.apply_report(record, response_cost, charge)
+        call.note_caller(True)
         if call.messages_fingerprint is not None and isinstance(record.get("messages"), list):
             # The messages LiteLLM recorded must be the ones the write-ahead record fingerprinted.
-            theirs = fp.fingerprint(call.platform.key, call.platform.key_id, call.application, "messages", record["messages"])
-            call.prompt_matches = theirs == call.messages_fingerprint
+            theirs: Final = fp.fingerprint(
+                call.platform.key, call.platform.key_id, call.application, "messages", record["messages"],
+            )
+            call.prompt_matches = call.prompt_matches is not False and theirs == call.messages_fingerprint
         # LiteLLM must have called the model the model rules checked. Its model group is the name it was asked
         # for (a rewrite before the router shows here); the address it used is compared with the model's host and
         # port in the rules file (an alias, fallback or wildcard inside the router shows there, because one host
@@ -475,26 +570,42 @@ class Ledger:
         first_mismatch = matches is False and call.model_matches is not False
         if matches is False or (matches is True and call.model_matches is None):
             call.model_matches = matches  # false stays false; a report with no address does not undo true
-        if not call.named_caller or first_mismatch:
+        if first_mismatch:
             from gateway.comptech.events import emit_event
 
-            if not call.named_caller:
-                emit_event({"type": "engine_named_another_caller", "caller": call.caller, "at": utc_text(self.wall())})
-            if first_mismatch:
-                emit_event({"type": "engine_called_another_model", "caller": call.caller, "model": call.model,
-                            "at": utc_text(self.wall())})
+            emit_event({"type": "engine_called_another_model", "caller": call.caller, "model": call.model,
+                        "at": utc_text(self.wall())})
         if call.ended is not None:
             self._final(rid, call)
+
+    def _wrong_caller(self, rid: int, call: Call | _Receipt) -> None:
+        if call.named_caller is False:
+            return
+        from gateway.comptech.events import emit_event
+
+        if isinstance(call, _Receipt):
+            self._finished[rid] = replace(call, named_caller=False)
+        else:
+            call.note_caller(False)
+        emit_event({
+            "type": "engine_named_another_caller", "caller": call.caller, "at": utc_text(self.wall()),
+            **({"after_final": True} if isinstance(call, _Receipt) else {}),
+        })
 
     def _final(self, rid: int, call: Call, outcome: str | None = None, reason: str | None = None) -> None:
         if call.final_written:
             return
         call.final_written = True
         self._calls.pop(rid, None)
-        self._finished[rid] = (call, self.clock())
         ended = call.ended if call.ended is not None else self.clock()
+        if call.reader is None and outcome != "refused":
+            self._finished[rid] = _Receipt(
+                call.caller, call.model, call.model_host, call.model_matches, call.number, call.started_wall, ended,
+                call.named_caller,
+            )
         entry = call.platform.make(
-            "call", phase="final", call=call.number, caller=call.caller, model=call.model, model_kind=call.model_kind, kind=call.kind,
+            "call", phase="final", call=call.number, caller=call.caller, model=call.model,
+            model_kind=call.model_kind, kind=call.kind,
             started=utc_text(call.started_wall), duration_ms=int((ended - call.started) * 1000),
             outcome=outcome or outcome_of(call),
             status=call.answer_status if call.answer_status is not None else call.status, cost=call.cost,
@@ -503,21 +614,31 @@ class Ledger:
             answer_fingerprint=call.answer_fingerprint, fingerprint_key_id=call.platform.key_id,
             engine_named_caller=call.named_caller, engine_prompt_matches=call.prompt_matches,
             engine_model_matches=call.model_matches, error_kind=call.error_kind,
-            engine_status=call.status if call.error_kind is not None else None,
+            engine_status=call.status if call.error_kind is not None or call.reader is not None else None,
+            **_accounting(call, outcome == "refused"),
         )
         if reason:
             entry["reason"] = reason
+        elif call.charge is not None and call.charge.conflict:
+            entry["reason"] = "conflicting_usage"
         if call.prompt_text is not None:
             entry["prompt_text"] = call.prompt_text
         if call.answer_text is not None:
             entry["answer_text"] = call.answer_text
         call.platform.enqueue(entry)
 
-    def _late_report(self, call: Call, record: Mapping) -> None:
-        """A report after the call's final record (LiteLLM reports some attempts from a background worker).
-        The final cannot change, but a mismatch it shows still raises the event."""
+    def _late_report(
+        self, rid: int, call: _Receipt, record: Mapping[str, object], charge: limits.Charge | None,
+    ) -> None:
+        if charge is not None and charge.action in ("counted", "conflict"):
+            platform: Final = self.platform_of(call.caller)
+            platform.enqueue(platform.make(
+                "call", phase="usage_correction", call=call.number, caller=call.caller, model=call.model,
+                started=utc_text(call.started_wall), reason="conflicting_usage" if charge.conflict else "late_usage",
+                total_tokens=charge.reported, **charge.fields(),
+            ))
         if _model_matches(record, call, self.deployment_ids.get(call.model)) is False and call.model_matches is not False:
-            call.model_matches = False
+            self._finished[rid] = replace(call, model_matches=False)
             from gateway.comptech.events import emit_event
 
             emit_event({"type": "engine_called_another_model", "caller": call.caller, "model": call.model,
@@ -526,8 +647,8 @@ class Ledger:
     def sweep(self) -> None:
         """Write the finals of calls that ended REPORT_WAIT_SECONDS ago with no report from LiteLLM."""
         now = self.clock()
-        for rid, (_, written) in list(self._finished.items()):
-            if now - written >= LATE_REPORT_SECONDS:
+        for rid, receipt in list(self._finished.items()):
+            if now - receipt.ended >= LATE_REPORT_SECONDS:
                 del self._finished[rid]
         for rid, call in list(self._calls.items()):
             if call.ended is not None and now - call.ended >= REPORT_WAIT_SECONDS:
@@ -574,7 +695,38 @@ class Ledger:
             del self._folds[(caller, reason, model)]
 
 
-def _model_matches(record: Mapping, call: Call, deployment_ids: frozenset[str] | None = None) -> bool | None:
+def record_usage(limiter: limits.Limiter, ledger: Ledger | None, kwargs: object) -> None:
+    if not isinstance(kwargs, dict):
+        return
+    record: Final = kwargs.get("standard_logging_object")
+    if not isinstance(record, dict):
+        return
+    rid, tokens = limits.reservation_and_tokens(kwargs)
+    charge: Final = limiter.report(rid, tokens, record=record)
+    if ledger is not None and charge is not None:
+        ledger.note_report(rid, record, kwargs.get("response_cost"), charge=charge)
+
+
+def _accounting(call: Call, refused: bool) -> Mapping[str, str | int | None]:
+    revision: Final = {"model_revision": call.reader.revision if call.reports else None} if call.reader else {}
+    if call.charge is not None and not refused and (call.reader is None or call.charge.reported):
+        return {**call.reservation_fields(), **revision, **call.charge.fields(call.status)}
+    if call.reserved_tokens is None:
+        return {}
+    minute, day = (0, 0) if refused else limits.final_charge(
+        call.reserved_tokens, call.tokens.get("total_tokens", 0), call.status, reader=call.reader is not None,
+    )
+    return {
+        **call.reservation_fields(),
+        **revision,
+        "charged_minute_tokens": minute,
+        "charged_day_tokens": day,
+    }
+
+
+def _model_matches(
+    record: Mapping[str, object], call: Call | _Receipt, deployment_ids: frozenset[str] | None = None,
+) -> bool | None:
     """True: LiteLLM's record names the checked model, at that model's host and port (and, when known, one of its
     deployments). False: any of these differs. None: the record does not say (some failures come before a
     model server is chosen)."""

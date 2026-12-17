@@ -89,7 +89,7 @@ issuers:
 ```
 
 - **Sign-in.** Each call carries `Authorization: Bearer <token>` from the platform's sign-in server, for a registered application. A bad token gets 401; an application that is not registered gets 403.
-- **Limits.** A call past a limit gets 429 with a plain sentence and `Retry-After`.
+- **Limits.** A call past a limit gets 429. The gateway includes `Retry-After` only when waiting can help
 - **Models.** Each model has a kind (`own` or `hosted`) and the host and port of its address. The gateway refuses to start if the address it is given does not match: change both together. Hosted models are switched off for every application. A call for a model the application may not use gets 403.
 - **Changes** to the rules file need a restart. Replace the file in one step (write a new file, then rename it).
 
@@ -99,8 +99,61 @@ issuers:
 - **Fingerprints** are keyed hashes: the same text gives the same fingerprint, but the text cannot be read back.
 - **What the record says about the engine:** `engine_named_caller` (the engine saw the same application), `engine_prompt_matches` (it sent the checked messages) and `engine_model_matches` (it called the checked model, at that model's address). A `false` raises an event: `engine_named_another_caller` or `engine_called_another_model`.
 - **Errors:** a final record keeps the status the caller got (`status`), the error's row in the table below (`error_kind`), and the engine's own status (`engine_status`).
-- **Start notes** say `record_version: 2`. Records before 15 December 2026 had other names for the `engine_` fields and events.
+- **Start notes** say `record_version: 3`. Records before 15 December 2026 had other names for the `engine_` fields and events
 - If the record keeper cannot take the record before a call, the call is refused with 503 (unless `on_keeper_failure: allow`).
+
+Version 3 separates `reserved_tokens`, `charged_minute_tokens` and
+`charged_day_tokens` from reported usage. A cancellation before dispatch
+refunds the request and both token charges. After dispatch a timeout or
+disconnect keeps the estimate unless the gateway has a valid positive count.
+The gateway keeps the original final. For a late text report it appends
+`phase: usage_correction` with cumulative amounts. Join on `platform`,
+`start_up_id` and `call`. Use the newest amounts once. Never add the
+correction to the final. Investigate `conflicting_usage` before changing
+a conservative charge. Text corrections expire 630 seconds after the call
+ends. A correction belongs to the original UTC day. Once its minute has
+expired, only an increase above the previous charge counts in the new
+minute. Counts still live in one process and reset on restart
+
+Give each file keeper its own regular file on a private volume. The
+gateway opens it for each batch, checks it has a single link, sets mode
+`0600` and flushes the write to disk. Symlinks and hard links fail the
+write. Verify ownership before starting or rotating a file
+
+## Private Reader test
+
+The shipped settings do not enable images. The separate synthetic test
+requires a private HTTPS gateway, a pinned test server, dedicated service
+accounts, approved PNG digests and a separate file keeper for each issuer.
+Use public signing keys. If a key specifies `key_ops`, its only operation
+must be `verify`. Send uncompressed UTF-8 JSON with no extra media parameters
+apart from the optional UTF-8 charset
+
+Only the exact chat route accepts the signed page. Never send real pages.
+The model server receives the checked page without the caller's token
+or metadata. On success compare the two receipt headers with the record
+pair. The test model revision identifies a stand-in. It says nothing about
+production weights or reading accuracy
+
+The gateway returns 408 for a deadline reached before dispatch, 503 if
+busy or unable to record the request and 504 for a model timeout. A
+failed TLS handshake gets 502. Before the gateway starts sending the
+page body, a failure refunds the request and both token charges. A
+timeout after dispatch keeps the reservation unless verified usage is
+available. A public `status` of 499 means the caller left. An
+`engine_status` of 499 alone means the model server returned that code
+
+Read `outcome` alongside the status. The gateway records `answered`
+only after handing the complete response to its HTTP server. A stop or
+timeout after the headers can leave a 200 status with no usable body.
+Check for `gateway_stopped`, `timed_out` or `caller_left`. The gateway
+cannot prove that Reader received or accepted the evidence
+
+To revoke a test application's access, set its `model_kinds` to `[]`,
+remove both `models` and `reader`
+from its settings, restart with admission closed and check its model list
+is empty. See the [Reader plan](../../docs/comptech/plan-document-reader.md)
+for quota recovery and rollback
 
 ## What callers get back when something fails
 

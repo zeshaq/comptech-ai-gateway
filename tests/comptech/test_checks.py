@@ -1,6 +1,8 @@
 """Unit tests for gateway/comptech/checks.py: what LiteLLM loaded, checked after start-up."""
 
+from collections.abc import Mapping
 from types import SimpleNamespace
+from typing import Final
 
 import pytest
 
@@ -45,6 +47,40 @@ def guard_passes(monkeypatch):
 
 def test_good_start_up_passes():
     assert checks.after_start_up_problems(proxy(), ENV, MODELS) == []
+
+
+def test_runtime_reader_release_cannot_be_downgraded_aliased_or_duplicated() -> None:
+    from gateway.comptech.model_rules import ModelRules
+    from tests.comptech.test_reader_policy import HOST, MODEL, reader_rules
+
+    rules: Final = ModelRules(reader_rules())
+    key: Final = "m" * 40
+    env: Final = {**ENV, "COMPTECH_GW_MODEL_API_KEY": key, "COMPTECH_GW_MASTER_KEY": "s" * 40}
+    params: Final = {"model": f"hosted_vllm/{MODEL}", "api_base": f"https://{HOST}/v1"}
+
+    def accepted(changes: Mapping[str, str] | None = None, count: int = 1, disabled: object = True) -> bool:
+        engine: Final = proxy(
+            general_settings={"disable_model_info_refresh": disabled} if disabled is not None else {},
+            llm_router=router(model_list=[
+                {"model_name": MODEL, "litellm_params": {**params, **(changes or {})}} for _ in range(count)
+            ]),
+        )
+        return not checks.after_start_up_problems(
+            engine, env, frozenset({MODEL}), expected_hosts=rules.hosts, expected_reader=rules.reader,
+        )
+
+    assert accepted()
+    assert not accepted(disabled=False)
+    assert not accepted(disabled=1)
+    assert not accepted(disabled=None)
+    assert not accepted(count=2)
+    assert not accepted({"api_base": f"http://{HOST}/v1"})
+    assert not accepted({"api_key": "k" * 40})
+    assert not accepted({"api_key": key})
+    assert not accepted({"model": "hosted_vllm/other"})
+    alias: Final = {"model_name": "local-model", "litellm_params": params}
+    engine: Final = proxy(llm_router=router(model_list=[alias]))
+    assert checks.after_start_up_problems(engine, env, MODELS, expected_hosts={"local-model": HOST})
 
 
 @pytest.mark.parametrize("premium", [True, None, "False"])

@@ -527,7 +527,7 @@ class RecordingLedger:
     def refused(self, caller, reason, status, model=None, model_kind=None):
         self.refusals.append((caller, reason, status, model, model_kind))
 
-    async def start(self, rid, caller, model, kind, body, model_kind=None, model_host=None):
+    async def start(self, rid, caller, model, kind, body, model_kind=None, model_host=None, reserved_tokens=None):
         self.started.append((model, model_kind))
         self.hosts = getattr(self, "hosts", []) + [model_host]
         return True
@@ -751,3 +751,68 @@ def test_a_good_call_ends_with_its_own_status_and_no_error_kind():
     [reservation] = limiter._open.values()
     assert reservation.ended_at is not None and reservation.status == 200
     assert inner.calls == 1 and ledger.ends == [(200, None, None)]
+
+
+@pytest.mark.parametrize("at_ack", [False, True])
+def test_disconnect_while_keeper_writes_prevents_dispatch_and_refunds(at_ack: bool) -> None:
+    import asyncio
+    from collections.abc import Mapping, Sequence
+    from typing import Final
+
+    from starlette.types import Message
+
+    from gateway.comptech.limits import Limiter, Limits
+    from gateway.comptech.records import Ledger, PlatformRecords
+    from tests.comptech.test_records import MemoryKeeper
+
+    async def exercise() -> None:
+        started: Final = asyncio.Event()
+        release: Final = asyncio.Event()
+
+        class BlockingKeeper(MemoryKeeper):
+            async def write(self, entries: Sequence[Mapping[str, object]]) -> None:
+                await super().write(entries)
+                started.set()
+                await release.wait()
+                if at_ack and entries[0]["phase"] == "write_ahead":
+                    loop: Final = asyncio.get_running_loop()
+                    loop.call_soon(loop.call_soon, incoming.put_nowait, {"type": "http.disconnect"})
+
+        class Signer(FakeSignIn):
+            def default_max_tokens_for(self, caller: str) -> int:
+                return 100
+
+        keeper: Final = BlockingKeeper()
+        platform: Final = PlatformRecords("platform-a", keeper, b"a" * 32, "k1", frozenset(), True, "start")
+        quota: Final = Limiter(lambda app: Limits(1, 1000, 1000))
+        backend: Final = Inner()
+        app: Final = RequestFilter(
+            backend, rules=RULES, signin=Signer(), limiter=quota, ledger=Ledger({"platform-a": platform})
+        )
+        app.ready = True
+        incoming: Final = asyncio.Queue[Message]()
+        await incoming.put({"type": "http.request", "body": json.dumps(CHAT).encode(), "more_body": False})
+        scope: Final = {
+            "type": "http", "path": "/v1/chat/completions", "method": "POST",
+            "headers": [(b"authorization", b"Bearer test-key"), (b"content-type", b"application/json")],
+        }
+        sent: Final = asyncio.Queue[Message]()
+        async with asyncio.timeout(2):
+            task: Final = asyncio.create_task(app(scope, incoming.get, sent.put))
+            await started.wait()
+            if not at_ack:
+                await incoming.put({"type": "http.disconnect"})
+            release.set()
+            await task
+        assert backend.calls == 0 and sent.empty()
+        assert quota.open_count() == 0
+        quota.check_request(IDENTITY.name)
+        quota.reserve(IDENTITY.name, 1000)
+        assert await platform.drain_once() is True
+        start, final = keeper.entries
+        assert start["call"] == final["call"] and final["outcome"] == "refused"
+        assert final["status"] == 499 and final["engine_status"] is None
+        assert final["charged_minute_tokens"] == final["charged_day_tokens"] == 0
+        assert start["reserved_tokens"] == final["reserved_tokens"] > 0
+
+    asyncio.run(exercise())

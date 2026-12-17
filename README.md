@@ -16,9 +16,11 @@ It serves more than one platform from one gateway, with each platform's callers 
 
 ## Where to start
 
+- The [gateway roadmap](docs/comptech/roadmap.md) covers the current milestone, owners, release decisions and product handoffs
 - **Running it:** [gateway/comptech/OPERATING.md](gateway/comptech/OPERATING.md), the operator's guide.
 - **The model server:** `model-server/` and the operator's guide.
 - **How it is built and checked:** [gateway/comptech/README.md](gateway/comptech/README.md), the engineering page, and the plans in `docs/comptech/`.
+- See the [Document Reader integration plan](docs/comptech/plan-document-reader.md) for private image calls, model approval and the two L40S servers
 - **What changed from the code it is built on:** [BRANDING.md](BRANDING.md).
 
 ## Licence
@@ -27,7 +29,7 @@ The Comptech AI Gateway is built on LiteLLM (https://github.com/BerriAI/litellm)
 
 The `enterprise/` folder is under Berri AI's own commercial licence. The gateway's own image (`gateway/comptech/Dockerfile`) uses nothing in it and holds none of it, and a test checks that.
 
-**Other images built from this repository do hold it** (15 December 2026, waiting for the owner's decision):
+**The full images include `enterprise/`.** On 17 December 2026 the owner decided to keep these builds with the paid features switched off (`ae5bda992c` on `origin/main`)
 
 - **The CD pipeline** (`deploy/cd/`) builds the `Dockerfile` at the top of the repository, which copies the `enterprise/` code into the image (`/app/enterprise`) along with LiteLLM's admin screens. Argo CD deploys that image as the live `llm-gateway`.
 - **The DevSecOps pipeline** (`deploy/devsecops/`) builds two such images, from `Dockerfile` and `Dockerfile.ubi`. Both copy `/app/enterprise`.

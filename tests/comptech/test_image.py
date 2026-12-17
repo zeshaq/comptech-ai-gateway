@@ -666,7 +666,8 @@ def test_hanging_up_before_the_first_chunk_keeps_the_day_charged():
     body = {"model": "local-model", "prompt": "write", "max_tokens": 1000, "stream": True}
     with Stack(IMAGE, limits={"tokens_per_day": 1500}) as s:
         s.stub_control("slow-chat")  # the first chunk comes late, after the caller has gone
-        s.probe_many([{**s.gateway_request("POST", "/v1/completions", body), "leave_at_once": True}])
+        [left] = s.probe_many([{**s.gateway_request("POST", "/v1/completions", body), "leave_after_dispatch": True}])
+        assert left["status"] == 0 and s.stub_counts().get("/v1/completions") == 1
         wait_for(lambda: "usage_unreported" in s.logs(), 120, "the abandoned call to close with no count")
         s.stub_control("serve-chat")
         later = s.gateway_call("POST", "/v1/completions", {**body, "stream": False})

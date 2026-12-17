@@ -31,7 +31,8 @@ How the enterprise package is picked up: MIT code tries to import `litellm_enter
 | Built-in OAuth2 token check | **Gated.** | `user_api_key_auth.py:2235-2245`, `litellm/proxy/auth/oauth2_check.py:129-133` |
 | Custom sign-in hook (`custom_auth`) | **MIT, not gated.** Use this. | `user_api_key_auth.py:2182-2194`, `proxy_server.py:7097-7099` |
 | Per-key requests and tokens per minute | **MIT, not gated.** Counted only if the sign-in sets `api_key`. | `litellm/types/proxy/management_endpoints/request_base.py:39-40`, `litellm/proxy/hooks/parallel_request_limiter_v3.py:849`, `:3709` |
-| Per-key budget and budget period | **MIT, not gated, but not checked on the custom sign-in path** (see section 2). | `request_base.py:33`, `:42`, `litellm/proxy/auth/auth_checks.py:6667` |
+| Per-key budget and budget period | MIT. Our sign-in configuration leaves the built-in spend checks off. See section 2 | `request_base.py:33`, `:42`, `litellm/proxy/auth/auth_checks.py:6667` |
+| Tokens per day (`tpd_limit`) | MIT. Applies to batch submissions in this checkout. Ordinary chat calls need separate daily limits | [Batch limiter](../../litellm/proxy/hooks/batch_rate_limiter.py#L270-L310) |
 | Per-key budget *per model* (`model_max_budget`) | **Gated.** | `litellm/proxy/management_endpoints/key_management_endpoints.py:8414-8419` |
 | Per-key limits per model, per tag | MIT fields, not on the premium list. Not needed now. | `request_base.py:51-54`, `litellm/proxy/_types.py:4567-4588` |
 | Logging through our own callback class | **MIT, not gated.** Use this. | `litellm/integrations/custom_logger.py:190-193` |
@@ -57,24 +58,23 @@ How the enterprise package is picked up: MIT code tries to import `litellm_enter
 - **Built-in JWT sign-in is gated.** A JWT (JSON Web Token) is the signed token an OpenID Connect issuer such as Keycloak hands out. With `enable_jwt_auth: true` and no licence, a JWT gets a 403 that says "JWT Auth is an enterprise only feature" (`user_api_key_auth.py:2251-2264`). The code that reads the token is in `litellm/proxy/auth/handle_jwt.py`; it is MIT, but it only runs after that check.
 - **The built-in OAuth2 check is gated** too (`user_api_key_auth.py:2235-2245`).
 - **The custom sign-in hook is not gated.** The setting `general_settings.custom_auth` names a Python function. `proxy_server.py:7097-7099` loads it. `user_api_key_auth.py:2182-2194` calls it for each request and uses the identity it returns. There is no `premium_user` check on this path. **Step 2 uses it as the second of two layers** (`plan-step-2.md`): our request filter checks the token against the issuer's published keys with the MIT library PyJWT (already a dependency, `pyproject.toml:76`; it needs `cryptography`, Apache 2.0 or BSD), and this hook only reads the checked identity from the request and hands LiteLLM a non-admin identity named after the application. LiteLLM's own model and budget checks stay off on this path; our filter and steps 3 to 5 do them.
-- **A trap to remember.** When the custom hook is used, LiteLLM skips its usual checks (model allow-list, budgets) unless `custom_auth_run_common_checks: true` is set (`user_api_key_auth.py:3534-3539`). That setting is not gated. Step 2 leaves it off on purpose: the request filter checks the model, and steps 3 and 5 add limits and model rules in our own layer.
-- **A second switch.** `litellm.enable_post_custom_auth_checks` decides whether the identity returned by the hook is checked for expiry and similar (`user_api_key_auth.py:2185`, `:4588-4603`). Step 2 leaves it off: the token's expiry is checked by our own sign-in before the hook runs.
+- **Two switches affect custom sign-in.** On the plain hook path, `litellm.enable_post_custom_auth_checks` enables [checks on the returned identity](../../litellm/proxy/auth/user_api_key_auth.py#L2182-L2194), including expiry. The [per-key model check inside that function](../../litellm/proxy/auth/user_api_key_auth.py#L4605-L4613) also requires `custom_auth_run_common_checks`. The latter enables [common checks](../../litellm/proxy/auth/user_api_key_auth.py#L3534-L3539). Our gateway leaves both off and enforces expiry, permissions and quotas outside the engine
 - When `enterprise/` is installed, it wraps the custom hook (`user_api_key_auth.py:193-201`, `:2162-2181`). Without it, the plain path at `:2182` runs. Our image will not have it.
 
 ### 2. Limits per application
 
 - **Requests and tokens per minute per key are MIT and not gated.** The fields are `rpm_limit` and `tpm_limit` (`request_base.py:39-40`). The limiter is `parallel_request_limiter_v3.py` (class at `:849`); it refuses with `ProxyRateLimitError`, which is an HTTP 429 (`:3709`, `litellm/proxy/common_utils/proxy_rate_limit_error.py:129`).
-- **Trap:** the limiter counts per key only when the identity has an `api_key` value (`parallel_request_limiter_v3.py:3334-3343`). Our sign-in hook must set one per application (for example from the application's claim), or no limit is counted.
+- **Per-key limits** require the native limiter to have a key identity. Our [text hook](../../gateway/comptech/signin_hook.py#L36-L49) supplies the application identity and reservation reference. The [gateway limiter](../../gateway/comptech/limits.py) holds the limits for both text and Reader
 - The hooks folder has no `premium_user` check, but `litellm/proxy/hooks/dynamic_rate_limiter_v3.py:134` looks at `LITELLM_LICENSE` directly. We do not use that limiter.
 - **A budget and a budget period per key are MIT and not gated** (`max_budget`, `budget_duration`; `request_base.py:33`, `:42`). The check is `virtual_key_max_budget_check` (`auth_checks.py:6667`). (`auth_checks.py:918` is a different check: the budget for the whole gateway, `:909-923`.)
-- **Trap: the custom sign-in path does not run that check.** It is called only at `user_api_key_auth.py:3052` and `:3851`, which the custom path does not reach. On the custom path a budget holds only through a reservation made after the common checks (`:3929`), and only when `custom_auth_run_common_checks` is on. The reservation is skipped when the model costs nothing (`:3975-3993`). **A local model with no price set therefore has no budget at all.** So step 3 does not use LiteLLM's budgets: limits and the daily budget are counted in our own layer (`gateway/comptech/limits.py`), in tokens.
+- **An unknown price differs from a zero price.** Our custom sign-in settings skip the common spend checks. When enabled, [confirmed zero pricing](../../litellm/proxy/auth/auth_checks.py#L537-L645) can [skip spend checks](../../litellm/proxy/auth/user_api_key_auth.py#L3975-L3993). Missing pricing does not establish zero cost. A missing or nonpositive estimate can still leave a request [without a monetary reservation](../../litellm/proxy/spend_tracking/budget_reservation.py#L266-L286). Step 3 counts tokens independently of price
+- **The native minute limiter reserves tokens.** Its [chat estimate](../../litellm/proxy/hooks/parallel_request_limiter_v3.py#L1256-L1294) counts text and the answer allowance. A key's daily token setting replaces minute controls for that scope on the [batch path](../../litellm/proxy/hooks/batch_rate_limiter.py#L270-L310). The [Reader comparison](litellm-reuse.md#limits) checks ordinary chat requests at both boundaries
 - **The budget refusal is HTTP 422 by default, not 429.** `litellm/__init__.py:393` sets `budget_exceeded_status_code = 422`. The contract wants 429. Not relevant now: step 3's own limits answer 429 themselves, and LiteLLM's budgets are not used.
 - **Gated:** budgets per model per key (`key_management_endpoints.py:8414-8419`), and putting tags on keys (`:1667-1670`).
-- **Note:** these limits belong to LiteLLM "keys". With our own sign-in hook, the hook returns the identity and its limits for each call. Budgets need spend to be stored, which normally means LiteLLM's Postgres database. That is a step 3 decision.
 
 ### 3. Logging and callbacks
 
-- **Our own callback class is MIT and not gated.** A class that extends `CustomLogger` gets a call after each success and each failure (`custom_logger.py:190-193`). It is listed in `litellm_settings.callbacks`. **This is the route for step 4.**
+- **Our callback uses the MIT `CustomLogger` interface.** [Startup](../../gateway/comptech/main.py#L165-L171) registers [UsageRecorder](../../gateway/comptech/usage.py) in code for text success and failure reports. Reader accounts for its checked reply directly. Both paths require the gateway's separate record of the attempt before dispatch under the default policy
 - **The ready-made "generic API" logger is MIT code but needs `enterprise/` to load.** Its import sits inside the same `try` block as two enterprise imports (`litellm_logging.py:258-275`, and again in `custom_logger_registry.py:126-150`). Without `enterprise/`, `GenericAPILogger` becomes a plain `CustomLogger` that does nothing, and only a debug line says so. We must not rely on it: a record keeper that silently records nothing breaks the "refuse rather than leave unrecorded" rule.
 - **Gated:** logging settings per key (`logging` is on the premium list, `_types.py:4597`; enforced at `key_management_endpoints.py:2705-2709`), and turning callbacks off per request or key (`litellm_pre_call_utils.py:1281-1284`).
 - **Enterprise only:** PagerDuty and e-mail alerting (`litellm_logging.py:285-298`, `litellm/proxy/utils.py:98-115`).
@@ -126,6 +126,38 @@ Not licence gates, but behaviour of MIT code that decides what reaches a model. 
 - **The vLLM image (`vllm/vllm-openai:v0.35.0`, pinned by fingerprint) also holds NVIDIA's CUDA libraries**, under NVIDIA's own licence (the CUDA end-user licence agreement), not an open-source one. That licence lets some of its parts be passed on with an application; which parts, and on what terms, is for the lawyer to read with the rest. This repository does not hold or ship the image: it names it by fingerprint, and each server pulls it from vLLM's own registry.
 - **Model weights** are a separate decision of the owner's (rule 4): Apache 2.0 or MIT only, named in `model-server/weights.lock` with their source, revision, size and licence. `fetch_weights.py` compares the licence file with the standard texts in `model-server/licences/`.
 - **NVIDIA's container toolkit** (Apache 2.0), installed on this server on the owner's word (15 December 2026, version 1.20.3), is used only to hand the GPU to the container.
+
+## Synthetic Reader trial on 17 December 2026
+
+The [reuse assessment](litellm-reuse.md) also exercised the MIT
+[`hosted_vllm` chat path](../../litellm/main.py#L2594-L2633),
+[async HTTP handler](../../litellm/llms/custom_httpx/http_handler.py#L625-L684)
+and [minute limiter](../../litellm/proxy/hooks/parallel_request_limiter_v3.py#L4201-L4239)
+at `836d5dc2eb` without enterprise code or a licence key. This was an
+offline comparison. No new provider or permission was enabled
+
+The optional [private client](../../gateway/comptech/reader_backend.py)
+uses the existing Python TLS stack, `cryptography` and `httpx`. It uses
+the trace extension in the pinned `httpcore` 1.0.9 package to close
+a socket if the TLS handshake is cancelled. The package includes its
+BSD licence. The callback keeps no request data and emits no log. The
+[PNG checks](../../gateway/comptech/reader_body.py) use standard library
+base64, hashing and bounded zlib decompression. The gateway adds no package,
+paid engine feature, image fetcher or hosted provider. The image includes
+LiteLLM's provider adapters. This trial adds no OCR engine or weights and
+exposes no OCR route. The scripted response comes from Reader `fec1994`
+
+Reader requires `general_settings.disable_model_info_refresh: true`.
+The [proxy startup code](../../litellm/proxy/proxy_server.py#L1759-L1776)
+checks this boolean without a licence gate. It stops the
+[router](../../litellm/router.py#L11782-L11839) from making a second
+model-list request outside the pinned client. The engine receives no
+model key in the Reader configuration
+
+The [Bengali AI handoff](plan-document-reader.md#model-handoff-with-bengali-ai)
+records why neither OCR checkpoint nor either staged Gemma snapshot
+qualifies. Keep the existing lock and licence checker unchanged. A test
+certificate, revision string or model card cannot approve weights
 
 ## Licences of third-party packages in the image, for the lawyer
 

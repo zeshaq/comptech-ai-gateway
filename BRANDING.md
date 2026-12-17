@@ -101,6 +101,10 @@ Plan: `docs/comptech/plan-step-1.md`. Licence findings: `docs/comptech/feature-l
 | `gateway/comptech/allowlist.py` | Exact data-plane paths |
 | `gateway/comptech/request_filter.py` | Outermost layer: paths, methods, request and answer headers, and bodies checked at every request |
 | `gateway/comptech/body_rules.py` | Allow-list for model-call bodies, field by field and value by value (text only, function tools) |
+| `gateway/comptech/reader_policy.py` | Optional synthetic Reader grants bound to specific callers, fixture digests and one private deployment |
+| `gateway/comptech/reader_body.py` | Strict Reader JSON, prompt, metadata and grayscale PNG checks |
+| `gateway/comptech/reader_route.py` | Reader admission, deadlines, cancellation, usage and receipts |
+| `gateway/comptech/reader_backend.py` | Separate private HTTPS client with a pinned certificate, verified model name and bounded replies |
 | `gateway/comptech/model_rules.py` | The model-rules check: each model's kind and host, approved models per platform, allowed kinds and models per application; the strict YAML loader |
 | `gateway/comptech/checks.py` | Checks run after start-up on what LiteLLM actually loaded |
 | `gateway/comptech/signin.py` | Sign-in per application: issuers, key sets (file or local address, with its own fetcher), token checks, identity |
@@ -148,4 +152,4 @@ The gateway's image shows LiteLLM's name nowhere a caller, the model server or a
 | `.gitattributes` | `/README.md merge=ours` (the front page only): an upstream merge keeps our front page. Each clone needs, once: `git config merge.ours.driver true` |
 | `deploy/pipelines/10-pipeline.yaml`, `check_layers.py`, `README.md` | The build-only pipeline builds `gateway/comptech/Dockerfile` (not upstream's full image with `enterprise/`), tags it `gateway-...`, and checks every layer for enterprise code before tagging, failing closed. The CD and DevSecOps pipelines are unchanged (see `deploy/README.md`) |
 | Settings | `LITELLM_MASTER_KEY` became `COMPTECH_GW_MASTER_KEY`; `general_settings.master_key` must name it |
-| Records | `litellm_named_caller`, `litellm_prompt_matches`, `litellm_model_matches` became `engine_*`; the events `litellm_named_another_caller` and `litellm_called_another_model` became `engine_*`; `error_kind` and `engine_status` were added; start notes say `record_version: 2` |
+| Records | Version 2 renamed the caller, prompt and model checks and their events from `litellm_*` to `engine_*`. It added `error_kind` and `engine_status`. [Version 3](gateway/comptech/OPERATING.md#the-record-of-every-call) adds separate reservations and charges, late usage corrections and Reader receipts |

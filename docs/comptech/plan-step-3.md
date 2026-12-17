@@ -13,7 +13,7 @@ Words used here:
 
 ## The approach (recommended, taken)
 
-**Limits live in our own layer**, beside sign-in, with the same identity and no database. (LiteLLM's budgets need its database and skip models with no price, `feature-licences.md`, section 2.)
+**Limits live in our own layer**, beside sign-in, with the same identity and no database. A monetary reservation depends on the cost estimate. The gateway needs a daily token limit for ordinary chat regardless of price. See the [comparison with the native limiter](litellm-reuse.md#limits)
 
 **Requests per minute** are counted at sign-in, before the body is read. A call past the limit is refused at once. Refused calls are not counted, so a caller that retries recovers when the window moves on.
 

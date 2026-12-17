@@ -1,7 +1,9 @@
 """Unit tests for gateway/comptech/logs.py: log lines without prompt text, addresses or tracebacks."""
 
+import io
 import logging
 import sys
+from typing import Final
 
 from gateway.comptech.logs import AccessLineWithoutDetails, HideDetails
 
@@ -36,17 +38,28 @@ def test_uvicorn_messages_are_kept_without_tracebacks():
     assert r.getMessage() == "[Errno 98] address already in use [OSError]" and r.exc_info is None
 
 
-def test_access_lines_drop_the_address_and_query():
-    r = record("uvicorn.access", logging.INFO, '%s - "%s %s HTTP/%s" %d',
-               ("10.1.2.3:5555", "POST", "/v1/chat/completions?note=canary", "1.1", 404))
-    AccessLineWithoutDetails().filter(r)
-    line = r.getMessage()
-    assert "10.1.2.3" not in line and "canary" not in line and "/v1/chat/completions" in line
+def _access_line(method: str, path: str) -> str:
+    output: Final = io.StringIO()
+    logger: Final = logging.Logger("uvicorn.access")
+    logger.addFilter(AccessLineWithoutDetails())
+    logger.addHandler(logging.StreamHandler(output))
+    logger.info('%s - "%s %s HTTP/%s" %d', "10.1.2.3:5555", method, path, "1.1", 404)
+    return output.getvalue()
+
+
+def test_access_lines_drop_the_address_and_query() -> None:
+    line: Final = _access_line("POST", "/v1/chat/completions?note=canary")
+    assert "10.1.2.3" not in line and "canary" not in line
+    assert "POST /v1/chat/completions" in line if sys.version_info >= (3, 12) else not line
+
+
+def test_access_logs_do_not_echo_unknown_paths_or_custom_methods() -> None:
+    line: Final = _access_line("CANARY", "/v1/chat/completions/fixture-canary")
+    assert "canary" not in line.lower()
+    assert "404" in line if sys.version_info >= (3, 12) else not line
 
 
 # ----- the engine's name (plan-no-litellm-name.md, point 3) -----
-import io  # noqa: E402
-
 import pytest  # noqa: E402
 
 from gateway.comptech import logs  # noqa: E402
@@ -256,3 +269,19 @@ def test_every_engine_logger_hides_details():
     assert any(isinstance(f, logs.EngineName) for f in logger.filters)
     logs.rename_engine_loggers()  # once each, however often it is called
     assert sum(isinstance(f, HideDetails) for f in logger.filters) == 1
+
+
+@pytest.mark.parametrize("name,level", [
+    ("httpx", logging.INFO), ("httpcore.http11", logging.DEBUG), ("httpcore.connection", logging.WARNING),
+])
+def test_private_transport_logs_cannot_echo_peer_data(
+    name: str, level: int, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for logger in ("httpx", "httpcore.http11", "httpcore.connection"):
+        monkeypatch.setattr(logging.getLogger(logger), "disabled", False)
+    with caplog.at_level(logging.DEBUG):
+        logs.hide_details()
+        logging.getLogger(name).log(level, "private peer sent %s", "upstream-canary")
+        logging.getLogger("gateway-test").info("ordinary marker")
+    assert "ordinary marker" in caplog.text
+    assert "upstream-canary" not in caplog.text

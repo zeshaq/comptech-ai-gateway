@@ -90,6 +90,7 @@ from gateway.comptech import records as _records  # noqa: E402
 from gateway.comptech.events import RefusalEvents  # noqa: E402
 from gateway.comptech.limits import Limiter  # noqa: E402
 from gateway.comptech.model_rules import ModelRules  # noqa: E402
+from gateway.comptech.reader_backend import build_backend  # noqa: E402  # Load the client after the egress guard.
 from gateway.comptech.request_filter import MODEL_LIST_PATHS, RequestFilter, stop_when_ended  # noqa: E402
 from gateway.comptech.usage import UsageRecorder  # noqa: E402
 from gateway.comptech.signin import SignIn, build_issuers  # noqa: E402
@@ -119,13 +120,23 @@ print(egress.summary(), file=_sys.stderr, flush=True)
 MODEL_NAMES: Final = guard.model_names(_SETTINGS)
 # Which models each application may call (step 5), worked out once.
 RULES: Final = ModelRules(RULES_FILE)
-SIGNIN: Final = SignIn(
-    build_issuers(
+READER: Final = (
+    build_backend(
+        host=RULES.reader.host, model=RULES.reader.model, api_key=os.environ[guard.MODEL_KEY],
+        certificate=RULES.reader.certificate, certificate_sha256=RULES.reader.certificate_sha256,
+    )
+    if RULES.reader is not None else None
+)
+if RULES.reader is not None and READER is None:
+    guard.stop(["The private Reader deployment or TLS certificate is invalid."])
+try:
+    _ISSUERS: Final = build_issuers(
         RULES_FILE,
         early_gap=float(os.environ.get(guard.EARLY_FETCH_ENV, "60")),
-    ),
-    master_key=os.environ[guard.MASTER_KEY_ENV],
-)
+    )
+except (OSError, ValueError):
+    guard.stop(["The sign-in keys could not be loaded or Reader issuers share a signing key."])
+SIGNIN: Final = SignIn(_ISSUERS, master_key=os.environ[guard.MASTER_KEY_ENV])
 REFUSAL_EVENTS: Final = RefusalEvents()
 LIMITER: Final = Limiter(SIGNIN.limits_for, REFUSAL_EVENTS)
 
@@ -209,15 +220,19 @@ async def _comptech_lifespan(
                 if deployment_id:
                     ids.setdefault(deployment.get("model_name"), set()).add(str(deployment_id))
             LEDGER.deployment_ids = {name: frozenset(v) for name, v in ids.items()}
-        problems = after_start_up_problems(proxy_server, os.environ, MODEL_NAMES, litellm, expected_hosts=RULES.hosts)
+        problems: Final = after_start_up_problems(
+            proxy_server, os.environ, MODEL_NAMES, litellm, expected_hosts=RULES.hosts, expected_reader=RULES.reader
+        )
         from litellm.llms.custom_httpx import http_handler
 
-        problems += engine_settings_problems(os.environ, http_handler.headers)
+        problems.extend(engine_settings_problems(os.environ, http_handler.headers))
         loop_reason = loop_problem(asyncio.get_running_loop())
         if loop_reason:
             problems.append(loop_reason)
         if os.getpid() != ONE_PROCESS_PID:  # a launcher that imported the gateway and then forked
             problems.append("The gateway was started in a forked process. Run one process: limits are counted in its memory.")
+        if not problems and READER is not None and not await READER.ready():
+            problems.append("The private Reader server did not confirm its approved model.")
         # Each platform's record keeper must take a start note, or nothing could be recorded.
         if not problems:
             for platform in PLATFORMS.values():
@@ -274,4 +289,6 @@ async def _comptech_lifespan(
 
 litellm_app.router.lifespan_context = _comptech_lifespan
 
-app: Final = RequestFilter(litellm_app, rules=RULES, signin=SIGNIN, limiter=LIMITER, ledger=LEDGER)
+app: Final = RequestFilter(
+    litellm_app, rules=RULES, signin=SIGNIN, limiter=LIMITER, ledger=LEDGER, reader_backend=READER
+)

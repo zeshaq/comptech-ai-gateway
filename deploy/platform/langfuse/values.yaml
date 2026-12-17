@@ -43,6 +43,10 @@ redis:
   # OpenShift restricted-v2 SCC assigns the UID; drop the sub-chart's fixed 1000
   podSecurityContext: {fsGroup: null, runAsUser: null, runAsGroup: null}
   securityContext: {runAsUser: null}
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms: [{matchExpressions: [{key: node-role.kubernetes.io/gpu, operator: DoesNotExist}]}]
 clickhouse:
   deploy: false
   host: clickhouse.langfuse.svc

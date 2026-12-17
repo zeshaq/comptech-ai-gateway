@@ -24,6 +24,10 @@ spec:
         spec:
           serviceAccountName: openbao-snapshot
           restartPolicy: OnFailure
+          affinity:
+            nodeAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                nodeSelectorTerms: [{matchExpressions: [{key: node-role.kubernetes.io/gpu, operator: DoesNotExist}]}]
           containers:
             - name: snapshot
               image: quay.io/openbao/openbao:2.7.2

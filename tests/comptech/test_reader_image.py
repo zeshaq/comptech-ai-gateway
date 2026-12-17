@@ -8,7 +8,7 @@ import subprocess
 import time
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack
-from hashlib import sha256
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Final
@@ -16,6 +16,7 @@ from typing import Final
 import pytest
 import yaml
 
+from gateway.comptech import fingerprint as fp
 from gateway.comptech.answers import ROWS, error_body
 from gateway.comptech.egress import SELF_TEST_ADDRESSES, SELF_TEST_PORT
 from tests.comptech.docker_stack import (
@@ -39,9 +40,9 @@ from tests.comptech.test_reader_backend import Certificate, issue_certificate
 from tests.comptech.test_reader_body import payload, png, wire
 from tests.comptech.test_reader_policy import APP, CALLER, MODEL, PROFILE, REVISION, reader_issuer, reader_settings
 from tests.comptech.test_reader_route import (
-    ANSWER_MARKER, CALL_HEADER, DEADLINE, IMAGE, PAGE, PATH, PRINTED, REV_HEADER, TEXT,
+    ANSWER_MARKER, CALL_HEADER, DEADLINE, HASH, IMAGE, PAGE, PATH, PRINTED, REV_HEADER, SOUTH, TEXT,
 )
-from tests.comptech.tokens import ec_key, jwks, make_token, public_jwk, write_signin
+from tests.comptech.tokens import ec_key, jwks, make_token, public_jwk, record_key_env, write_signin
 
 GATEWAY_IMAGE: Final = os.environ.get("COMPTECH_GW_IMAGE", "")
 pytestmark: Final = [
@@ -49,6 +50,7 @@ pytestmark: Final = [
     pytest.mark.skipif(shutil.which("docker") is None, reason="needs the docker CLI"),
 ]
 USAGE: Final = {"prompt_tokens": 8, "completion_tokens": 4, "total_tokens": 12}
+ISSUERS: Final = ("north", "south")
 
 
 def _network(resources: ExitStack, role: str) -> tuple[str, str]:
@@ -96,29 +98,33 @@ def _cert(directory: Path, address: str) -> Certificate:
     return certificate
 
 
-def _policy(directory: Path, host: str, certificate: Certificate) -> Callable[[str], str]:
-    key: Final = ec_key(str(directory))
-    issuer: Final = reader_issuer(
-        reader={**PROFILE, "fixtures": {"original-v1": [sha256(IMAGE).hexdigest()]}},
-        overrides={
-            "default_limits": {"requests_per_minute": 3, "tokens_per_minute": 80_000, "tokens_per_day": 240_000},
-            "default_max_tokens": 2048,
-        },
-    )
+def _policy(
+    directory: Path, host: str, certificate: Certificate, enabled: tuple[str, ...],
+) -> Callable[[str, str], str]:
+    keys: Final = {label: ec_key(str(directory / label)) for label in ISSUERS}
+    issuers: Final = {
+        label: reader_issuer(
+            label=label, reader={**profile, "fixtures": {"original-v1": [HASH]}},
+            overrides={
+                "default_limits": {"requests_per_minute": 3, "tokens_per_minute": 80_000, "tokens_per_day": 240_000},
+                "default_max_tokens": 2048,
+                **({} if label in enabled else {"application_settings": {APP: {"model_kinds": []}}}),
+            },
+        )
+        for label, profile in (("north", PROFILE), ("south", SOUTH))
+    }
     release: Final = {
         "revision": REVISION, "certificate_pem": certificate.pem.decode(), "certificate_sha256": certificate.sha256,
     }
     write_signin(
-        directory, [dict(issuer)], {"north.json": jwks(public_jwk(key, "one", "ES256"))},
+        directory, [dict(issuer) for issuer in issuers.values()],
+        {f"{label}.json": jwks(public_jwk(key, "one", "ES256")) for label, key in keys.items()},
         models={MODEL: {"kind": "own", "host": host, "reader": release}},
     )
-    config: Final = directory / "config.yaml"
-    config.write_text(yaml.safe_dump(reader_settings(host)))
-    config.chmod(0o444)
 
-    def token(app: str) -> str:
+    def token(label: str, app: str) -> str:
         return make_token(
-            key, "one", str(issuer["issuer"]), alg="ES256", app=app,
+            keys[label], "one", str(issuers[label]["issuer"]), alg="ES256", app=app,
             claims={"typ": "Bearer", "service_account": True, "exp": int(time.time()) + 120},
         )
 
@@ -159,17 +165,17 @@ def _isolated(container: str, *targets: tuple[str, int]) -> None:
     assert len(outcomes) == len(targets) and no_route(outcomes)
 
 
-def _egress(logs: str, address: str, model_ip: str) -> None:
+def _egress(logs: str, address: str, model_ip: str, connections: int) -> None:
     lines: Final = logs.splitlines()
     allowed: Final = tuple(line for line in lines if line.startswith("comptech-egress: allowed "))
-    assert allowed == (f"comptech-egress: allowed connect '{model_ip}' 8443",) * 3
+    assert allowed == (f"comptech-egress: allowed connect '{model_ip}' 8443",) * connections
     assert f"comptech-egress: narrowed to {model_ip}:8443; loopback" in lines
     witness: Final = tuple(line.split("comptech-witness: ", 1)[1] for line in lines if "comptech-witness: " in line)
     sends: Final = tuple(
         line for line in witness if line.startswith(("socket.connect ", "socket.sendto ", "socket.sendmsg "))
     )
     test: Final = f"socket.connect family=2 ('{SELF_TEST_ADDRESSES[0]}', {SELF_TEST_PORT})"
-    assert sends == (test,) + (f"socket.connect family=2 ('{model_ip}', 8443)",) * 3
+    assert sends == (test,) + (f"socket.connect family=2 ('{model_ip}', 8443)",) * connections
     for event in witness:
         assert not event.startswith(("socket.gethostbyaddr ", "socket.getnameinfo "))
         if event.startswith(("socket.getaddrinfo ", "socket.gethostbyname ")):
@@ -246,6 +252,46 @@ def _records(gateway: str, call: str, failed: str) -> str:
     return saved
 
 
+def _prepare(root: Path, host: str) -> Mapping[str, str]:
+    config: Final = root / "signin" / "config.yaml"
+    config.write_text(yaml.safe_dump(reader_settings(host)))
+    config.chmod(0o444)
+    (root / "records").mkdir()
+    (root / "records").chmod(0o733)
+    return {
+        "COMPTECH_GW_MASTER_KEY": secrets.token_hex(32), "COMPTECH_GW_MODEL_API_KEY": secrets.token_hex(32),
+        "COMPTECH_GW_RECORD_KEY_NORTH": secrets.token_hex(32), "COMPTECH_GW_RECORD_KEY_SOUTH": secrets.token_hex(32),
+    }
+
+
+def _gateway(
+    resources: ExitStack, front: str, back: str, address: str, gateway_tls: Certificate,
+    keys: Mapping[str, str], caller: str,
+) -> str:
+    root: Final = gateway_tls.certificate_path.parent.parent
+    gateway: Final = _start(resources, "gateway", (
+        "--network", f"name={front},ip={address}", "--network", f"name={back},ip={network_subnet(back)[11]}",
+        "--sysctl", "net.ipv4.ip_forward=0", "-v", f"{root}/signin:/signin:ro", "-v", f"{root}/records:/records",
+        "-e", "CONFIG_FILE_PATH=/signin/config.yaml", "-e", "COMPTECH_GW_SIGNIN_FILE=/signin/signin.yaml",
+        "-e", "COMPTECH_GW_MASTER_KEY", "-e", "COMPTECH_GW_RECORD_KEY_NORTH", "-e", "COMPTECH_GW_MODEL_API_KEY",
+        "-e", "COMPTECH_GW_RECORD_KEY_SOUTH", "-e", "COMPTECH_GW_EGRESS_LOG=all", "--entrypoint", PYTHON,
+    ), (
+        "-c", WITNESS, "--host", address, "--port", "4000", "--loop", "asyncio", "--no-proxy-headers",
+        "--ssl-keyfile", f"/signin/{gateway_tls.key_path.name}",
+        "--ssl-certfile", f"/signin/{gateway_tls.certificate_path.name}",
+    ), keys)
+    wait_for(
+        lambda: READY_LINE in _logs(gateway)
+        or docker("inspect", "-f", "{{.State.Running}}", gateway).stdout.strip() != "true",
+        240, "gateway startup",
+    )
+    assert READY_LINE in _logs(gateway)
+    url: Final = f"https://{address}:4000"
+    health: Final = {"url": url + "/health/readiness", "method": "GET"}
+    wait_for(lambda: probe_from(caller, [health])[0]["status"] == 200, 30, "gateway readiness over HTTPS")
+    return gateway
+
+
 def test_reader_image_authenticates_one_approved_page_without_exposing_it() -> None:
     with TemporaryDirectory(prefix="comptech-gw-test-reader-") as temp, ExitStack() as resources:
         root: Final = Path(temp)
@@ -254,11 +300,8 @@ def test_reader_image_authenticates_one_approved_page_without_exposing_it() -> N
         gateway_tls: Final = _cert(root / "signin", address)
         model_tls: Final = _cert(root / "model", model_ip)
         replacement_tls: Final = _cert(root / "wrong-front", address)
-        sign: Final = _policy(root / "signin", f"{model_ip}:8443", model_tls)
-        keys: Final = {
-            "COMPTECH_GW_MASTER_KEY": secrets.token_hex(32), "COMPTECH_GW_RECORD_KEY_NORTH": secrets.token_hex(32),
-            "COMPTECH_GW_MODEL_API_KEY": secrets.token_hex(32),
-        }
+        keys: Final = _prepare(root, f"{model_ip}:8443")
+        sign: Final = _policy(root / "signin", f"{model_ip}:8443", model_tls, ("north",))
         model_scope: Final = resources.enter_context(ExitStack())
         model: Final = _stand_in(model_scope, back, model_ip, 8443, model_tls, keys["COMPTECH_GW_MODEL_API_KEY"])
         caller: Final = _start(resources, "caller", (
@@ -266,35 +309,15 @@ def test_reader_image_authenticates_one_approved_page_without_exposing_it() -> N
             "-v", f"{replacement_tls.certificate_path}:/untrusted.pem:ro",
             "-e", "SSL_CERT_FILE=/untrusted.pem", "-e", "COMPTECH_GW_TEST_GATEWAY_CERT=/front.pem",
         ), ("-c", IDLE))
-        (root / "records").mkdir()
-        (root / "records").chmod(0o733)
         gateway_scope: Final = resources.enter_context(ExitStack())
-        gateway: Final = _start(gateway_scope, "gateway", (
-            "--network", f"name={front},ip={address}", "--network", f"name={back},ip={network_subnet(back)[11]}",
-            "--sysctl", "net.ipv4.ip_forward=0", "-v", f"{root}/signin:/signin:ro", "-v", f"{root}/records:/records",
-            "-e", "CONFIG_FILE_PATH=/signin/config.yaml", "-e", "COMPTECH_GW_SIGNIN_FILE=/signin/signin.yaml",
-            "-e", "COMPTECH_GW_MASTER_KEY", "-e", "COMPTECH_GW_RECORD_KEY_NORTH", "-e", "COMPTECH_GW_MODEL_API_KEY",
-            "-e", "COMPTECH_GW_EGRESS_LOG=all", "--entrypoint", PYTHON,
-        ), (
-            "-c", WITNESS, "--host", address, "--port", "4000", "--loop", "asyncio", "--no-proxy-headers",
-            "--ssl-keyfile", f"/signin/{gateway_tls.key_path.name}",
-            "--ssl-certfile", f"/signin/{gateway_tls.certificate_path.name}",
-        ), keys)
-        wait_for(
-            lambda: READY_LINE in _logs(gateway)
-            or docker("inspect", "-f", "{{.State.Running}}", gateway).stdout.strip() != "true",
-            240, "gateway startup",
-        )
-        assert READY_LINE in _logs(gateway)
+        gateway: Final = _gateway(gateway_scope, front, back, address, gateway_tls, keys, caller)
         url: Final = f"https://{address}:4000"
-        health: Final = {"url": url + "/health/readiness", "method": "GET"}
-        wait_for(lambda: probe_from(caller, [health])[0]["status"] == 200, 30, "gateway readiness over HTTPS")
         _isolated(caller, (model_ip, 8443))
         unrelated, _ = _network(resources, "unrelated")
         peer: Final = _start(resources, "peer", ("--network", unrelated, "--entrypoint", PYTHON), ("-c", IDLE))
         _isolated(peer, (address, 4000), (model_ip, 8443))
         assert _logs(model).splitlines() == ["listening", "ready"]
-        token, other = sign(APP), sign("other")
+        token, other = sign("north", APP), sign("north", "other")
         call, errors = _exercise(caller, url, token, other)
         assert _logs(model).splitlines() == ["listening", "ready", "approved"]
         model_scope.close()
@@ -314,7 +337,7 @@ def test_reader_image_authenticates_one_approved_page_without_exposing_it() -> N
         refused: Final = probe_from(caller, [dict(_request(url, token))])[0]
         assert refused["status"] == -1 and "CERTIFICATE_VERIFY_FAILED" in refused["body"]
         _rejected_handshake(fake_front)
-        _egress(logs, address, model_ip)
+        _egress(logs, address, model_ip, connections=3)
         assert not engine_name_lines(logs)
         sensitive: Final = (
             "Transcribe printed", "base64", base64.b64encode(IMAGE).decode(), ANSWER_MARKER, "unapproved-canary",
@@ -323,3 +346,136 @@ def test_reader_image_authenticates_one_approved_page_without_exposing_it() -> N
         exposed: Final = logs + records + errors + json.dumps([failure, refused])
         if any(marker in exposed for marker in sensitive):
             pytest.fail("Reader content or a credential reached the logs, records or denials")
+
+
+@dataclass(frozen=True, slots=True)
+class Access:
+    label: str
+    trace: str
+    correlation: str
+    receipt: str | None
+
+
+def _check_file(
+    observer: str, own: Access, other: Access, key: str, markers: tuple[str, ...],
+) -> str:
+    saved: Final = docker("exec", observer, "cat", f"/records/{own.label}.jsonl").stdout
+    if any(value in saved for value in (*markers, other.trace, other.correlation, other.receipt) if value):
+        pytest.fail("Reader content, another issuer's trace or a credential reached the record keeper")
+    entries: Final = tuple(json.loads(line) for line in saved.splitlines())
+    assert all(row["platform"] == own.label for row in entries)
+    assert entries[-1]["entry"] == "gateway_stopped" and entries[-1]["waiting_left"] == 0
+    startup: Final = entries[-1]["start_up_id"]
+    assert isinstance(startup, str) and startup
+    rows: Final = tuple(row for row in entries if row["start_up_id"] == startup)
+    assert rows[0]["entry"] == "gateway_started"
+    assert all(row["caller"] == f"{own.label}/{APP}" for row in rows if row["entry"] == "call")
+    refused, = (row for row in rows if row.get("outcome") == "refused")
+    assert refused["status"] == 403 and "gateway_call_id" not in refused
+    accepted: Final = tuple(row for row in rows if "call" in row)
+    if own.receipt is None:
+        assert refused["reason"] == "no_models_allowed" and not accepted
+        return startup
+    assert refused["reason"] == "reader_not_allowed"
+    start, final = accepted
+    assert (start["phase"], final["phase"]) == ("write_ahead", "final")
+    assert start["gateway_call_id"] == final["gateway_call_id"] == own.receipt
+    assert start["call_id"] == final["call_id"] == own.trace
+    assert start["correlation_id"] == final["correlation_id"] == own.correlation
+    assert start["call"] == final["call"] and start["id"] != final["id"]
+    assert start["expected_model_revision"] == final["model_revision"] == REVISION
+    assert final["status"] == 200 and final["outcome"] == "answered"
+    assert final["charged_minute_tokens"] == final["charged_day_tokens"] == USAGE["total_tokens"]
+    expected: Final = fp.fingerprint(key.encode(), "k1", APP, "prompt", fp.prompt_content("chat", PRINTED))
+    assert start["prompt_fingerprint"] == final["prompt_fingerprint"] == expected
+    return startup
+
+
+def _check_access(
+    caller: str, url: str, label: str, token: str, enabled: bool, markers: tuple[str, ...],
+) -> Access:
+    trace: Final = secrets.token_hex(16)
+    correlation: Final = secrets.token_hex(16)
+
+    def page(south: bool) -> str:
+        fields: Final = {**PRINTED["metadata"], "call_id": trace, "correlation_id": correlation}
+        return json.dumps({**PRINTED, "metadata": {**fields, **(SOUTH if south else {})}})
+
+    body: Final = page(label == "south")
+    request: Final = {**_request(url, token), "body": body}
+    denied: Final = (
+        {**request, "body": page(label == "north")} if enabled else
+        {
+            **request, "body": None,
+            "headers": {
+                "Content-Type": "application/json", "Content-Length": str(len(body)),
+                "Expect": "100-continue", DEADLINE: str(time.time_ns() // 1_000_000 + 2_000),
+            },
+        }
+    )
+    listing, refusal, *answers = probe_from(caller, [
+        {"method": "GET", "url": url + "/v1/models", "token": token}, denied, *([request] if enabled else []),
+    ])
+    assert listing["status"] == 200
+    assert [m["id"] for m in json.loads(listing["body"])["data"]] == ([MODEL] if enabled else [])
+    assert refusal["status"] == 403
+    assert CALL_HEADER.lower() not in refusal["headers"] and REV_HEADER.lower() not in refusal["headers"]
+    public: Final = json.dumps([listing, refusal])
+    if any(marker in public for marker in markers):
+        pytest.fail("Reader content or a credential reached a listing or denial")
+    if not enabled:
+        return Access(label, trace, correlation, None)
+    answer, = answers
+    assert answer["status"] == 200 and answer["headers"][REV_HEADER.lower()] == REVISION
+    assert json.loads(answer["body"])["usage"] == USAGE
+    receipt: Final = answer["headers"][CALL_HEADER.lower()]
+    assert re.fullmatch("[a-f0-9]{32}", receipt)
+    return Access(label, trace, correlation, receipt)
+
+
+def test_reader_revokes_each_issuer_independently_across_restarts() -> None:
+    with TemporaryDirectory(prefix="comptech-gw-test-reader-") as temp, ExitStack() as resources:
+        root: Final = Path(temp)
+        front, address = _network(resources, "front")
+        back, model_ip = _network(resources, "models")
+        tls: Final = _cert(root / "signin", address)
+        model_tls: Final = _cert(root / "model", model_ip)
+        host: Final = f"{model_ip}:8443"
+        keys: Final = _prepare(root, host)
+        model: Final = _stand_in(resources, back, model_ip, 8443, model_tls, keys["COMPTECH_GW_MODEL_API_KEY"])
+        caller: Final = _start(resources, "caller", (
+            "--network", front, "--entrypoint", PYTHON, "-v", f"{tls.certificate_path}:/front.pem:ro",
+            "-e", "COMPTECH_GW_TEST_GATEWAY_CERT=/front.pem",
+        ), ("-c", IDLE))
+        observer: Final = _start(resources, "observer", (
+            "--network", "none", "--entrypoint", PYTHON, "-v", f"{root}/records:/records:ro",
+        ), ("-c", IDLE))
+        url: Final = f"https://{address}:4000"
+
+        def exercise(enabled: tuple[str, ...]) -> tuple[str, Access, Access]:
+            sign: Final = _policy(root / "signin", host, model_tls, enabled)
+            before: Final = _logs(model).splitlines()
+            with ExitStack() as boot:
+                gateway: Final = _gateway(boot, front, back, address, tls, keys, caller)
+                tokens: Final = {label: sign(label, APP) for label in ISSUERS}
+                markers: Final = (
+                    "Transcribe printed", "base64", ANSWER_MARKER, "PRIVATE KEY", *tokens.values(), *keys.values(),
+                    base64.b64encode(IMAGE).decode(),
+                )
+                first, second = (
+                    _check_access(caller, url, label, tokens[label], label in enabled, markers)
+                    for label in ISSUERS
+                )
+                docker("stop", "-t", "60", gateway)
+                logs: Final = _logs(gateway)
+                if any(marker in logs for marker in markers):
+                    pytest.fail("Reader content or a credential reached the gateway logs")
+                _egress(logs, address, model_ip, connections=1 + len(enabled))
+                assert _logs(model).splitlines() == [*before, "ready", *(["approved"] * len(enabled))]
+                startup: Final = _check_file(observer, first, second, keys[record_key_env(first.label)], markers)
+                assert startup == _check_file(observer, second, first, keys[record_key_env(second.label)], markers)
+                return startup, first, second
+
+        both, north, south, neither = (exercise(grants) for grants in (ISSUERS, ("north",), ("south",), ()))
+        assert len({boot[0] for boot in (both, north, south, neither)}) == 4
+        assert len({both[1].receipt, both[2].receipt, north[1].receipt, south[2].receipt}) == 4

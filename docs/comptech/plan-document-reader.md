@@ -144,6 +144,21 @@ Change the grants only while the gateway is stopped
    outbound traffic, published ports, or content or credentials in logs.
    Keep the independent Reader client trial as a separate requirement
 
+The [packaged revocation test](../../tests/comptech/test_reader_image.py)
+passed all four grant states. The gateway contacted the stand-in eight
+times, once per startup for readiness and once for each of four accepted
+pages. Swapping the complete installation, product and feature between
+callers gave 403. Revoked callers received 403 after declaring the page
+length without sending its body
+
+After each shutdown a separate container with no network read both files
+from a read-only mount. The test checked that every receipt and trace
+stayed with its caller and verified each prompt fingerprint with that
+caller's record key. It caught four faults in disposable builds, a shared key,
+a copied correlation ID, acceptance of another issuer's identity and a
+model still visible after revocation. The test uses a gateway probe.
+It leaves the signed Reader client on loopback
+
 ## Implementation and acceptance criteria
 
 The following checks describe the synthetic contract and the remaining
@@ -693,8 +708,8 @@ The saved image passed the 19-layer check. Its 3,171 shipped source files,
 licence, notice and package list matched the checkout. This was a local
 test build. A clean build and digest check remain required for release
 
-All 137 [CPU image tests](../../gateway/comptech/README.md#test) passed
-on the final build, including teardown. They include TLS leaf replacement
+All 137 [CPU image tests](../../gateway/comptech/README.md#test) at
+`b4fc4563b1` passed, including teardown. They include TLS leaf replacement
 after readiness and checks between isolated networks. Earlier teardown
 checks noticed start times changing on the shared server. I left the
 guard and those workloads alone. I also repeated 1,391 of the non-image

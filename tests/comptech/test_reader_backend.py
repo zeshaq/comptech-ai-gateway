@@ -40,6 +40,7 @@ def issue_certificate(
     tmp_path: Path,
     *,
     address: str = "127.0.0.1",
+    include_loopback: bool = False,
     ca: bool = False,
     expired: bool = False,
     leaf_key: ec.EllipticCurvePrivateKey | None = None,
@@ -49,6 +50,7 @@ def issue_certificate(
     key: Final = leaf_key or ec.generate_private_key(ec.SECP256R1())
     name: Final = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "reader-stand-in")])
     issuer: Final = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "test-authority")])
+    addresses: Final = (address, "127.0.0.1") if include_loopback else (address,)
     cert: Final = (
         x509.CertificateBuilder()
         .subject_name(name)
@@ -58,7 +60,8 @@ def issue_certificate(
         .not_valid_before(now - timedelta(hours=2))
         .not_valid_after(now + timedelta(hours=-1 if expired else 1))
         .add_extension(x509.BasicConstraints(ca=ca, path_length=None), critical=True)
-        .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address(address))]), critical=False)
+        .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address(ip)) for ip in addresses]),
+                       critical=False)
         .sign(signer or key, hashes.SHA256())
     )
     pem: Final = cert.public_bytes(serialization.Encoding.PEM)

@@ -1,11 +1,40 @@
 import json
 import os
+import re
 import socket
 import ssl
 import sys
+from contextlib import suppress
+from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Final
+
+
+def _unique(pairs: list[tuple[str, object]]) -> dict[str, object] | None:
+    values: Final = dict(pairs)
+    return values if len(values) == len(pairs) else None
+
+
+def crop_digest(canonical: str, version: str) -> str:
+    prefix, _, index = version.rsplit("-", 2)
+    normalized: Final = canonical.replace(version, f"{prefix}-COPY-{index}")
+    return sha256(normalized.encode()).hexdigest()
+
+
+def _approved(data: bytes) -> tuple[str, bool] | None:
+    message: Final = json.loads(data, object_pairs_hook=_unique)
+    if CONTRACT["crops"] is None:
+        return (CONTRACT["content"], False) if message == EXPECTED else None
+    canonical: Final = json.dumps(message, sort_keys=True)
+    versions: Final = re.findall(r"copy_version=(contrast-v1(?:-cw\d+)?-line-v1-[a-f0-9]{32}-\d+)", canonical)
+    if len(versions) != 1:
+        return None
+    version, = versions
+    reply: Final = CONTRACT["crops"].get(crop_digest(canonical, version))
+    if not reply:
+        return None
+    return json.dumps({**reply, "copy_version": version}, ensure_ascii=False), version.endswith("-3")
 
 
 def _client_hello(connection: ssl.SSLSocket | ssl.SSLObject, name: str | None, context: ssl.SSLContext) -> None:
@@ -13,6 +42,7 @@ def _client_hello(connection: ssl.SSLSocket | ssl.SSLObject, name: str | None, c
 
 
 def _replacement(context: ssl.SSLContext, endpoint: tuple[str, int]) -> None:
+    context.num_tickets = 0
     context.set_servername_callback(_client_hello)
     with socket.create_server(endpoint) as listener:
         print("listening", flush=True)
@@ -26,17 +56,33 @@ def _replacement(context: ssl.SSLContext, endpoint: tuple[str, int]) -> None:
                 return
             with channel:
                 print("TLS accepted", flush=True)
-                if channel.recv(1):
-                    print("application data received", flush=True)
+                with suppress(ConnectionResetError):
+                    if channel.recv(1):
+                        print("application data received", flush=True)
 
 
 class ReaderStub(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: object) -> None:
         print("unexpected", flush=True)
 
-    def reply(self, event: str, result: object) -> None:
-        if self.headers.get_all("Authorization") != [AUTH] or any(k.lower().startswith("x-") for k in self.headers):
+    def reply(self, event: str, result: object, *, fourth: bool = False) -> None:
+        allowed: Final = {
+            "host", "accept", "accept-encoding", "content-type", "content-length", "connection", "user-agent",
+            "authorization",
+        }
+        if self.headers.get_all("Authorization") != [AUTH] or any(k.lower() not in allowed for k in self.headers):
             self.send_error(403)
+            return
+        pause: Final = Path("/tmp/hold-fourth")
+        if fourth and pause.exists():
+            pause.unlink()
+            print("paused", flush=True)
+            self.connection.settimeout(6)
+            with suppress(ConnectionResetError):
+                if self.rfile.read(1):
+                    self.send_error(400)
+                    return
+            print("disconnected", flush=True)
             return
         print(event, flush=True)
         body: Final = json.dumps(result).encode()
@@ -54,15 +100,17 @@ class ReaderStub(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         data: Final = self.rfile.read(int(self.headers["Content-Length"]))
-        if self.path != "/v1/chat/completions" or json.loads(data) != EXPECTED:
+        approved: Final = _approved(data)
+        if self.path != "/v1/chat/completions" or approved is None:
             self.send_error(400)
             return
-        message: Final = {"role": "assistant", "content": CONTRACT["content"]}
+        content, fourth = approved
+        message: Final = {"role": "assistant", "content": content}
         self.reply("approved", {
             "object": "chat.completion", "id": "stub-id", "created": 1, "model": MODEL,
             "choices": [{"index": 0, "finish_reason": "stop", "message": message}],
             "usage": CONTRACT["usage"],
-        })
+        }, fourth=fourth)
 
 
 if __name__ == "__main__":

@@ -9,6 +9,8 @@ import time
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
+from datetime import datetime
+from itertools import chain
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Final
@@ -36,6 +38,7 @@ from tests.comptech.docker_stack import (
     probe_from,
     wait_for,
 )
+from tests.comptech.signed_reader import PAGES, USAGE, Attempt, Hold, Trial, check_recovery, export_reader
 from tests.comptech.test_reader_backend import Certificate, issue_certificate
 from tests.comptech.test_reader_body import payload, png, wire
 from tests.comptech.test_reader_policy import APP, CALLER, MODEL, PROFILE, REVISION, reader_issuer, reader_settings
@@ -49,7 +52,7 @@ pytestmark: Final = [
     pytest.mark.skipif(not GATEWAY_IMAGE, reason="set COMPTECH_GW_IMAGE to a built image"),
     pytest.mark.skipif(shutil.which("docker") is None, reason="needs the docker CLI"),
 ]
-USAGE: Final = {"prompt_tokens": 8, "completion_tokens": 4, "total_tokens": 12}
+READER_REPO: Final = os.environ.get("COMPTECH_GW_READER_REPO", "")
 ISSUERS: Final = ("north", "south")
 
 
@@ -89,10 +92,10 @@ def _logs(container: str) -> str:
     return log.stdout + log.stderr
 
 
-def _cert(directory: Path, address: str) -> Certificate:
+def _cert(directory: Path, address: str, *, include_loopback: bool = False) -> Certificate:
     directory.mkdir()
     directory.chmod(0o755)
-    certificate: Final = issue_certificate(directory, address=address)
+    certificate: Final = issue_certificate(directory, address=address, include_loopback=include_loopback)
     certificate.certificate_path.chmod(0o444)
     certificate.key_path.chmod(0o444)
     return certificate
@@ -133,6 +136,7 @@ def _policy(
 
 def _stand_in(
     resources: ExitStack, network: str, address: str, port: int, certificate: Certificate, api_key: str | None = None,
+    *, crops: Mapping[str, object] | None = None,
 ) -> str:
     folder: Final = certificate.key_path.parent
     if api_key is not None:
@@ -142,7 +146,7 @@ def _stand_in(
                 "model": MODEL, "messages": PRINTED["messages"], "max_tokens": 2048,
                 "response_format": {"type": "json_object"},
             },
-            "content": TEXT, "usage": USAGE,
+            "content": TEXT, "usage": USAGE, "crops": crops,
         }))
         contract.chmod(0o444)
     role: Final = "model" if api_key is not None else "replacement"
@@ -252,7 +256,7 @@ def _records(gateway: str, call: str, failed: str) -> str:
     return saved
 
 
-def _prepare(root: Path, host: str) -> Mapping[str, str]:
+def _prepare(root: Path, host: str, labels: tuple[str, ...] = ISSUERS) -> Mapping[str, str]:
     config: Final = root / "signin" / "config.yaml"
     config.write_text(yaml.safe_dump(reader_settings(host)))
     config.chmod(0o444)
@@ -260,7 +264,7 @@ def _prepare(root: Path, host: str) -> Mapping[str, str]:
     (root / "records").chmod(0o733)
     return {
         "COMPTECH_GW_MASTER_KEY": secrets.token_hex(32), "COMPTECH_GW_MODEL_API_KEY": secrets.token_hex(32),
-        "COMPTECH_GW_RECORD_KEY_NORTH": secrets.token_hex(32), "COMPTECH_GW_RECORD_KEY_SOUTH": secrets.token_hex(32),
+        **{record_key_env(label): secrets.token_hex(32) for label in labels},
     }
 
 
@@ -273,8 +277,7 @@ def _gateway(
         "--network", f"name={front},ip={address}", "--network", f"name={back},ip={network_subnet(back)[11]}",
         "--sysctl", "net.ipv4.ip_forward=0", "-v", f"{root}/signin:/signin:ro", "-v", f"{root}/records:/records",
         "-e", "CONFIG_FILE_PATH=/signin/config.yaml", "-e", "COMPTECH_GW_SIGNIN_FILE=/signin/signin.yaml",
-        "-e", "COMPTECH_GW_MASTER_KEY", "-e", "COMPTECH_GW_RECORD_KEY_NORTH", "-e", "COMPTECH_GW_MODEL_API_KEY",
-        "-e", "COMPTECH_GW_RECORD_KEY_SOUTH", "-e", "COMPTECH_GW_EGRESS_LOG=all", "--entrypoint", PYTHON,
+        *chain.from_iterable(("-e", name) for name in keys), "-e", "COMPTECH_GW_EGRESS_LOG=all", "--entrypoint", PYTHON,
     ), (
         "-c", WITNESS, "--host", address, "--port", "4000", "--loop", "asyncio", "--no-proxy-headers",
         "--ssl-keyfile", f"/signin/{gateway_tls.key_path.name}",
@@ -479,3 +482,105 @@ def test_reader_revokes_each_issuer_independently_across_restarts() -> None:
         both, north, south, neither = (exercise(grants) for grants in (ISSUERS, ("north",), ("south",), ()))
         assert len({boot[0] for boot in (both, north, south, neither)}) == 4
         assert len({both[1].receipt, both[2].receipt, north[1].receipt, south[2].receipt}) == 4
+
+
+def _wrong_leaf(trial: Trial, front: str, address: str, fake: Certificate) -> None:
+    for trust in (trial.tls, fake):
+        with ExitStack() as boot:
+            endpoint: Final = _stand_in(boot, front, address, 4000, fake)
+            trial.read(trial.accounts[0], PAGES[0], mode="tls", trust=trust)
+            if trust == trial.tls:
+                _rejected_handshake(endpoint)
+            else:
+                assert docker("wait", endpoint, timeout=15).stdout.strip() == "0", _logs(endpoint)
+                first, *handshake, last = _logs(endpoint).splitlines()
+                assert first == "listening" and set(handshake) == {"client hello"} and last == "TLS accepted"
+
+
+def _files(observer: str, trial: Trial) -> tuple[str, ...]:
+    return tuple(docker("exec", observer, "cat", f"/records/{a.label}.jsonl").stdout for a in trial.accounts)
+
+
+def _window(observer: str, trial: Trial) -> None:
+    rows: Final = chain.from_iterable(saved.splitlines() for saved in _files(observer, trial))
+    starts: Final = (json.loads(line) for line in rows)
+    last: Final = max(datetime.fromisoformat(r["started"]) for r in starts if r.get("phase") == "write_ahead")
+    wait_for(lambda: time.time() >= last.timestamp() + 60, 70, "all recorded requests to leave the rolling minute")
+
+
+def _signed_pages(trial: Trial, model: str, observer: str) -> tuple[Attempt, ...]:
+    north, south = trial.accounts
+    for account in trial.accounts:
+        for control in ("audience", "service", "identity"):
+            trial.read(account, PAGES[0], mode=control)
+        for page in PAGES:
+            trial.read(account, page, mode="preflight")
+    assert _logs(model).splitlines() == ["listening", "ready"]
+
+    first: Final = tuple((
+        trial.read(a, "en-walk"), trial.read(a, "bn-festival"),
+        trial.read(a, "mixed-birds", mode="refused", completed=2),
+    ) for a in trial.accounts)
+    _window(observer, trial)
+    second: Final = tuple(chain.from_iterable((
+        trial.read(a, "mixed-birds", retry=refused), trial.read(a, "mixed-club"),
+    ) for a, (_, _, refused) in zip(trial.accounts, first, strict=True)))
+    _window(observer, trial)
+    third: Final = tuple(chain.from_iterable((
+        trial.read(a, "en-kite"), trial.read(a, "bn-faded"),
+    ) for a in trial.accounts))
+    _window(observer, trial)
+    hold: Final = Hold(model, observer)
+    cancelled: Final = trial.read(north, "mixed-birds", mode="cancel", hold=hold)
+    expired: Final = trial.read(south, "en-kite", mode="deadline", hold=hold, completed=3)
+    resumed: Final = trial.read(south, "en-kite", retry=expired)
+    retried: Final = trial.read(north, "mixed-birds", retry=cancelled)
+    return (*chain.from_iterable(first), *second, *third, cancelled, expired, resumed, retried)
+
+
+@pytest.mark.skipif(not READER_REPO, reason="set COMPTECH_GW_READER_REPO to the local Reader repository")
+def test_signed_reader_line_budgets_and_receipt_recovery() -> None:
+    with TemporaryDirectory(prefix="comptech-gw-test-signed-") as temp, ExitStack() as resources:
+        root: Final = Path(temp)
+        export_reader(READER_REPO, root / "reader")
+        front, address = _network(resources, "front")
+        back, model_ip = _network(resources, "models")
+        tls: Final = _cert(root / "signin", address, include_loopback=True)
+        model_tls: Final = _cert(root / "model", model_ip)
+        host: Final = f"{model_ip}:8443"
+        caller: Final = _start(resources, "reader", (
+            "--network", front, "--entrypoint", PYTHON, "-v", f"{tls.certificate_path}:/front.pem:ro",
+            "-e", "COMPTECH_GW_TEST_GATEWAY_CERT=/front.pem", "-e", f"TEST_GATEWAY_IP={address}",
+            "-v", f"{root}/reader:/reader:ro", "-w", "/reader",
+        ), ("-c", IDLE))
+        trial: Final = Trial.load(caller, tls)
+        north, south = trial.accounts
+        keys: Final = _prepare(root, host, (north.label, south.label))
+        model: Final = _stand_in(
+            resources, back, model_ip, 8443, model_tls, keys["COMPTECH_GW_MODEL_API_KEY"], crops=trial.crops(),
+        )
+        observer: Final = _start(resources, "observer", (
+            "--network", "none", "--entrypoint", PYTHON, "-v", f"{root}/records:/records:ro",
+        ), ("-c", IDLE))
+        _isolated(caller, (model_ip, 8443))
+        _wrong_leaf(trial, front, address, _cert(root / "impostor", address, include_loopback=True))
+        trial.policy(host, model_tls, open_grants=True)
+        with ExitStack() as boot:
+            gateway: Final = _gateway(boot, front, back, address, tls, keys, caller)
+            attempts: Final = _signed_pages(trial, model, observer)
+            docker("stop", "-t", "60", gateway)
+            logs: Final = _logs(gateway)
+            _egress(logs, address, model_ip, connections=1 + sum(a.dispatched for a in attempts))
+        saved: Final = _files(observer, trial)
+        trial.policy(host, model_tls, open_grants=False)
+        with ExitStack() as closed:
+            restarted: Final = _gateway(closed, front, back, address, tls, keys, caller)
+            for account in trial.accounts:
+                trial.read(account, PAGES[0], mode="revoked")
+            docker("stop", "-t", "60", restarted)
+            after: Final = _logs(restarted)
+            _egress(after, address, model_ip, connections=1)
+        events: Final = _logs(model)
+        check_recovery(trial, attempts, keys, saved, _files(observer, trial), logs + after + events + _logs(caller))
+        expected: Final = chain.from_iterable(a.model_events() for a in attempts)
+        assert events.splitlines() == ["listening", "ready", *expected, "ready"]

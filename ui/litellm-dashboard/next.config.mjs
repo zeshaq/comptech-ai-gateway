@@ -32,6 +32,7 @@ const nextConfig = {
   typescript: { tsconfigPath: "tsconfig.production.json" },
   experimental: {
     useTypeScriptCli: false,
+    cpus: 8,
   },
   compiler: {
     removeConsole: process.env.NODE_ENV === "production" ? { exclude: ["error", "warn"] } : false,

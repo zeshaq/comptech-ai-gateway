@@ -13,8 +13,8 @@ BerriAI's commercial licence and LiteLLM's admin screens. CLAUDE.md, rule 1, say
 `llm-gateway`) and the DevSecOps pipeline (`deploy/devsecops/`) still build LiteLLM's full image, with the
 `enterprise/` code and admin screens, into the same Quay repository: the CD pipeline from `Dockerfile`, the
 DevSecOps pipeline from both `Dockerfile` and `Dockerfile.ubi`. The CD pipeline writes the plain `latest`
-tag, which is why this pipeline's tags begin `gateway-`. Changing those two changes a live deployment, so it waits
-for the owner's decision (`deploy/README.md`).
+tag, which is why this pipeline's tags begin `gateway-`. On 17 December 2026 the owner decided to keep those two
+building the full image (`deploy/README.md`, CLAUDE.md rule 1).
 
 The run now has four tasks:
 

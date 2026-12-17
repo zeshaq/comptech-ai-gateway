@@ -15,7 +15,8 @@ Read this first in every session. Written on 12 December 2026 by DataMesh's mast
 ## The owner's rules for this repository
 
 1. **The licence.** Everything is MIT except the `enterprise/` folder, which is under BerriAI's commercial licence: no production use without a paid BerriAI subscription.
-   - Never enable, import, ship or depend on anything under `enterprise/`.
+   - Never enable, import or depend on anything under `enterprise/`, and never ship it except as in the next point.
+   - **Owner's decision, 17 December 2026:** the CD pipeline (`deploy/cd/`) and the DevSecOps pipeline (`deploy/devsecops/`) keep building LiteLLM's full image from the root `Dockerfile`, with `enterprise/` included as upstream ships it, and the live `llm-gateway` runs that image. The folder stays unmodified and its features stay switched off: turning any of them on still needs a paid BerriAI subscription. The gateway's own data-plane image (`gateway/comptech/Dockerfile`) still holds none of it.
    - LiteLLM also gates some features in its MIT code behind a paid check (`premium_user`). Treat a feature gated that way as not available.
    - Before using any LiteLLM feature, check that it is MIT code and not gated. Write down what you checked in `docs/comptech/feature-licences.md`.
    - Before a bank uses the gateway, a lawyer reads the licence.

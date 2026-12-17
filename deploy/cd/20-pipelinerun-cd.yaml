@@ -18,7 +18,7 @@ spec:
               - matchExpressions:
                   - {key: node-role.kubernetes.io/gpu, operator: DoesNotExist}
                   - {key: node-role.kubernetes.io/master, operator: DoesNotExist}
-  timeouts: {pipeline: 2h}
+  timeouts: {pipeline: 3h}
   workspaces:
     - name: source
       volumeClaimTemplate:

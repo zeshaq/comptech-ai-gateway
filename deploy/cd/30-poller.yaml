@@ -1,7 +1,7 @@
 # Git poller: GitHub can't call into the lab, so every 5 min a CronJob finds the latest
 # code commit on main (skipping [skip ci] and "cd: deploy ..." subjects) and starts the CD
-# PipelineRun once per that commit (label cd.comptech-lab.com/sha). A later docs-only
-# [skip ci] commit no longer blocks deploying an earlier code change.
+# PipelineRun once per that commit. Handled commits are recorded in the ConfigMap cd-handled-commits,
+# because the Tekton pruner deletes old PipelineRuns and a lost run must not start a second release.
 # Needs the ConfigMap cd-pipelinerun-template (from 20-pipelinerun-cd.yaml), see deploy/README.md.
 # Suspend:  oc -n comptech-ai-gateway-ci patch cronjob cd-git-poller -p '{"spec":{"suspend":true}}'
 apiVersion: v1
@@ -18,6 +18,14 @@ rules:
   - apiGroups: [""]
     resources: [configmaps]
     verbs: [get]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [cd-handled-commits]
+    verbs: [patch]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: cd-handled-commits, namespace: comptech-ai-gateway-ci}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -88,12 +96,16 @@ spec:
                   SHA=$(cat /work/sha 2>/dev/null || true)
                   [ -n "$SHA" ] || { echo "nothing to deploy"; exit 0; }
                   FULL=$(cat /work/full)
-                  if [ -n "$(oc get pipelinerun -l cd.comptech-lab.com/sha=$SHA -o name)" ]; then echo "$SHA already handled"; exit 0; fi
+                  mark() { oc patch cm cd-handled-commits --type merge -p "{\"data\":{\"$SHA\":\"$(date -u +%FT%TZ)\"}}" >/dev/null; }
+                  HANDLED=$(oc get cm cd-handled-commits -o jsonpath='{.data}')
+                  case "$HANDLED" in *"\"$SHA\""*) echo "$SHA already handled"; exit 0 ;; esac
+                  if [ -n "$(oc get pipelinerun -l cd.comptech-lab.com/sha=$SHA -o name)" ]; then mark; echo "$SHA already handled"; exit 0; fi
                   # one CD run at a time; the next poll picks up whatever the latest code commit is then
                   if oc get pipelinerun -l app.kubernetes.io/part-of=comptech-ai-gateway-cd -o jsonpath='{range .items[*]}{.status.conditions[0].status}{"\n"}{end}' | grep -qx Unknown; then echo "CD run in progress, skipping"; exit 0; fi
                   oc get cm cd-pipelinerun-template -o jsonpath='{.data.pipelinerun\.yaml}' \
                     | sed "s/value: main/value: $FULL/" \
                     | oc label -f - --local -o yaml cd.comptech-lab.com/sha=$SHA | oc create -f -
+                  mark
                   echo "started CD for $SHA ($FULL)"
               volumeMounts: [{name: work, mountPath: /work}]
               resources: {requests: {cpu: 10m, memory: 64Mi}}

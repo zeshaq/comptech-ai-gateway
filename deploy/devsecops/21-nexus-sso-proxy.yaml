@@ -1,0 +1,184 @@
+# Keycloak sign-in in front of the Nexus UI, captured from the live objects (applied by hand on 2026-10-27).
+# oauth2-proxy listens on 127.0.0.1:4180 behind an nginx sidecar that handles Nexus sign-out. Artifact paths
+# (/repository/, /service/rest/, /v2/) skip auth so CI keeps using the ci-pull account. Secret nexus-sso-proxy
+# (client-id, client-secret, cookie-secret) is created out of band. The nexus Route in 20-nexus.yaml points here.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nexus-sso-proxy
+  namespace: nexus
+  labels:
+    app: nexus-sso-proxy
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: nexus-sso-proxy
+  template:
+    metadata:
+      labels:
+        app: nexus-sso-proxy
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - key: node-role.kubernetes.io/gpu
+                operator: DoesNotExist
+      containers:
+      - args:
+        - --provider=keycloak-oidc
+        - --oidc-issuer-url=https://sso.apps.ocp.comptech-lab.com/realms/comptech
+        - --provider-ca-file=/ca/ca-bundle.crt
+        - --redirect-url=https://nexus.apps.ocp.comptech-lab.com/oauth2/callback
+        - --upstream=http://nexus.nexus.svc:8081/
+        - --email-domain=*
+        - --user-id-claim=preferred_username
+        - --pass-user-headers=true
+        - --pass-access-token=false
+        - --pass-authorization-header=false
+        - --pass-basic-auth=false
+        - --cookie-secure=true
+        - --cookie-name=_nexus_sso
+        - --reverse-proxy=true
+        - --skip-provider-button=true
+        - --code-challenge-method=S256
+        - --skip-auth-route=^/repository/
+        - --skip-auth-route=^/service/rest/
+        - --skip-auth-route=^/v2/
+        - --http-address=127.0.0.1:4180
+        - --cookie-expire=8h
+        - --backend-logout-url=https://sso.apps.ocp.comptech-lab.com/realms/comptech/protocol/openid-connect/logout?id_token_hint={id_token}
+        env:
+        - name: OAUTH2_PROXY_CLIENT_ID
+          valueFrom:
+            secretKeyRef:
+              key: client-id
+              name: nexus-sso-proxy
+        - name: OAUTH2_PROXY_CLIENT_SECRET
+          valueFrom:
+            secretKeyRef:
+              key: client-secret
+              name: nexus-sso-proxy
+        - name: OAUTH2_PROXY_COOKIE_SECRET
+          valueFrom:
+            secretKeyRef:
+              key: cookie-secret
+              name: nexus-sso-proxy
+        image: quay.io/oauth2-proxy/oauth2-proxy:v7.8.1
+        name: oauth2-proxy
+        ports:
+        - containerPort: 4180
+          name: http
+        resources:
+          limits:
+            memory: 256Mi
+          requests:
+            cpu: 20m
+            memory: 64Mi
+        volumeMounts:
+        - mountPath: /ca
+          name: ca
+      - command:
+        - nginx
+        - -g
+        - daemon off;
+        - -c
+        - /cfg/nginx.conf
+        image: registry.access.redhat.com/ubi9/nginx-124:latest
+        name: logout-nginx
+        ports:
+        - containerPort: 8080
+          name: web
+        readinessProbe:
+          httpGet:
+            path: /healthz
+            port: 8080
+        resources:
+          limits:
+            memory: 128Mi
+          requests:
+            cpu: 10m
+            memory: 32Mi
+        volumeMounts:
+        - mountPath: /cfg
+          name: nginxcfg
+      volumes:
+      - configMap:
+          name: config-trusted-cabundle
+        name: ca
+      - configMap:
+          name: nexus-sso-nginx
+        name: nginxcfg
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nexus-sso-proxy
+  namespace: nexus
+spec:
+  selector:
+    app: nexus-sso-proxy
+  ports:
+  - name: http
+    port: 4180
+    targetPort: 8080
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nexus-sso-nginx
+  namespace: nexus
+data:
+  nginx.conf: |
+    worker_processes 1;
+    error_log /dev/stderr warn;
+    pid /tmp/nginx.pid;
+    events { worker_connections 1024; }
+    http {
+      access_log off;
+      client_body_temp_path /tmp/cb; proxy_temp_path /tmp/pt; fastcgi_temp_path /tmp/ft; uwsgi_temp_path /tmp/ut; scgi_temp_path /tmp/st;
+      client_max_body_size 0;
+      proxy_request_buffering off;
+      proxy_buffering off;
+      proxy_buffer_size 64k;
+      proxy_buffers 8 64k;
+      large_client_header_buffers 8 64k;
+      absolute_redirect off;
+      proxy_read_timeout 600s;
+      server {
+        listen 8080;
+        location = /healthz { return 200 "ok"; }
+        # UI "Sign out" XHR: answer locally (never reaches Nexus/proxy), drop Nexus cookie
+        location = /service/rapture/session {
+          if ($request_method = DELETE) {
+            add_header Set-Cookie "NXSESSIONID=; Path=/; Max-Age=0; Secure; HttpOnly" always;
+            add_header Cache-Control "no-store" always;
+            return 204;
+          }
+          proxy_pass http://127.0.0.1:4180;
+          proxy_set_header Host $host;
+          proxy_set_header X-Forwarded-Proto https;
+          proxy_set_header X-Forwarded-For $http_x_forwarded_for;
+          proxy_set_header X-Forwarded-Host $host;
+        }
+        # full logout: Nexus cookie + proxy cookie + Keycloak (backend logout) -> back to / -> Keycloak login
+        location = /logout {
+          add_header Set-Cookie "NXSESSIONID=; Path=/; Max-Age=0; Secure; HttpOnly" always;
+          return 302 /oauth2/sign_out?rd=%2F;
+        }
+        location / {
+          proxy_pass http://127.0.0.1:4180;
+          proxy_http_version 1.1;
+          proxy_set_header Host $host;
+          proxy_set_header X-Forwarded-Proto https;
+          proxy_set_header X-Forwarded-For $http_x_forwarded_for;
+          proxy_set_header X-Forwarded-Host $host;
+          proxy_set_header Accept-Encoding "";
+          sub_filter_types text/html;
+          sub_filter_once on;
+          sub_filter '</head>' '<script>(function(){var o=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){if(String(m).toUpperCase()==="DELETE"&&/\/service\/rapture\/session/.test(String(u))){this.addEventListener("loadend",function(){window.location.href="/logout";});}return o.apply(this,arguments);};document.addEventListener("click",function(e){var t=e.target&&e.target.closest&&e.target.closest("#nx-header-signout,[data-name=signout]");if(t){e.preventDefault();e.stopPropagation();window.location.href="/logout";}},true);})();</script></head>';
+        }
+      }
+    }

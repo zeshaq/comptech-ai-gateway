@@ -29,6 +29,11 @@ spec:
       options: "NOSUPERUSER"
   backups:
     pgbackrest:
+      jobs:
+        affinity:
+          nodeAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              nodeSelectorTerms: [{matchExpressions: [{key: node-role.kubernetes.io/gpu, operator: DoesNotExist}]}]
       configuration:
         - secret: {name: litellm-pgbackrest-s3}   # created by 11-make-s3-secret.sh from the OBC
       global:

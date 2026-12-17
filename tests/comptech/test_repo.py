@@ -202,8 +202,8 @@ def test_pipeline_builds_the_gateway_image_only():
     assert list(steps) == ["fetch-layers", "no-enterprise-code", "skopeo-tag"]  # the check comes before any tag
     assert "deploy/pipelines/check_layers.py /layers/image" in steps["no-enterprise-code"]["script"]
     assert "./Dockerfile" not in text.replace("./gateway/comptech/Dockerfile", "")
-    # Its tags all begin "gateway-": the plain "latest" is the CD pipeline's (deploy/cd), which still builds the
-    # full image until the owner decides.
+    # Its tags all begin "gateway-": the plain "latest" is the CD pipeline's (deploy/cd), which builds the full
+    # image by the owner's decision of 17 December 2026.
     # It is pushed as "unchecked-": no gateway- tag names it until the check has passed (Fable's verification
     # review, finding 4).
     assert build["IMAGE"] == "$(params.image):unchecked-$(tasks.clone.results.COMMIT)"

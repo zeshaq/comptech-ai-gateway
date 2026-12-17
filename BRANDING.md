@@ -23,6 +23,9 @@ Not changed: upstream "What's new in LiteLLM" news feed and doc links (they real
 deep in-app help strings that mention LiteLLM.
 
 ## Rebuilding the UI
+`ui/litellm-dashboard/next.config.mjs` sets `experimental.cpus: 8`. Next.js otherwise starts one build worker per CPU,
+and on the 64-core lab nodes the build container runs out of threads (`OS can't spawn worker thread`).
+
 `cd ui/litellm-dashboard && npm ci && npm run build` (needs Node >= 24.14), then copy `out/` to
 `litellm/proxy/_experimental/out/` (the upstream `build_ui.sh` does this) before building the image.
 

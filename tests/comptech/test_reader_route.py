@@ -19,6 +19,7 @@ from starlette.responses import Response
 from starlette.types import Message, Receive, Scope, Send
 
 from gateway.comptech import limits, records, signin
+from gateway.comptech.answers import ROWS, error_body
 from gateway.comptech.model_rules import ModelRules
 from gateway.comptech.reader_backend import MAX_REPLY_BYTES, ReaderFailure, ReaderSuccess, build_backend
 from gateway.comptech.reader_route import Admission, Denied, ReaderRoute
@@ -212,7 +213,24 @@ def test_one_page_one_charge_and_one_record_pair(tmp_path: Path) -> None:
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("mismatch", [{"model": "other"}, {"error": "private"}, {"choices": []}, {"usage": {}}])
+@pytest.mark.parametrize(
+    "mismatch",
+    (
+        {"model": "other"},
+        {"error": "private"},
+        {"choices": []},
+        {"usage": {}},
+        pytest.param({"choices": [{"index": 0, "message": {"role": "assistant", "content": TEXT}}]}, id="no-finish"),
+        pytest.param(
+            {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": TEXT}}]}, id="no-index"
+        ),
+        pytest.param(
+            {"choices": [{"index": 4, "finish_reason": "stop", "message": {"role": "assistant", "content": TEXT}}]},
+            id="wrong-index",
+        ),
+        pytest.param({"choices": [{"index": 0, "finish_reason": "stop", "message": {"content": TEXT}}]}, id="no-role"),
+    ),
+)
 def test_bad_response_never_leaks_a_partial_success(tmp_path: Path, mismatch: Mapping[str, object]) -> None:
     async def run() -> None:
         async with lab(tmp_path, lambda: response(mismatch)) as setup:
@@ -221,7 +239,7 @@ def test_bad_response_never_leaks_a_partial_success(tmp_path: Path, mismatch: Ma
             )
             assert result.status_code == 502 and len(setup.calls) == 1
             assert CALL_HEADER in result.headers and REV_HEADER not in result.headers
-            assert "private" not in result.text and ANSWER_MARKER not in result.text
+            assert result.json() == json.loads(error_body(ROWS["model_server_error"]))
             await setup.platform.drain_once()
             start, final = setup.platform.keeper.entries
             assert start["gateway_call_id"] == result.headers[CALL_HEADER] == final["gateway_call_id"]

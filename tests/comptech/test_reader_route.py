@@ -11,7 +11,7 @@ from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontext
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
-from typing import Final
+from typing import Final, NamedTuple
 
 import httpx
 import pytest
@@ -27,7 +27,7 @@ from gateway.comptech.request_filter import RequestFilter
 from tests.comptech.test_reader_backend import issue_certificate, json_reply, serve
 from tests.comptech.test_reader_body import payload, png, wire
 from tests.comptech.test_reader_policy import APP, CALLER, MODEL, PROFILE, REVISION, reader_issuer, reader_rules
-from tests.comptech.test_records import MemoryKeeper
+from tests.comptech.test_records import Clock, MemoryKeeper
 from tests.comptech.tokens import ec_key, jwks, make_token, public_jwk
 
 PATH: Final = "/v1/chat/completions"
@@ -43,6 +43,12 @@ ANSWER_MARKER: Final = EXAMPLE["evidence"]["lines"][0]["text"]
 HASH: Final = sha256(IMAGE).hexdigest()
 SOUTH: Final = {"installation": "south", "product": "archive", "feature": "other-feature"}
 FIXTURES: Final = {"original-v1": [HASH]}
+
+
+class Account(NamedTuple):
+    label: str
+    application: str
+    profile: Mapping[str, object]
 
 
 async def no_engine(scope: Scope, receive: Receive, send: Send) -> None:
@@ -104,15 +110,17 @@ async def lab(
     tmp_path: Path, reply: Callable[[], bytes] = response, *, keeper: MemoryKeeper | WaitingKeeper | None = None,
     rpm: int = 50, tpm: int = 80_000, max_body: int = 3_000_000, fixtures: Mapping[str, Sequence[str]] = FIXTURES,
     disconnected: asyncio.Event | None = None,
+    accounts: tuple[Account, Account] = (Account("north", APP, PROFILE), Account("south", APP, SOUTH)),
+    clock: Callable[[], float] = time.monotonic, wall: Callable[[], float] = time.time,
 ) -> AsyncIterator[Lab]:
     certificate: Final = issue_certificate(tmp_path)
     model_key: Final = secrets.token_hex(32)
     history: Final = deque[tuple[bytes, bytes]]()
     platform: Final = records.PlatformRecords(
-        "north", keeper or MemoryKeeper(), secrets.token_bytes(32), "k1", frozenset(), True, "start"
+        accounts[0].label, keeper or MemoryKeeper(), secrets.token_bytes(32), "k1", frozenset(), True, "start"
     )
     south: Final = records.PlatformRecords(
-        "south", MemoryKeeper(), secrets.token_bytes(32), "k1", frozenset(), True, "start"
+        accounts[1].label, MemoryKeeper(), secrets.token_bytes(32), "k1", frozenset(), True, "start"
     )
 
     def handle(headers: bytes, body: bytes) -> bytes:
@@ -121,20 +129,25 @@ async def lab(
         history.append((headers, body))
         return reply()
 
-    def registered(label: str, binding: Mapping[str, object]) -> tuple[Mapping[str, object], str]:
+    def registered(account: Account) -> tuple[Mapping[str, object], str]:
+        label, application, binding = account
         key: Final = ec_key(label)
         signed: Final = tmp_path / f"{label}.json"
         signed.write_text(json.dumps(jwks(public_jwk(key, "one", "ES256"))))
         issuer: Final = reader_issuer(
-            label=label, reader={**binding, "fixtures": fixtures},
+            label=label,
             overrides={
                 "jwks_file": str(signed),
+                "applications": [application, "other"],
+                "application_settings": {application: {
+                    "model_kinds": ["own"], "models": [MODEL], "reader": {**binding, "fixtures": fixtures},
+                }},
                 "default_limits": {"requests_per_minute": rpm, "tokens_per_minute": tpm, "tokens_per_day": 240_000},
                 "default_max_tokens": 2048,
             },
         )
         token: Final = make_token(
-            key, "one", str(issuer["issuer"]), alg="ES256", app=APP,
+            key, "one", str(issuer["issuer"]), alg="ES256", app=application,
             claims={"typ": "Bearer", "service_account": True, "exp": int(time.time()) + 120},
         )
         return issuer, token
@@ -151,8 +164,8 @@ async def lab(
             finally:
                 await listeners.enter_async_context(serve(certificate, handle, port=port, disconnected=disconnected))
 
-        first, token = registered("north", PROFILE)
-        second, other = registered("south", SOUTH)
+        first, token = registered(accounts[0])
+        second, other = registered(accounts[1])
         release: Final = {
             "revision": REVISION, "certificate_pem": certificate.pem.decode(), "certificate_sha256": certificate.sha256
         }
@@ -168,8 +181,10 @@ async def lab(
             await asyncio.wait_for(disconnected.wait(), timeout=2)
             disconnected.clear()
         app: Final = RequestFilter(
-            no_engine, rules=ModelRules(rules), signin=auth, limiter=limits.Limiter(auth.limits_for),
-            ledger=records.Ledger({"north": platform, "south": south}), reader_backend=backend, max_body_bytes=max_body,
+            no_engine, rules=ModelRules(rules), signin=auth,
+            limiter=limits.Limiter(auth.limits_for, clock=clock, wall=wall),
+            ledger=records.Ledger({platform.label: platform, south.label: south}, clock=clock, wall=wall),
+            reader_backend=backend, max_body_bytes=max_body,
         )
         app.ready = True
         async with httpx.AsyncClient(
@@ -394,6 +409,84 @@ def test_boundaries_count_received_bytes_including_chunked_calls(tmp_path: Path)
         async with lab(tmp_path, tpm=2048) as low:
             rejected: Final = await low.client.post(PATH, headers=low.headers(), content=PAGE)
             assert rejected.status_code == 429 and "retry-after" not in rejected.headers and not low.calls
+
+    asyncio.run(run())
+
+
+def test_each_reader_application_keeps_unreported_charges_until_utc_midnight(tmp_path: Path) -> None:
+    accounts: Final = (
+        Account(
+            "digidoc-north", "reader-aix-020", {"installation": "north", "product": "digidoc", "feature": "AIX-020"},
+        ),
+        Account(
+            "datamesh-south", "reader-aix-021", {"installation": "south", "product": "DataMesh", "feature": "AIX-021"},
+        ),
+    )
+    clock: Final = Clock()
+    clock.now = 59.0
+    midnight: Final = clock() + 3 * 60 + 1
+
+    async def run() -> None:
+        async with lab(
+            tmp_path, lambda: response({"usage": {}}), accounts=accounts, rpm=10,
+            clock=clock, wall=lambda: 86_400 + clock() - midnight,
+        ) as setup:
+            async def post(token: str, body: bytes, status: int, retry: str | None = None) -> None:
+                before: Final = len(setup.calls)
+                headers: Final = {**setup.headers(), "authorization": "Bearer " + token}
+                result: Final = await setup.client.post(PATH, headers=headers, content=body)
+                assert result.status_code == status
+                assert result.headers.get("retry-after") == retry
+                assert (CALL_HEADER in result.headers) == (status == 502)
+                assert len(setup.calls) == before + (status == 502)
+
+            pages: Final = tuple(
+                json.dumps({**PRINTED, "metadata": {**PRINTED["metadata"], **account.profile}}).encode()
+                for account in accounts
+            )
+            callers: Final = tuple(zip((setup.token, setup.south_token), pages, strict=True))
+            for token, page in callers:
+                await post(token, page.ljust(2 * (80_000 - 2048) + 1), 429)
+                for _ in range(10):
+                    await post(token, page, 502)
+                await post(token, page, 429, "60")
+
+            for partial in (False, True):
+                clock.now += 60
+                for token, page in callers:
+                    if partial:
+                        await post(token, page, 502)
+                    spent: Final = (len(page) + 1) // 2 + 2048 if partial else 0
+                    full: Final = page.ljust(2 * (80_000 - spent - 2048))
+                    if partial:
+                        await post(token, full + b" ", 429, "60")
+                    await post(token, full, 502)
+                    await post(token, page, 429, "60")
+
+            clock.now += 60
+            for (token, page), platform, account in zip(
+                callers, (setup.platform, setup.second), accounts, strict=True,
+            ):
+                reserved: Final = (len(page) + 1) // 2 + 2048
+                left: Final = 240_000 - 2 * 80_000 - 10 * reserved
+                exact: Final = page.ljust(2 * (left - 2048))
+                await post(token, exact + b" ", 429, "1")
+                await post(token, exact, 502)
+                await post(token, page, 429, "1")
+                await platform.drain_once()
+                finals: Final = tuple(row for row in platform.keeper.entries if row.get("phase") == "final")
+                assert {row["caller"] for row in finals} == {f"{account.label}/{account.application}"}
+                assert {row["reason"] for row in finals if row["status"] == 429} == {
+                    "requests_per_minute", "tokens_per_minute", "tokens_per_day",
+                }
+                charges: Final = (reserved,) * 10 + (80_000, reserved, 80_000 - reserved, left)
+                for field in ("charged_day_tokens", "charged_minute_tokens"):
+                    assert tuple(row[field] for row in finals if "call" in row) == charges
+
+            clock.now += 1
+            for token, page in callers:
+                await post(token, page.ljust(2 * (80_000 - 2048)), 429, "59")
+                await post(token, page, 502)
 
     asyncio.run(run())
 

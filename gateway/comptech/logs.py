@@ -35,6 +35,8 @@ import re
 import sys
 from typing import Final, TextIO
 
+from gateway.comptech.allowlist import is_allowed
+
 ENGINE_LOGGER: Final = "engine"
 # The engine's name, and its maker's, in any letter case. "[engine]" in a line means a layer missed it.
 _NAME: Final = re.compile(r"litellm|berri", re.IGNORECASE)
@@ -90,12 +92,16 @@ class HideDetails(logging.Filter):
 class AccessLineWithoutDetails(logging.Filter):
     """uvicorn's access line, without the caller's address or any query string."""
 
-    def filter(self, record: logging.LogRecord) -> bool:
-        args = record.args
-        if isinstance(args, tuple) and len(args) == 5:
-            _, method, path, version, status = args
-            record.args = ("-", method, str(path).split("?", 1)[0], version, status)
-        return True
+    def filter(self, record: logging.LogRecord) -> logging.LogRecord | bool:
+        args: Final = record.args
+        if sys.version_info < (3, 12) or not isinstance(args, tuple) or len(args) != 5:
+            return False
+        _, method, path, version, status = args
+        known: Final = ("GET", "POST", "OPTIONS", "HEAD", "PUT", "PATCH", "DELETE")
+        safe_method: Final = method if method in known else "-"
+        route: Final = str(path).split("?", 1)[0]
+        safe: Final = ("-", safe_method, route if is_allowed(route) else "-", version, status)
+        return logging.makeLogRecord({**vars(record), "args": safe})
 
 
 class EngineName(logging.Filter):
@@ -136,6 +142,8 @@ def rename_engine_loggers() -> list[str]:
 
 def hide_details() -> None:
     rename_engine_loggers()
+    for transport in ("httpx", "httpcore.http11", "httpcore.connection"):
+        logging.getLogger(transport).disabled = True
     for name in ("asyncio", "py.warnings"):
         logger = logging.getLogger(name)
         if not any(isinstance(f, HideDetails) for f in logger.filters):

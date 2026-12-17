@@ -25,12 +25,17 @@ import time
 import urllib.parse
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
+from itertools import chain
 from typing import Final
 
 import jwt
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from jwt import PyJWK
+from jwt.utils import base64url_decode
 
 from gateway.comptech.logs import own_line
+from gateway.comptech.reader_body import ReaderGrant, decode_reader_json
+from gateway.comptech.reader_policy import reader_policy
 
 ALGORITHMS: Final = frozenset({"RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384"})
 RSA_ALGORITHMS: Final = frozenset(a for a in ALGORITHMS if a[:2] in ("RS", "PS"))
@@ -51,7 +56,7 @@ ISSUER_KEYS: Final = frozenset(
         "models", "default_model_kinds",  # step 5: model_rules.py
     }
 )
-APPLICATION_SETTING_KEYS: Final = frozenset({"keep_text", "model_kinds", "models"})
+APPLICATION_SETTING_KEYS: Final = frozenset({"keep_text", "model_kinds", "models", "reader"})
 RECORD_KEYS: Final = frozenset({"file", "url", "ca_file", "allow_plain_http", "token_env", "key_env", "key_id", "on_keeper_failure"})
 OWN_ENV: Final = re.compile(r"COMPTECH_GW_[A-Z0-9_]{1,60}")
 KEY_ID: Final = re.compile(r"[A-Za-z0-9._-]{1,16}")
@@ -268,6 +273,7 @@ class Issuer:
     default_max_tokens: int = 1024
     record: Mapping[str, object] = field(default_factory=dict)
     keep_text: frozenset[str] = frozenset()
+    reader_grants: Mapping[str, ReaderGrant] | None = field(default=None, repr=False)
 
 
 def _scheme(url: object) -> str:
@@ -447,12 +453,19 @@ def settings_problems(settings: object, address_problem: Callable[[str], str | N
         problems.append("Each issuer needs its own label.")
     if len(set(map(str, values))) != len(values):
         problems.append("Each issuer value (iss) may appear only once.")
+    if not problems:
+        policy: Final = reader_policy(settings)
+        if isinstance(policy, str):
+            return [policy]
     return problems
 
 
 def build_issuers(settings: Mapping, clock: Callable[[], float] = time.monotonic, getter_factory=https_getter,
                   early_gap: float = EARLY_FETCH_GAP_SECONDS) -> dict[str, Issuer]:
     """Issuers by their exact iss. Settings must have passed settings_problems. Loads JWKS files now."""
+    trial: Final = reader_policy(settings)
+    if isinstance(trial, str):
+        raise ValueError(trial)
     issuers: dict[str, Issuer] = {}
     for entry in settings["issuers"]:
         url = entry.get("jwks_url")
@@ -472,6 +485,7 @@ def build_issuers(settings: Mapping, clock: Callable[[], float] = time.monotonic
             default_max_tokens=entry.get("default_max_tokens", 1024),
             record=dict(entry["record"]),
             keep_text=frozenset(a for a, v in (entry.get("application_settings") or {}).items() if v.get("keep_text")),
+            reader_grants=trial.grants if trial is not None else None,
         )
         if url:
             issuer.fetcher = KeyFetcher(issuer.label, url, store, getter_factory(entry.get("jwks_ca_file")), clock, early_gap)
@@ -479,7 +493,36 @@ def build_issuers(settings: Mapping, clock: Callable[[], float] = time.monotonic
             with open(entry["jwks_file"], "rb") as f:
                 store.replace(load_jwks(f.read()), clock())
         issuers[issuer.issuer] = issuer
+    if trial is not None:
+        keys: Final = tuple(_signing_keys(i) for i in issuers.values())
+        if len(set(chain.from_iterable(keys))) != sum(map(len, keys)):
+            raise ValueError("Every Reader issuer must have its own signing keys.")
     return issuers
+
+
+def _signing_keys(issuer: Issuer) -> frozenset[bytes]:
+    return frozenset(
+        jwk.key.public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+        for jwk in issuer.store.keys.values()
+    )
+
+
+def _check_reader_claims(
+    token: str, claims: Mapping[str, object], identity: Identity, grants: Mapping[str, ReaderGrant]
+) -> None:
+    header, payload, _ = token.split(".")
+    if any(decode_reader_json(base64url_decode(part)) is None for part in (header, payload)):
+        raise SignInError(401, UNREADABLE)
+    iat, exp, nbf = claims["iat"], claims["exp"], claims.get("nbf", claims["iat"])
+    if type(iat) is not int or type(exp) is not int or type(nbf) is not int or max(iat, nbf) >= exp:
+        raise SignInError(401, "The service token needs a valid time interval.")
+    grant: Final = grants.get(identity.name)
+    binding: Final = {} if grant is None else {
+        "installation": grant.installation, "product": grant.product, "feature": grant.feature,
+    }
+    expected: Final = {"azp": identity.application, "client_id": identity.application, **binding}
+    if any(name in claims and claims[name] != value for name, value in expected.items()):
+        raise SignInError(403, "The service token has conflicting application claims.")
 
 
 def load_settings_file(path: str) -> object:
@@ -602,6 +645,8 @@ class SignIn:
             raise SignInError(401, "The token was issued in the future.", identity_hint)
         if identity_hint is None:
             raise SignInError(401, f"The token lacks a well-formed application claim {issuer.application_claim}.")
+        if issuer.reader_grants is not None:
+            _check_reader_claims(token, claims, identity_hint, issuer.reader_grants)
         for name, expected in issuer.required_claims.items():
             if name not in claims or not _same(claims[name], expected):
                 raise SignInError(401, f"The token's claim {name} does not have the required value.", identity_hint)

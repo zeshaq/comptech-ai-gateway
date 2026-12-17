@@ -6,12 +6,14 @@ import json
 from pathlib import Path
 import os
 import threading
+from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Final
 
 import pytest
 
 from gateway.comptech import fingerprint as fp
-from gateway.comptech import records
+from gateway.comptech import limits, records
 from gateway.comptech.records import FileKeeper, HttpKeeper, KeeperError, Ledger, PlatformRecords, outcome_of
 
 KEY = b"k" * 40
@@ -273,6 +275,286 @@ def test_write_ahead_then_final_with_the_contract_fields():
     assert b.keeper.entries == []  # the other platform's keeper gets nothing
 
 
+def reader_metadata() -> Mapping[str, str | int]:
+    return {
+        "installation": "north", "product": "lab", "feature": "ocr",
+        "call_id": "a" * 32, "correlation_id": "b" * 32, "reader_version": "lab-3",
+        "copy_version": "contrast-v1-line-v1-" + "c" * 32 + "-2", "line_index": 2,
+        "model_policy": "offline", "sensitivity": "synthetic",
+    }
+
+
+@pytest.mark.parametrize(("prompt", "completion", "charged"), [(30, 10, 40), (0, 0, 400)])
+def test_reader_records_are_linked_without_persisting_images_or_readings(
+    prompt: int, completion: int, charged: int,
+) -> None:
+    ledger, keeper, other, _ = ledger_with()
+    meta: Final = {**reader_metadata(), "prompt_text": "secret field", "platform": "platform-b"}
+    attempt: Final = records.ReaderAttempt("d" * 32, meta, "1" * 40, 400)
+    meta["call_id"] = "changed while writing"
+    image: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,inlinepixels"}}
+    body: Final = {"messages": [{"role": "user", "content": [image]}], "response_format": {"type": "json_object"}}
+    assert run(ledger.start(1, "platform-a/ocr", "vision", "chat", body, model_kind="own", reader=attempt))
+    ledger.note_report(1, report(alias="platform-a/ocr", answer="injected"), 1.25)
+    ledger.reader_answer(1, "private reply", prompt, completion)
+    ledger.note_end(1, 200, False)
+    ledger.note_report(1, report(), 1.5)
+    assert run(keeper.drain_once())
+    start, final = keeper.keeper.entries
+    assert start["id"] != final["id"] and start["call"] == final["call"]
+    assert start["phase"] == "write_ahead" and final["phase"] == "final"
+    for entry in (start, final):
+        assert {key: entry[key] for key in reader_metadata()} == reader_metadata()
+        assert entry["gateway_call_id"] == attempt.gateway_call_id
+        assert entry["expected_model_revision"] == attempt.revision
+        assert entry["reserved_tokens"] == attempt.reserved_tokens
+        assert entry["platform"] == "platform-a"
+    assert start.get("model_revision") is None and final["model_revision"] == attempt.revision
+    assert final["engine_status"] == final["status"] == 200 and final["outcome"] == "answered"
+    assert final["prompt_tokens"] == prompt and final["completion_tokens"] == completion
+    assert final["total_tokens"] == prompt + completion
+    assert final["charged_minute_tokens"] == final["charged_day_tokens"] == charged
+    assert final["cost"] is final["engine_named_caller"] is final["engine_prompt_matches"] is None
+    assert final["engine_model_matches"] is None
+    answer: Final = {"choices": [{"message": {"content": "private reply"}}]}
+    assert final["answer_fingerprint"] == fp.fingerprint(KEY, "k1", "ocr", "answer", fp.answer_content("chat", answer))
+    assert final["prompt_fingerprint"] == fp.fingerprint(KEY, "k1", "ocr", "prompt", fp.prompt_content("chat", body))
+    stored: Final = json.dumps(keeper.keeper.entries)
+    assert all(marker not in stored for marker in ("secret", "injected", "inlinepixels", "private reply", "changed"))
+    assert other.keeper.entries == []
+
+
+@pytest.mark.parametrize(("keep", "refuse"), [(True, True), (False, False)])
+def test_reader_never_accepts_unsafe_keeper_settings(keep: bool, refuse: bool) -> None:
+    ledger, keeper, _, _ = ledger_with(keep_text=frozenset({"ocr"} if keep else ()), refuse=refuse)
+    attempt: Final = records.ReaderAttempt("d" * 32, reader_metadata(), "1" * 40, 400)
+    assert not run(ledger.start(1, "platform-a/ocr", "vision", "chat", CHAT, model_kind="own", reader=attempt))
+    ledger.keeper_refused(1)
+    assert run(keeper.drain_once())
+    assert ledger.open_calls() == 0 and keeper.keeper.entries == []
+
+
+def test_cancelled_reader_write_gets_one_refused_final_without_a_charge() -> None:
+    ledger, keeper, _, _ = ledger_with()
+    attempt: Final = records.ReaderAttempt("d" * 32, reader_metadata(), "1" * 40, 400)
+    assert run(ledger.start(1, "platform-a/ocr", "vision", "chat", CHAT, model_kind="own", reader=attempt))
+    assert ledger.cancel_before_dispatch(1, 499)
+    assert not ledger.cancel_before_dispatch(1, 499)
+    ledger.stop_all()
+    assert run(keeper.drain_once())
+    start, final = keeper.keeper.entries
+    assert start["gateway_call_id"] == final["gateway_call_id"]
+    assert final["outcome"] == "refused" and final["reason"] == "cancelled_before_dispatch"
+    assert final["status"] == 499 and final["engine_status"] is final["model_revision"] is None
+    assert final["charged_minute_tokens"] == final["charged_day_tokens"] == 0
+
+
+@pytest.mark.parametrize(
+    ("status", "public", "outcome", "day_charge"),
+    [(200, 502, "model_failed", 400), (307, 502, "model_failed", 400), (408, 504, "timed_out", 400),
+     (499, 499, "caller_left", 400), (503, 502, "model_failed", 0)],
+)
+def test_reader_failure_preserves_usage_policy_and_unconfirmed_revision(
+    status: int, public: int, outcome: str, day_charge: int,
+) -> None:
+    ledger, keeper, _, _ = ledger_with()
+    attempt: Final = records.ReaderAttempt("d" * 32, reader_metadata(), "1" * 40, 400)
+    assert run(ledger.start(1, "platform-a/ocr", "vision", "chat", CHAT, model_kind="own", reader=attempt))
+    ledger.note_end(1, status, status == 499, answer_status=public, error_kind="model_server_error")
+    assert run(keeper.drain_once())
+    start, final = keeper.keeper.entries
+    assert final["model_revision"] is final["total_tokens"] is final["answer_fingerprint"] is None
+    assert final["outcome"] == outcome and final["status"] == public and final["engine_status"] == status
+    assert final["charged_minute_tokens"] == start["reserved_tokens"]
+    assert final["charged_day_tokens"] == day_charge
+
+
+def test_ledger_ignores_non_integer_reservation_aliases() -> None:
+    ledger, keeper, _, _ = ledger_with()
+    assert run(ledger.start(1, "platform-a/report-writer", "local-model", "chat", CHAT))
+    assert not run(ledger.start(True, "platform-a/another", "local-model", "chat", CHAT))
+    ledger.note_report(True, report(99), None)
+    ledger.note_report(1, report(50), None)
+    ledger.note_end(1, 200, False)
+    assert run(keeper.drain_once())
+    assert keeper.keeper.entries[-1]["total_tokens"] == 50
+
+
+def engine_callback(
+    rid: int, name: str, count: int, *, alias: str = "platform-a/report-writer", answer: str = "hi there",
+) -> Mapping[str, object]:
+    return {
+        "standard_logging_object": {
+            **report(count, answer=answer), "litellm_call_id": name,
+            "metadata": {"user_api_key_alias": alias,
+                         "user_api_key_auth_metadata": {limits.RESERVATION_KEY: rid}},
+        },
+    }
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_another_application_cannot_supply_usage_or_text(monkeypatch: pytest.MonkeyPatch, late: bool) -> None:
+    from gateway.comptech import events
+
+    ledger, keeper, other, clock = ledger_with(keep_text=frozenset({"report-writer"}))
+    log: Final = io.StringIO()
+    sink: Final = records.event_sink_for(ledger, lambda event: print(json.dumps(event), file=log))
+    monkeypatch.setattr(events, "_sink", sink)
+    limiter: Final = limits.Limiter(lambda _: limits.Limits(4, 1000, 1000), clock=clock, wall=clock)
+    caller: Final = "platform-a/report-writer"
+    rid: Final = limiter.reserve(caller, 250)
+    assert run(ledger.start(rid, caller, "local-model", "chat", CHAT))
+    foreign: Final = engine_callback(rid, "private-id", 100, alias="platform-b/private", answer="private text")
+    if not late:
+        records.record_usage(limiter, ledger, foreign)
+    ledger.note_end(rid, 200, False)
+    limiter.end(rid, 200)
+    clock.now += limits.REPORT_GRACE_SECONDS
+    limiter.sweep()
+    ledger.sweep()
+    records.record_usage(limiter, ledger, foreign)
+    records.record_usage(limiter, ledger, foreign)
+    with pytest.raises(limits.LimitError):
+        limiter.reserve(caller, 751)
+    assert run(keeper.drain_once())
+    _, final = (entry for entry in keeper.keeper.entries if entry["entry"] == "call")
+    assert final["total_tokens"] is final["answer_fingerprint"] is final["engine_prompt_matches"] is None
+    assert final.get("answer_text") is None and other.keeper.entries == []
+    assert final["engine_named_caller"] is (None if late else False)
+    mismatch, = (event for event in keeper.keeper.entries if event.get("type") == "engine_named_another_caller")
+    assert mismatch["caller"] == caller and mismatch.get("after_final", False) is late
+    assert "private" not in log.getvalue() and "private" not in json.dumps(keeper.keeper.entries)
+
+
+@pytest.mark.parametrize(("status", "minute", "day"), [(200, 250, 250), (503, 250, 0), (499, 0, 0)])
+def test_text_records_include_the_charge_even_without_a_callback(status: int, minute: int, day: int) -> None:
+    ledger, keeper, _, clock = ledger_with()
+    assert run(ledger.start(1, "platform-a/report-writer", "local-model", "chat", CHAT, reserved_tokens=250))
+    if status == 499:
+        assert ledger.cancel_before_dispatch(1, status)
+    else:
+        ledger.note_end(1, status, False)
+    clock.now += records.REPORT_WAIT_SECONDS
+    ledger.sweep()
+    assert not ledger.cancel_before_dispatch(1, status)
+    assert run(keeper.drain_once())
+    start, final = keeper.keeper.entries
+    assert start["reserved_tokens"] == final["reserved_tokens"] == 250
+    assert final["charged_minute_tokens"] == minute and final["charged_day_tokens"] == day
+    assert final["total_tokens"] is None
+
+
+@pytest.mark.parametrize(("status", "charged_day"), [(200, 250), (503, 0)])
+def test_malformed_engine_counts_cannot_reduce_the_reservation_or_block_a_valid_report(
+    status: int, charged_day: int,
+) -> None:
+    ledger, keeper, _, clock = ledger_with()
+    limiter: Final = limits.Limiter(lambda _: limits.Limits(4, 1000, 1000), clock=clock, wall=clock)
+    caller: Final = "platform-a/report-writer"
+    rid: Final = limiter.reserve(caller, 250)
+    assert run(ledger.start(rid, caller, "local-model", "chat", CHAT))
+    good: Final = engine_callback(rid, "one", 100)
+    original: Final = good["standard_logging_object"]
+    assert isinstance(original, dict)
+    records.record_usage(limiter, ledger, {"standard_logging_object": {**original, "total_tokens": 10}})
+    ledger.note_end(rid, status, False)
+    limiter.end(rid, status)
+    clock.now += limits.REPORT_GRACE_SECONDS
+    limiter.sweep()
+    ledger.sweep()
+    with pytest.raises(limits.LimitError):
+        limiter.reserve(caller, 751)
+    records.record_usage(limiter, ledger, good)
+    assert run(keeper.drain_once())
+    _, final, correction = keeper.keeper.entries
+    assert final["total_tokens"] is None and final["charged_minute_tokens"] == 250
+    assert final["charged_day_tokens"] == charged_day
+    assert correction["charged_day_tokens"] == correction["total_tokens"] == 100
+    limiter.reserve(caller, 900)
+
+
+def test_late_usage_is_linked_once_across_midnight_without_altering_the_final() -> None:
+    clock: Final = Clock()
+    clock.now = 86_399.0
+    keeper: Final = platform(clock=clock)
+    ledger: Final = Ledger({"platform-a": keeper}, clock, clock)
+    limiter: Final = limits.Limiter(lambda _: limits.Limits(4, 1000, 1000), clock=clock, wall=clock)
+    caller: Final = "platform-a/report-writer"
+    rid: Final = limiter.reserve(caller, 250)
+    assert run(ledger.start(rid, caller, "local-model", "chat", CHAT))
+    ledger.note_end(rid, 200, False)
+    limiter.end(rid, 200)
+    clock.now += limits.REPORT_GRACE_SECONDS + 1
+    limiter.sweep()
+    ledger.sweep()
+    assert run(keeper.drain_once())
+    start, final = keeper.keeper.entries
+    assert final["total_tokens"] is None
+    clock.now += 121
+    limiter.sweep()
+    ledger.sweep()
+    for _ in range(2):
+        records.record_usage(limiter, ledger, engine_callback(rid, "private-response-id", 100))
+    assert run(keeper.drain_once())
+    assert final["total_tokens"] is None
+    correction, = keeper.keeper.entries[2:]
+    assert correction["phase"] == "usage_correction"
+    assert correction["call"] == start["call"] and correction["start_up_id"] == start["start_up_id"]
+    assert correction["started"] == start["started"]
+    assert correction["reserved_tokens"] == 250
+    assert correction["total_tokens"] == correction["charged_day_tokens"] == 100
+    assert "private-response-id" not in json.dumps(correction)
+    limiter.reserve(caller, 1000)
+
+
+def test_usage_replay_does_not_hide_mismatches_or_charge_twice() -> None:
+    ledger, keeper, _, clock = ledger_with()
+    limiter: Final = limits.Limiter(lambda _: limits.Limits(4, 1000, 1000), clock=clock, wall=clock)
+    caller: Final = "platform-a/report-writer"
+    rid: Final = limiter.reserve(caller, 250)
+    assert run(ledger.start(rid, caller, "local-model", "chat", CHAT, model_host="secret-host:8000"))
+    records.record_usage(limiter, ledger, engine_callback(rid, "one", 100))
+    payload: Final = engine_callback(rid, "one", 100)
+    original: Final = payload["standard_logging_object"]
+    assert isinstance(original, dict)
+    stale: Final = {"standard_logging_object": {**original, "model_group": "unexpected-model", "messages": []}}
+    records.record_usage(limiter, ledger, stale)
+    records.record_usage(limiter, ledger, engine_callback(rid, "one", 100, alias="another"))
+    records.record_usage(limiter, ledger, payload)
+    ledger.note_end(rid, 200, False)
+    limiter.end(rid, 200)
+    records.record_usage(limiter, ledger, payload)
+    assert run(keeper.drain_once())
+    _, final = keeper.keeper.entries
+    assert final["engine_model_matches"] is False and final["total_tokens"] == 100
+    assert final["engine_prompt_matches"] is final["engine_named_caller"] is False
+    limiter.reserve(caller, 900)
+
+
+@pytest.mark.parametrize(("first", "second"), [(100, 180), (180, 100), (100, 100)])
+def test_conflicting_usage_keeps_the_higher_charge_and_audits_the_discrepancy(first: int, second: int) -> None:
+    ledger, keeper, _, clock = ledger_with()
+    limiter: Final = limits.Limiter(lambda _: limits.Limits(4, 1000, 1000), clock=clock, wall=clock)
+    caller: Final = "platform-a/report-writer"
+    rid: Final = limiter.reserve(caller, 250)
+    assert run(ledger.start(rid, caller, "local-model", "chat", CHAT))
+    records.record_usage(limiter, ledger, engine_callback(rid, "same", first))
+    ledger.note_end(rid, 200, False)
+    limiter.end(rid, 200)
+    new: Final = engine_callback(rid, "same", second)["standard_logging_object"]
+    assert isinstance(new, dict)
+    changed: Final = {"standard_logging_object": {**new, "prompt_tokens": 45, "completion_tokens": second - 45}}
+    for payload in (changed, engine_callback(rid, "same", first), changed):
+        records.record_usage(limiter, ledger, payload)
+    assert run(keeper.drain_once())
+    _, final, correction = keeper.keeper.entries
+    assert final["total_tokens"] == first and correction["total_tokens"] == max(first, second)
+    assert correction["reason"] == "conflicting_usage" and correction["charged_day_tokens"] == 250
+    limiter.reserve(caller, 750)
+    with pytest.raises(limits.LimitError):
+        limiter.reserve(caller, 1)
+
+
 def test_a_rewritten_error_keeps_the_engine_status_and_the_table_row():
     """The caller got the gateway's 502; the record keeps what the engine answered and the error table's row,
     and the outcome follows the engine (plan-no-litellm-name.md)."""
@@ -292,7 +574,7 @@ def test_a_rewritten_error_keeps_the_engine_status_and_the_table_row():
 
 def test_no_record_field_or_event_names_the_engine():
     assert not [k for k in records.CALL_KEYS if "litellm" in k.lower()]
-    assert records.RECORD_VERSION == 2
+    assert records.RECORD_VERSION == 3
     source = Path(records.__file__).read_text()
     assert '"type": "litellm' not in source
 

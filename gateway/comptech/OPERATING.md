@@ -99,8 +99,38 @@ issuers:
 - **Fingerprints** are keyed hashes: the same text gives the same fingerprint, but the text cannot be read back.
 - **What the record says about the engine:** `engine_named_caller` (the engine saw the same application), `engine_prompt_matches` (it sent the checked messages) and `engine_model_matches` (it called the checked model, at that model's address). A `false` raises an event: `engine_named_another_caller` or `engine_called_another_model`.
 - **Errors:** a final record keeps the status the caller got (`status`), the error's row in the table below (`error_kind`), and the engine's own status (`engine_status`).
-- **Start notes** say `record_version: 2`. Records before 15 December 2026 had other names for the `engine_` fields and events.
+- **Start notes** say `record_version: 3`. Records before 15 December 2026 had other names for the `engine_` fields and events
 - If the record keeper cannot take the record before a call, the call is refused with 503 (unless `on_keeper_failure: allow`).
+
+Version 3 separates `reserved_tokens`, `charged_minute_tokens` and
+`charged_day_tokens` from reported usage. A cancellation before dispatch
+refunds the request and both token charges. After dispatch a timeout or
+disconnect keeps the estimate unless the gateway has a valid positive count.
+The gateway keeps the original final. For a late text report it appends
+`phase: usage_correction` with cumulative amounts. Join on `platform`,
+`start_up_id` and `call`. Use the newest amounts once. Never add the
+correction to the final. Investigate `conflicting_usage` before changing
+a conservative charge. Text corrections expire 630 seconds after the call
+ends. Counts still live in one process and reset on restart
+
+## Private Reader test
+
+The shipped settings do not enable images. The separate synthetic test
+requires a private HTTPS gateway, a pinned test server, dedicated service
+accounts, approved PNG digests and a separate file keeper for each issuer.
+Only the exact chat route accepts the signed page. Never send real pages.
+The model server receives the checked page without the caller's token
+or metadata. On success compare the two receipt headers with the record
+pair. The test model revision identifies a stand-in. It says nothing about
+production weights or reading accuracy
+
+The gateway returns 408 for a deadline reached before dispatch, 503 if
+busy or unable to record the request and 504 for a model timeout. A 499
+in the record means the caller left. To revoke a test application's
+access, set its `model_kinds` to `[]`, remove both `models` and `reader`
+from its settings, restart with admission closed and check its model list
+is empty. See the [Reader plan](../../docs/comptech/plan-document-reader.md)
+for quota recovery and rollback
 
 ## What callers get back when something fails
 

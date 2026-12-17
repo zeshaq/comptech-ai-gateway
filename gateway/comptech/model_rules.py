@@ -27,6 +27,8 @@ from typing import Final
 
 import yaml
 
+from gateway.comptech.reader_policy import reader_policy, reserved_model
+
 KINDS: Final = frozenset({"own", "hosted"})
 # Kinds an application may be given in this step. "hosted" waits for personal-data masking.
 KINDS_ALLOWED_NOW: Final = frozenset({"own"})
@@ -146,9 +148,11 @@ def models_problems(models: object) -> list[str]:
         if isinstance(name, str) and name.lower() in folded:
             problems.append(f"The model names {folded[name.lower()]!r} and {name!r} differ only in case.")
         folded[str(name).lower()] = name
-        if not isinstance(entry, Mapping) or set(entry) != MODEL_KEYS:
-            problems.append(f"The model {name!r} must give exactly kind and host.")
+        if not isinstance(entry, Mapping) or set(entry) not in (MODEL_KEYS, MODEL_KEYS | {"reader"}):
+            problems.append(f"The model {name!r} must give exactly kind and host, with an optional Reader release.")
             continue
+        if reserved_model(name) and "reader" not in entry:
+            problems.append("The synthetic Reader model name requires a pinned Reader release.")
         kind = entry["kind"] if isinstance(entry["kind"], str) else None
         if kind not in KINDS:
             problems.append(f"The model {name!r}: kind must be own or hosted.")
@@ -190,6 +194,10 @@ def issuer_rules_problems(entry: Mapping, models: object) -> list[str]:
         if not isinstance(values, Mapping):
             continue  # reported with the other application_settings rules
         app_where = f"{where}: the application {app!r}"
+        if "reader" in values and not any(
+            isinstance(model, Mapping) and "reader" in model for model in known.values()
+        ):
+            problems.append(f"{app_where}: Reader access requires a pinned Reader model.")
         kinds = defaults or []
         if "model_kinds" in values:
             kinds = _word_list(values["model_kinds"], KINDS)
@@ -245,6 +253,10 @@ class ModelRules:
     def __init__(self, settings: Mapping, created: int | None = None) -> None:
         """Settings must have passed the guard's checks. As a last line, the kinds are checked again here:
         rules are never built with a kind no application may have in this step."""
+        policy: Final = reader_policy(settings)
+        if isinstance(policy, str):
+            raise ValueError(policy)
+        self.reader = policy
         models = settings["models"]
         self.kinds: Mapping[str, str] = {name: m["kind"] for name, m in models.items()}
         self.hosts: Mapping[str, str] = {name: m["host"] for name, m in models.items()}
@@ -314,7 +326,12 @@ class ModelRules:
     def start_note(self, label: str) -> dict:
         """The rules in force for one platform, for its start note. Nothing about any other platform."""
         prefix = f"{label}/"
+        release: Final = {} if self.reader is None else {"reader": {
+            "expected_model_revision": self.reader.revision,
+            "certificate_sha256": self.reader.certificate_sha256,
+        }}
         return {
+            **release,
             "models": {m: {"kind": self.kinds[m], "host": self.hosts[m]} for m in sorted(self.platform_models[label])},
             "model_rules": {
                 "default_model_kinds": sorted(self.default_kinds[label]),

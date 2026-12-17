@@ -1,10 +1,11 @@
 # Document Reader and private multimodal inference
 
-**Proposed on 17 December 2026. Start offline.** Prove that one authenticated
-feature can send one synthetic printed page through the Comptech gateway to
-a stand-in model, trace the call and be charged once. Keep Reader on its
-scripted lab. Live integration is blocked on an approved vision release,
-real word evidence and a GPU reservation
+**Local status on 17 December 2026.** The gateway can now send an approved
+synthetic page to a private HTTPS stand-in with a signed application token,
+a receipt and one charge. The stand-in receives a separate model key.
+The shipped rules still allow text only. Reader stays in its scripted lab.
+Live integration needs an authenticated Reader client, an approved vision
+release, real word evidence and an agreed GPU window
 
 This is a gateway follow-up to steps 1 through 6. [Step 7 in the original
 order](../../CLAUDE.md#the-order-of-work) belongs to [DataMesh milestone
@@ -33,7 +34,7 @@ and DevSecOps with paid features off. The live `llm-gateway` is a different
 build. Leave it alone. Use a separately verified data-plane image by
 digest for Reader
 
-## Where the two projects meet today
+## Baseline before the Reader changes
 
 The starting contract is `comptech-document-reader/docs/gateway-development.md`
 at `8b8bd53`.
@@ -58,12 +59,50 @@ network attempts. The drill used a text lookup by fixture digest and
 joined IDs in memory. Neither shortcut belongs in the live path.
 Both checks bypassed normal gateway startup
 
-## First implementation
+## What the local trial supports
 
-Build tasks 1 through 4 offline. Gateway can extend its [model stand-in](../../tests/comptech/support/stub_model.py)
-and refusal tests while Reader builds an authenticated client and Bengali AI
-prepares the evaluation. Run the actual data-plane image with the stand-in
-before adding line calls or using a GPU. Keep the default configuration
+The [isolated image test](../../tests/comptech/test_reader_image.py) creates
+temporary keys, a private file keeper, a TLS caller and a pinned TLS
+stand-in. It publishes no port and uses no GPU. The
+[test page](../../tests/comptech/fixtures/reader-page.json) comes from
+Reader `fec1994`, `tests/fixtures/request.json` through `reader.engine.payload`,
+and the scripted evidence in `tests/fixtures/gateway.json`. Only the model
+name and two trace IDs change on input. Use 32 lowercase hexadecimal
+digits for each ID. The new name and Reader's JSON spacing give 5,727
+bytes on the wire and a reservation of 4,912 with the 2,048-token cap
+
+The [Reader policy](../../gateway/comptech/reader_policy.py) runs in a
+dedicated gateway process with one model, `reader-synthetic-<40 lowercase hex digits>`.
+The name and certificate identify a stand-in. They cannot prove what
+weights or processor a server loaded. No release or application grant is
+shipped. The [body checks](../../gateway/comptech/reader_body.py) and
+[private transport](../../gateway/comptech/reader_backend.py) bypass
+the general text engine. Only the checked messages, fixed model, JSON
+response format and gateway answer cap reach the private server.
+Automatic model discovery must be off. The gateway checks
+`general_settings.disable_model_info_refresh: true` before and after loading
+the Reader settings. The engine has no model credential configured. Only
+the pinned client queries the private server for its model list
+
+The same sign-in, model rules, quotas, record keepers and error table
+apply. The [route](../../gateway/comptech/reader_route.py) allows two
+pending requests per issuer, two decodes overall and one inference
+at a time. A busy trial returns 503 without queuing more work
+
+Reader still needs its own client to pin the gateway on each connection,
+attach a signed service token and an absolute deadline, validate both
+receipt headers and reject missing or invalid evidence. Keep the scripted
+client unchanged. Reader owns the page-wide limits for line calls,
+including preflight before the first crop, grouping and coordinate checks.
+Gateway checks one explicitly granted crop per request and accounts for
+each independently. A digest for a full page grants no crop access
+
+## Implementation and acceptance criteria
+
+Keep tasks 1 through 4 offline with the [private stand-in](../../tests/comptech/support/reader_stub.py)
+while Reader builds an authenticated client and Bengali AI prepares the
+evaluation. Test both clients with the stand-in before trying a GPU.
+Keep the default configuration
 and every non-Reader application unchanged. Check any new engine feature
 for licence and paid access restrictions and record the result in
 [feature licences](feature-licences.md)
@@ -107,7 +146,7 @@ caller-selected destinations
 | Field | First private contract |
 | --- | --- |
 | `model` | The one approved private vision name |
-| `metadata` | Exactly `installation`, `product`, `feature`, `call_id`, `correlation_id`, `reader_version`, `copy_version`, `model_policy` and `sensitivity`. Match the configured tuple, pinned versions, `offline` and `synthetic`. Use reviewed fixture IDs or random IDs generated by the trusted caller within Reader's `[A-Za-z0-9_.-]{1,80}` limit |
+| `metadata` | Exactly `installation`, `product`, `feature`, `call_id`, `correlation_id`, `reader_version`, `copy_version`, `model_policy` and `sensitivity`. Match the configured tuple, pinned versions, `offline` and `synthetic`. Use random 32-character lowercase hex trace IDs. This is a strict subset of Reader's identifier format |
 | `messages` | One user message. One fixed text part followed by one `image_url` part containing only `url` with the literal prefix `data:image/png;base64,` |
 | `response_format` | Only `{"type":"json_object"}`. Use the configured answer cap. No other top-level fields |
 
@@ -122,8 +161,9 @@ sign-in and reservation context
 
 Count actual bytes in the [request filter](../../gateway/comptech/request_filter.py),
 even without a declared length. Enforce the smaller of the configured limit
-and a proposed 3,000,000-byte Reader ceiling. This leaves room for the largest
-prepared PNG in base64 and its JSON envelope. Extend [body rules](../../gateway/comptech/body_rules.py)
+and the 3,000,000-byte Reader ceiling. This leaves room for the largest
+prepared PNG in base64 and its JSON envelope. Keep [text rules](../../gateway/comptech/body_rules.py)
+separate. The [Reader parser](../../gateway/comptech/reader_body.py) needs
 to bound the encoded length before strict canonical base64 decoding. Match Reader's narrow PNG
 format, one 8-bit greyscale image, no interlace or row filters, exactly
 `IHDR`, one `IDAT` and `IEND`, valid lengths and checksums. Validate dimensions
@@ -158,17 +198,17 @@ while the write was blocked, then let the keeper acknowledge it. The
 stand-in ran once without polling the pending disconnect. Test this
 sequence with a stand-in that never polls for a disconnect itself
 
-Agree a live budget from measurements. Propose one Reader-only
+Agree a live budget from measurements. The local trial requires one Reader-only
 `X-Comptech-Deadline-Ms` header with the absolute expiry in Unix milliseconds.
 Require exactly one valid, unexpired value after sign-in and before reading
-the body. Cap it to the local limit, convert to a monotonic deadline and
+the body. Cap it to 30 seconds, convert to a monotonic deadline and
 strip it. Never extend it per stage. Watch for expiry and disconnect
 throughout, including a blocked write-ahead.
 Before dispatch, cancel unused reservations and close any started record.
 After dispatch, propagate cancellation and measure when GPU work stops
 
-**Usage.** The ledger forgets a call 120 seconds after its final. The
-limiter can still adjust it for 600 seconds after closure. I simulated
+**Usage before the fix.** The ledger forgot a call 120 seconds after its final. The
+limiter could still adjust it for 600 seconds after closure. I simulated
 one 100-token report and repeated it 152 seconds after the call ended.
 The daily charge rose to 200 while the final stayed at 100. A first
 report arriving that late charged 100 with no count on the final. These
@@ -212,9 +252,10 @@ messages in memory where observable and report `engine_prompt_matches` as
 unknown when only a marker remains. Prove the actual bytes at the model
 boundary with two different same-length images
 
-Propose `X-Comptech-Call-ID` on acknowledged attempts, including model
+The trial returns `X-Comptech-Call-ID` on acknowledged attempts, including model
 errors, and `X-Comptech-Model-Revision` carrying the full 40-character
-revision from the verified lock only on success. Generate both after
+test revision only on success. A real release must derive it from the
+verified lock. Generate both after
 filtering upstream headers. Reader requires them on success and
 maps them to `gateway_call_id` and `model_version`. Reject spoofed or
 conflicting values. Neither `x-request-id` nor a completion `id` joins
@@ -268,10 +309,18 @@ at `5df4d308` with Reader `95ab266`
 
 Each page fits the token limits. With a fresh minute for each page, the
 [limiter](../../gateway/comptech/limits.py) refused call four every time
-at three requests per minute. I tested the limiter directly. The body
-rules still reject every crop. Bengali AI measured 5,330 tokens for the
+at three requests per minute. That check used the limiter directly.
+The shipped text rules still reject every crop. Bengali AI measured 5,330 tokens for the
 28 printed base calls with its shorter prompt and plain answers. That
 figure cannot predict usage with structured evidence
+
+With the dedicated synthetic model name and Reader `fec1994` formatting,
+the six pages take 16,874, 20,691, 18,560, 23,089, 21,869 and 21,315
+tokens respectively in manifest order. That is 122,398 tokens per caller
+before corrections. The per-request checks recognise these crops only
+when their specific digests are registered under keys like
+`contrast-v1-cw90-line-v1-0`. Omit the nonce from the key, keep it on the
+wire. No crop quota is granted by this calculation
 
 Before the first crop, check the whole page's request and token needs
 against the agreed test budget using the real model name and wire sizes.
@@ -289,15 +338,22 @@ Reader call ID under the same correlation ID
 
 ## Model handoff with Bengali AI
 
-The Bengali AI evaluation team confirmed the following allocation at
-09:19 UTC on 17 December. It supersedes the tentative split in
+The Bengali AI evaluation team reported the following handback at
+10:14 UTC on 17 December. It supersedes the tentative split in
 `comptech-bengali-ai-codex/docs/MODEL-OPERATIONS.md`. Gateway holds no
 reservation. Recheck with Bengali AI before scheduling any work
 
 | Ubuntu host | Work assigned to its two L40S cards | Gateway decision |
 | --- | --- | --- |
-| GPU-0 | Both cards assigned to Gemma evaluation. The first run decompressed the checkpoint across both | Leave both with Bengali AI. No assumption of native FP8 performance, one-card fit or vision support |
-| GPU-1 | One card for printed OCR batches and one for handwriting evaluation and training | Wait for an explicit handback. Request one card for a single-host serving trial only after the offline checks and a release approval |
+| GPU-0 | Both cards released after Gemma text evaluation. Bengali AI reported idle devices and free locks | First option for a single-card trial after release approval and a fresh job and lock check. No assumption of one-card fit or vision support |
+| GPU-1 | Both cards reserved for offline OCR | Leave the printed and handwriting work alone. Wait for an explicit handback before scheduling any trial here |
+
+**The two Gemma snapshots also remain ineligible.** Bengali AI's
+`results/GEMMA-GPU-20261217.md` at `70d3860` reports that the Bangla
+checkpoint `85e877da` omits two words in section 4(d) of its licence file.
+The existing gateway checker refused it. Google's `842da379` snapshot
+has no separate licence file. The model cards and the text benchmarks
+do not qualify either checkpoint. Keep the licence check unchanged
 
 **Neither staged OCR checkpoint is eligible.** Bengali AI's
 `docs/OCR-BENCH.md` at `f8c3cd8` records CC BY-SA 4.0 for the printed base
@@ -375,7 +431,7 @@ conflicting identity even after a successful readiness check
    space, private shared memory, no added privileges and no model repository code.
    Disable telemetry, downloads, request logging, shared prefix and image
    caches, remote media fetches and local file access for image inputs
-3. **Keep the trial on GPU-1.** Isolate both internal networks, including
+3. **Keep the trial on one host.** Isolate both internal networks, including
    the front network that normally allows host access. Put the synthetic
    client and Reader only on the front. Bind one gateway process there.
    Only that gateway and its model join the back network. Disable forwarding,
@@ -406,7 +462,8 @@ conflicting identity even after a successful readiness check
    the stack and leave Reader offline. Verify teardown and an idle device
    before handback
 
-To disable a grant set `model_kinds: []` and omit application `models`.
+To disable a grant set `model_kinds: []` and remove both `models` and
+`reader` from that application's settings. Confirm its model list is empty.
 For later trials restore the approved image, weights, lock, credentials
 and rules together. Restart with access closed. Reconcile outstanding calls
 and missing records before reopening. Restore quota usage or wait for
@@ -414,7 +471,7 @@ both 60 seconds after the last possible charge and the next UTC midnight
 
 If the model cannot fit with headroom on one card, stop and return the
 device. Review a smaller approved release or schedule a separate two-card
-benchmark on one host. Before adding GPU-0 for text extraction, require
+benchmark on one host. Before adding a separate host for text extraction, require
 its own release decision, source-span tests and an isolation review for
 any route between hosts. Keep a single authority for each caller's limits
 
@@ -456,4 +513,4 @@ At `bd35eb84c6`, 1,103 local gateway tests passed, including the frozen
 dependency export. Reader `528dd6a` passed 64 tests, the 28 crop geometry
 checks and the three-page archived replay. Bengali AI `5df4d308` passed five
 fixture tests and the synthetic drill. These checks used local Python
-environments. No container, GPU or cluster ran the proposed integration
+environments. Those baseline checks did not exercise the new route

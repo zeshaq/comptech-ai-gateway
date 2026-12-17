@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 from gateway.comptech import guard
 from gateway.comptech.logs import engine_worded
+from gateway.comptech.reader_policy import ReaderPolicy, reserved_model
 
 # What a clean start-up holds, seen on 12 December 2026. A change after an upstream
 # merge stops the gateway until someone looks at the new callback and adds it here.
@@ -33,8 +34,6 @@ ALLOWED_CALLBACK_CLASSES: frozenset[str] = frozenset(
     }
 )
 REQUIRED_CALLBACK_CLASSES: frozenset[str] = frozenset({"gateway.comptech.usage.UsageRecorder"})
-# general_settings as LiteLLM holds them after loading ours (it adds some of its own).
-ALLOWED_LOADED_GENERAL_SETTINGS: frozenset[str] = frozenset({"master_key", "custom_auth"})
 
 
 CALLBACK_LISTS = (
@@ -119,7 +118,7 @@ def renaming_problems(router: object, litellm_module: object | None, proxy_serve
 
 def after_start_up_problems(
     proxy_server: object, environ: Mapping[str, str], expected_models: frozenset[str], litellm_module: object | None = None,
-    expected_hosts: Mapping[str, str] | None = None,
+    expected_hosts: Mapping[str, str] | None = None, expected_reader: ReaderPolicy | None = None,
 ) -> list[str]:
     problems = guard.collect_problems(environ)
     if getattr(proxy_server, "prisma_client", None) is not None:
@@ -169,9 +168,7 @@ def after_start_up_problems(
     if logging_obj is not None and getattr(logging_obj, "alerting", None):
         problems.append("Alerting to outside services is set up.")
     general = getattr(proxy_server, "general_settings", None) or {}
-    extra_general = sorted(set(general) - ALLOWED_LOADED_GENERAL_SETTINGS)
-    if extra_general:
-        problems.append(f"The engine loaded general settings beyond the allow-list: {', '.join(extra_general)}.")
+    problems.extend(guard.general_settings_problems(general, reader=expected_reader is not None))
     from gateway.comptech import signin_hook
 
     if getattr(proxy_server, "user_custom_auth", None) is not signin_hook.user_api_key_auth:
@@ -182,11 +179,17 @@ def after_start_up_problems(
     deployments = getattr(router, "model_list", None) or []
     if not deployments:
         problems.append("No model was loaded from the settings file.")
+    if expected_reader is not None and len(deployments) != 1:
+        problems.append("Reader needs exactly one deployment.")
     loaded = set()
     for deployment in deployments:
         name = deployment.get("model_name")
         loaded.add(name)
         params = deployment.get("litellm_params") or {}
+        if expected_reader is not None:
+            problems += guard.reader_deployment_problems(params, expected_reader, environ)
+        elif reserved_model(name) or reserved_model(params.get("model")):
+            problems.append("A private Reader model cannot be loaded without a dedicated release.")
         address = params.get("api_base") or ""
         reason = guard.local_address_problem(address) if address else "it is empty"
         if reason:

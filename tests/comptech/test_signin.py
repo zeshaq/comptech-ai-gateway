@@ -4,6 +4,9 @@ import asyncio
 import base64
 import json
 import time
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Final
 
 import jwt
 import pytest
@@ -701,3 +704,57 @@ def test_limits_for_a_caller(tmp_path):
     assert gw.limits_for("platform-a/sql-helper").tokens_per_day == 7
     assert gw.limits_for("platform-a/sql-helper").requests_per_minute == 1000
     assert gw.default_max_tokens_for("platform-a/sql-helper") == 99
+
+
+@pytest.mark.parametrize("field,alternative", [("azp", "client_id"), ("client_id", "azp")])
+def test_reader_auth_rejects_conflicting_claims_and_empty_validity(
+    tmp_path: Path, field: str, alternative: str
+) -> None:
+    from tests.comptech.test_reader_policy import APP, PROFILE, reader_issuer, reader_rules
+
+    key: Final = ec_key("reader-claims")
+    public: Final = tmp_path / "issuer.json"
+    public.write_text(json.dumps(jwks(public_jwk(key, "one", "ES256"))))
+    now: Final = int(time.time())
+
+    issuer: Final = reader_issuer(overrides={"jwks_file": str(public), "application_claim": field})
+    rules: Final = reader_rules(issuer=issuer)
+    auth: Final = SignIn(signin.build_issuers(rules), master_key=MASTER)
+
+    def token(changes: Mapping[str, object]) -> str:
+        claims: Final = {
+            "service_account": True, "typ": "Bearer", "iat": now, "exp": now + 120,
+            "client_id": APP, **changes,
+        }
+        return make_token(key, "one", str(issuer["issuer"]), app=APP, alg="ES256", claims=claims)
+
+    valid: Final = token({"feature": PROFILE["feature"]})
+    assert auth.check(bearer(valid)) == Identity("north", APP)
+    payload: Final = jwt.utils.base64url_decode(valid.split(".")[1].encode())
+    duplicate: Final = jwt.api_jws.encode(
+        b'{"feature":"conflicting",' + payload[1:], key, algorithm="ES256", headers={"kid": "one"}
+    )
+    refused(auth, bearer(duplicate))
+    refused(auth, bearer(token({"exp": now})))
+    refused(auth, bearer(token({"exp": now - 1})))
+    refused(auth, bearer(token({"nbf": now + 1, "exp": now + 1})))
+    for claim in (alternative, "installation", "feature", "product"):
+        refused(auth, bearer(token({claim: "other"})), status=403)
+
+
+def test_reader_issuer_keys_cannot_be_reused_under_another_id(tmp_path: Path) -> None:
+    from tests.comptech.test_reader_policy import PROFILE, reader_issuer, reader_rules
+
+    first, second = tmp_path / "first.json", tmp_path / "second.json"
+    a, b = ec_key("reader-a"), ec_key("reader-b")
+    first.write_text(json.dumps(jwks(public_jwk(a, "key", "ES256"))))
+    second.write_text(json.dumps(jwks(public_jwk(b, "key", "ES256"))))
+    issuers: Final = [
+        reader_issuer(overrides={"jwks_file": str(first)}),
+        reader_issuer(label="south", overrides={"jwks_file": str(second)}, reader={**PROFILE, "installation": "south"}),
+    ]
+    rules: Final = {**reader_rules(), "issuers": issuers}
+    assert len(signin.build_issuers(rules)) == 2
+    second.write_text(json.dumps(jwks(public_jwk(a, "renamed", "ES256"))))
+    with pytest.raises(ValueError, match="signing key"):
+        signin.build_issuers(rules)

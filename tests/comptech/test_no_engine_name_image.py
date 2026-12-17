@@ -14,6 +14,7 @@ import re
 import pytest
 
 from gateway.comptech.answers import ROWS
+from gateway.comptech.records import RECORD_VERSION
 from tests.comptech.docker_stack import Stack, engine_name_lines, wait_for
 
 IMAGE = os.environ.get("COMPTECH_GW_IMAGE")
@@ -179,7 +180,7 @@ def test_logs_and_records_name_nothing(stack):
     assert engine_name_lines(logs) == []
     entries = stack.record_entries()
     started = [e for e in entries if e.get("entry") == "gateway_started"]
-    assert started and started[0]["record_version"] == 2
+    assert started and started[0]["record_version"] == RECORD_VERSION
     assert any(e.get("phase") == "final" and "engine_model_matches" in e for e in entries)
     assert shows_name(json.dumps(entries)) == []
 

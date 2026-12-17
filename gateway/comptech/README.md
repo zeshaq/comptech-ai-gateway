@@ -208,18 +208,66 @@ The volume must be writable by user 65532 the first time (`docker run --rm --nam
 
 **After a driver update.** Docker hands the GPU over using the CDI file `/var/run/cdi/nvidia.yaml`, which names the driver's files by version. NVIDIA's service remakes it at every boot. On this server the part that would remake it right after a driver update cannot start (its limit on file watchers is used up; plan-step-6.md, "The toolkit install"), and this server installs updates by itself. So after a driver update, either reboot, or remake the file once with `sudo systemctl start nvidia-cdi-refresh.service`, then restart the model server (`docker compose restart model` from `model-server/`). Until then the model server may fail to start, with an error naming a missing file; it never falls back to another model.
 
-## Test
+## Optional synthetic Reader test
 
-Tests live in `tests/comptech/`. Unit and repository tests need only Python with `pytest`, `starlette`, `httpx` and `pyyaml`:
+See the [plan](../../docs/comptech/plan-document-reader.md) and the
+[image test](../../tests/comptech/test_reader_image.py) for a complete
+temporary configuration. The default text stack stays unchanged. Never
+use the step 6 Compose file or its GPU tests for Reader on shared servers.
+The isolated test creates two internal networks and an unrelated peer
+network. It uses temporary TLS keys and JWTs, sends the synthetic page
+and replaces each server to check that credentials and pixels stay private.
+Run only the stand-in with a locally built image
 
 ```sh
-COMPTECH_UV=$(which uv) pytest tests/comptech
+COMPTECH_GW_IMAGE="comptech-gw:${tag:?set a local image tag}" pytest tests/comptech/test_reader_image.py
 ```
 
-The image tests run when `COMPTECH_GW_IMAGE` names a built image:
+The test gateway serves one `own` model named `reader-synthetic-<revision>`.
+The revision is 40 lowercase hexadecimal digits. Match that exact served
+name under `hosted_vllm/` and set the base to `https://<private IPv4>:<port>/v1`.
+Set `general_settings.disable_model_info_refresh: true` to stop the
+engine from probing the model. Omit `api_key` from the model settings.
+Only the private client reads `COMPTECH_GW_MODEL_API_KEY` for this trial.
+In the rules file, the model's `reader` mapping supplies `revision`,
+`certificate_pem` and the SHA-256 of the leaf certificate's DER bytes as
+`certificate_sha256`. Use a non-CA leaf with the IP in its subject
+alternative names. The gateway verifies the sole served name at startup
+and on every response. It checks the certificate on every connection
+
+Use one issuer per installation and product, separate local signing key
+sets, 60 to 300 second maximum token lifetimes, required claims
+`typ: Bearer` and `service_account: true`, empty default kinds and
+file keepers that refuse calls on failure. Each enabled application grants
+only this name and kind, leaves text retention off and maps `reader` to
+`installation`, `product`, `feature` and `fixtures`. Each fixture key maps
+to a nonempty list of approved lowercase SHA-256 hashes of the raw PNGs.
+No request reaches the text engine. The private client sends only the
+validated model, messages, JSON response format and configured answer cap
+
+The direct client records validated usage once. Ordinary text calls
+reconcile engine callbacks by caller and attempt, including late reports.
+See [version 3 records](OPERATING.md#the-record-of-every-call) before
+updating a consumer
+
+## Test
+
+Tests live in `tests/comptech/`. Use the image's Python version and
+dependencies with `pytest`, including `starlette`, `httpx`, `pyyaml`,
+`PyJWT` and `cryptography`. Leave `COMPTECH_GW_IMAGE` unset for unit tests
 
 ```sh
-COMPTECH_GW_IMAGE=comptech-gw:<tag> pytest tests/comptech
+env -u COMPTECH_GW_IMAGE COMPTECH_UV="$(command -v uv)" pytest tests/comptech
+```
+
+For the CPU image tests, name a local build and select the stand-ins
+explicitly. Setting `COMPTECH_GW_IMAGE` for the whole directory can launch
+the GPU tests on a prepared server
+
+```sh
+COMPTECH_GW_IMAGE="comptech-gw:${tag:?set a local image tag}" pytest \
+  tests/comptech/test_image.py tests/comptech/test_no_engine_name_image.py \
+  tests/comptech/test_model_server_image.py tests/comptech/test_reader_image.py
 ```
 
 They start containers on an internal Docker network (no route out) with a stub model server, a logging name server and a probe. `test_model_server_image.py` builds the step 6 stack instead (two networks, the stub in vLLM's place), starts `model-server/compose.yaml` itself with `docker compose` (with a second file that renames everything for the test run), and checks that no `datamesh-` container or Docker itself restarted during the run. `test_model_server_gpu.py` runs vLLM with the real model, as the stack file does; it is skipped, with the reason, until the GPU is reachable through CDI, the lock file and the weights volume exist and the vLLM image is present (it never pulls or downloads). Every name begins `comptech-gw-test-`. No host port is used. Each run removes exactly what it made, never by name filter and never with `prune`. Docker's own address pools are used up on this server, so test networks take a small range inside `10.247.0.0/16` (set `COMPTECH_GW_TEST_SUBNET_POOL` to change it).

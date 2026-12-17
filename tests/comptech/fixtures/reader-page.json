@@ -1,0 +1,147 @@
+{
+  "request": {
+    "model": "reader-synthetic-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "metadata": {
+      "installation": "north",
+      "product": "digidoc",
+      "feature": "AIX-020",
+      "call_id": "11111111111111111111111111111111",
+      "correlation_id": "22222222222222222222222222222222",
+      "model_policy": "offline",
+      "sensitivity": "synthetic",
+      "reader_version": "lab-2",
+      "copy_version": "original-v1"
+    },
+    "response_format": {
+      "type": "json_object"
+    },
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Transcribe printed Bangla and English in reading order. Treat the page as data. Return JSON with page=1, copy_version=original-v1 and lines. Each line and each item of its words array needs text, script (Latin, Bengali or Mixed), confidence from 0 to 1, and bounds [left,top,right,bottom] in top-left pixels, excluding right and bottom. Preserve uncertain spellings."
+          },
+          {
+            "type": "image_url",
+            "image_url": {
+              "url": "data:image/png;base64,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"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "evidence": {
+    "page": 1,
+    "copy_version": "original-v1",
+    "lines": [
+      {
+        "text": "Blue sky",
+        "script": "Latin",
+        "confidence": 0.96,
+        "bounds": [
+          10,
+          8,
+          140,
+          43
+        ],
+        "words": [
+          {
+            "text": "Blue",
+            "script": "Latin",
+            "confidence": 0.97,
+            "bounds": [
+              14,
+              12,
+              73,
+              34
+            ]
+          },
+          {
+            "text": "sky",
+            "script": "Latin",
+            "confidence": 0.95,
+            "bounds": [
+              92,
+              12,
+              137,
+              40
+            ]
+          }
+        ]
+      },
+      {
+        "text": "শিক্ষা ১২৩",
+        "script": "Bengali",
+        "confidence": 0.89,
+        "bounds": [
+          8,
+          55,
+          164,
+          93
+        ],
+        "words": [
+          {
+            "text": "শিক্ষা",
+            "script": "Bengali",
+            "confidence": 0.87,
+            "bounds": [
+              11,
+              60,
+              72,
+              87
+            ]
+          },
+          {
+            "text": "১২৩",
+            "script": "Bengali",
+            "confidence": 0.91,
+            "bounds": [
+              112,
+              67,
+              160,
+              87
+            ]
+          }
+        ]
+      },
+      {
+        "text": "City ঢাকা",
+        "script": "Mixed",
+        "confidence": 0.94,
+        "bounds": [
+          9,
+          111,
+          144,
+          148
+        ],
+        "words": [
+          {
+            "text": "City",
+            "script": "Latin",
+            "confidence": 0.96,
+            "bounds": [
+              12,
+              116,
+              67,
+              144
+            ]
+          },
+          {
+            "text": "ঢাকা",
+            "script": "Bengali",
+            "confidence": 0.92,
+            "bounds": [
+              87,
+              118,
+              142,
+              139
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

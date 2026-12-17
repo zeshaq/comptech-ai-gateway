@@ -127,6 +127,28 @@ Not licence gates, but behaviour of MIT code that decides what reaches a model. 
 - **Model weights** are a separate decision of the owner's (rule 4): Apache 2.0 or MIT only, named in `model-server/weights.lock` with their source, revision, size and licence. `fetch_weights.py` compares the licence file with the standard texts in `model-server/licences/`.
 - **NVIDIA's container toolkit** (Apache 2.0), installed on this server on the owner's word (15 December 2026, version 1.20.3), is used only to hand the GPU to the container.
 
+## Synthetic Reader trial on 17 December 2026
+
+The optional [private client](../../gateway/comptech/reader_backend.py)
+uses the existing Python TLS stack, `cryptography` and `httpx`. The
+[PNG checks](../../gateway/comptech/reader_body.py) use standard library
+base64, hashing and bounded zlib decompression. The gateway adds no package,
+paid engine feature, image fetcher or hosted provider. No OCR code or
+weights enter the image. The scripted test response is synthetic evidence
+from Reader `fec1994`
+
+Reader requires `general_settings.disable_model_info_refresh: true`.
+The [proxy startup code](../../litellm/proxy/proxy_server.py#L1759-L1776)
+checks this boolean without a licence gate. It stops the
+[router](../../litellm/router.py#L11782-L11839) from making a second
+model-list request outside the pinned client. The engine receives no
+model key in the Reader configuration
+
+The [Bengali AI handoff](plan-document-reader.md#model-handoff-with-bengali-ai)
+records why neither OCR checkpoint nor either staged Gemma snapshot
+qualifies. Keep the existing lock and licence checker unchanged. A test
+certificate, revision string or model card cannot approve weights
+
 ## Licences of third-party packages in the image, for the lawyer
 
 - `soundfile` bundles `libsndfile` under **LGPL-2.1**. LiteLLM imports it at start-up (`litellm/proxy/pass_through_endpoints/llm_provider_handlers/transcribe_passthrough_logging_handler.py:16`), so it cannot be left out without changing upstream code. It is loaded as a separate shared library, not built into our code.

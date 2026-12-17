@@ -39,14 +39,15 @@ import socket
 import ssl
 import sys
 import urllib.parse
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Final
+from typing import Final, NoReturn
 
 import yaml
 
 from gateway.comptech import engine_settings, model_rules, signin
 from gateway.comptech.egress import address_allowed, allow_names
+from gateway.comptech.reader_policy import MODEL_KEY, ReaderPolicy, reader_policy, reserved_model
 
 MASTER_KEY_ENV: Final = "COMPTECH_GW_MASTER_KEY"
 SIGNIN_FILE_ENV: Final = "COMPTECH_GW_SIGNIN_FILE"
@@ -297,6 +298,8 @@ def check_model(entry: object, environ: Mapping[str, str], resolve=None) -> list
             f"The model {label} must use a model server on our own machines ({', '.join(LOCAL_PROVIDERS)}). "
             "Turning on a hosted model is a recorded decision, not a setting."
         )
+    if reserved_model(model) and model != f"hosted_vllm/{name}":
+        problems.append("A private Reader model cannot be served under another name.")
     address = _resolve(params.get("api_base"), environ)
     if not address:
         problems.append(
@@ -340,6 +343,17 @@ def _strings(node: object):
             yield from _strings(item)
 
 
+def general_settings_problems(general: object, *, reader: bool) -> tuple[str, ...]:
+    if not isinstance(general, Mapping):
+        return ("general_settings must be a mapping.",)
+    refresh: Final = "disable_model_info_refresh"
+    if reader and general.get(refresh) is not True:
+        return ("Reader requires general_settings.disable_model_info_refresh to be true.",)
+    allowed: Final = ALLOWED_GENERAL_SETTINGS | {refresh} if reader else ALLOWED_GENERAL_SETTINGS
+    extra: Final = _unexpected(general, allowed)
+    return (f"general_settings has settings this gateway does not accept: {', '.join(extra)}.",) if extra else ()
+
+
 def check_settings(settings: object, environ: Mapping[str, str], resolve=None) -> list[str]:
     """Check the parsed settings file (config.yaml) against the environment it will run with."""
     if not isinstance(settings, Mapping):
@@ -347,7 +361,6 @@ def check_settings(settings: object, environ: Mapping[str, str], resolve=None) -
     problems: list[str] = []
     for where, node, allowed in (
         ("The settings file", settings, ALLOWED_SECTIONS),
-        ("general_settings", settings.get("general_settings") or {}, ALLOWED_GENERAL_SETTINGS),
         ("The settings file's engine section", settings.get("litellm_settings") or {}, ALLOWED_LITELLM_SETTINGS),
     ):
         if not isinstance(node, Mapping):
@@ -384,6 +397,7 @@ def check_settings(settings: object, environ: Mapping[str, str], resolve=None) -
     for entry in models:
         problems += check_model(entry, environ, resolve)
     names = [m.get("model_name") for m in models if isinstance(m, Mapping)]
+    problems.extend(general_settings_problems(general, reader=any(map(reserved_model, names))))
     if len(names) != len(set(map(str, names))):
         problems.append("Each model in model_list needs its own name.")
     elif len(names) != len({str(n).lower() for n in names}):
@@ -477,7 +491,37 @@ def check_models_match(settings: object, rules: object, environ: Mapping[str, st
     """The rules file's models section against config.yaml (step 5): the same names, each on its host."""
     if not isinstance(rules, Mapping) or not isinstance(rules.get("models"), Mapping):
         return []  # reported by the rules file's own checks
-    return model_rules.config_problems(rules["models"], config_model_hosts(settings, environ))
+    problems: Final = model_rules.config_problems(rules["models"], config_model_hosts(settings, environ))
+    if problems:
+        return problems
+    trial: Final = reader_policy(rules)
+    if isinstance(trial, str):
+        return [trial]
+    if trial is None:
+        return []
+    deployment: Final = settings["model_list"][0]["litellm_params"]
+    if "api_key" in deployment:
+        return ["Only the private Reader client may use the dedicated model key."]
+    key: Final = environ.get(MODEL_KEY, "")
+    if any(environ.get(issuer["record"]["key_env"], "") in key for issuer in rules["issuers"]):
+        return ["The Reader model must use a separate key from each record keeper."]
+    return list(reader_deployment_problems(deployment, trial, environ))
+
+
+def reader_deployment_problems(
+    params: Mapping[str, object], trial: ReaderPolicy, environ: Mapping[str, str]
+) -> tuple[str, ...]:
+    key: Final = environ.get(MODEL_KEY, "")
+    if (
+        params.get("model") != f"hosted_vllm/{trial.model}"
+        or params.get("api_base") != f"https://{trial.host}/v1"
+        or params.get("api_key") is not None
+        or not re.fullmatch(r"[!-~]{32,}", key)
+        or key.lower().startswith(REFERENCE_PREFIXES)
+        or environ.get(MASTER_KEY_ENV, "") in key
+    ):
+        return ("The Reader release requires its exact served name, private HTTPS endpoint and separate model key.",)
+    return ()
 
 
 def check_enterprise_absent(
@@ -698,7 +742,7 @@ def check_loaded(settings: object, rules: object, environ: Mapping[str, str]) ->
     return problems
 
 
-def stop(problems: list[str]) -> None:
+def stop(problems: Sequence[str]) -> NoReturn:
     """Print the refusal on the real error stream, under any wrapper logs.py put there: a refusal may name a
     setting the operator gave (LITELLM_...), and it must be shown exactly so it can be removed."""
     lines = "\n".join(f"- {p}" for p in problems)

@@ -2,6 +2,7 @@
 
 import json
 from datetime import datetime, timezone
+from typing import Final
 
 import pytest
 
@@ -176,6 +177,103 @@ def test_a_late_report_still_counts(sent):
     refused(lim.reserve, A, 400)  # 700 counted for the day
 
 
+def test_delayed_duplicate_does_not_debit_another_minute_or_the_day() -> None:
+    lim, clock, _ = make(tpm=1000, tpd=1000)
+    rid: Final = lim.reserve(A, 250)
+    lim.report(rid, 100)
+    lim.end(rid, 200)
+    clock.now += limits.REPORT_GRACE_SECONDS + 1
+    lim.sweep()
+    clock.now += 121
+    lim.report(rid, 100)
+    lim.reserve(A, 900)
+    assert refused(lim.reserve, A, 1).limit == "tokens_per_day"
+
+
+def test_matching_totals_on_distinct_engine_attempts_still_add() -> None:
+    lim, _, _ = make(tpm=1000)
+    rid: Final = lim.reserve(A, 900)
+    base: Final = {"id": "reused", "metadata": {"user_api_key_alias": A}}
+    for attempt in ("first", "second", "first"):
+        lim.report(rid, 100, record={**base, "litellm_call_id": attempt})
+    lim.reserve(A, 800)
+    assert refused(lim.reserve, A, 1).limit == "tokens_per_minute"
+
+
+def test_attempt_identity_survives_a_result_id_change_but_not_a_new_start_time() -> None:
+    lim, _, _ = make(tpm=1000)
+    rid: Final = lim.reserve(A, 900)
+    base: Final = {"litellm_call_id": "one", "metadata": {"user_api_key_alias": A}}
+    for started, identifier in ((1, "one"), (1, "response"), (2, "response")):
+        lim.report(rid, 100, record={**base, "startTime": started, "id": identifier})
+    lim.reserve(A, 800)
+    assert refused(lim.reserve, A, 1).limit == "tokens_per_minute"
+
+
+def test_other_and_missing_aliases_cannot_release_a_reservation_without_a_ledger() -> None:
+    lim, _, _ = make(tpm=1000)
+    rid: Final = lim.reserve(A, 900)
+    for metadata in ({}, {"user_api_key_alias": B}):
+        lim.report(rid, 10, record={"metadata": metadata})
+    assert refused(lim.reserve, A, 101).limit == "tokens_per_minute"
+
+
+def test_anonymous_reports_only_collapse_exact_replays() -> None:
+    lim, _, _ = make(tpm=1000)
+    rid: Final = lim.reserve(A, 900)
+    for response in ("first", "other", "first"):
+        lim.report(rid, 100, record={"response": response, "metadata": {"user_api_key_alias": A}})
+    lim.reserve(A, 800)
+    assert refused(lim.reserve, A, 1).limit == "tokens_per_minute"
+
+
+def test_a_charge_cannot_change_after_its_receipt_expires_between_sweeps() -> None:
+    lim, clock, _ = make(tpm=1000, tpd=1000)
+    rid: Final = lim.reserve(A, 900)
+    lim.end(rid, 200)
+    clock.now += limits.REPORT_GRACE_SECONDS
+    lim.sweep()
+    clock.now += limits.CLOSED_MEMORY_SECONDS - 1
+    lim.report(rid, 150)
+    clock.now += 1
+    lim.report(rid, 200)
+    lim.reserve(A, 850)
+    assert refused(lim.reserve, A, 1).limit == "tokens_per_day"
+
+
+def test_invalid_reservation_cannot_rewrite_the_first_charge() -> None:
+    lim, _, _ = make(tpm=1000)
+    lim.reserve(A, 900)
+    for invalid in (True, 1.0, "1"):
+        lim.report(invalid, 10)
+    assert refused(lim.reserve, A, 101).limit == "tokens_per_minute"
+
+
+def test_only_verified_reader_usage_can_replace_a_reader_reservation() -> None:
+    lim, _, _ = make(tpm=1000, tpd=1000)
+    rid: Final = lim.reserve(A, 900, reader=True)
+    lim.report(rid, 1, record={"id": "engine-report"})
+    assert refused(lim.reserve, A, 101).limit == "tokens_per_minute"
+    lim.report(rid, 140)
+    lim.report(rid, 140)
+    lim.end(rid, 200)
+    lim.report(rid, 1, record={"id": "late-report"})
+    lim.reserve(A, 860)
+    assert refused(lim.reserve, A, 1).limit == "tokens_per_minute"
+
+
+@pytest.mark.parametrize(("status", "day_charge"), [(408, 900), (499, 900), (200, 900), (500, 0)])
+def test_reader_without_usage_has_a_known_final_charge(status: int, day_charge: int) -> None:
+    lim, clock, _ = make(tpm=1000, tpd=1000)
+    rid: Final = lim.reserve(A, 900, reader=True)
+    lim.report(rid, 0)
+    lim.end(rid, status)
+    assert refused(lim.reserve, A, 101).limit == "tokens_per_minute"
+    clock.now += limits.WINDOW_SECONDS
+    lim.reserve(A, 1000 - day_charge)
+    assert refused(lim.reserve, A, 1).limit == ("tokens_per_day" if day_charge else "tokens_per_minute")
+
+
 def test_midnight_charges_the_day_the_call_started(sent):
     before_midnight = datetime(2026, 12, 12, 23, 59, 50, tzinfo=timezone.utc).timestamp()
     lim, clock, wall = make(tpm=100_000, tpd=1000, wall_start=before_midnight)
@@ -186,6 +284,22 @@ def test_midnight_charges_the_day_the_call_started(sent):
     lim.reserve(A, 1000)  # the new day is untouched by the old day's call
     e = refused(lim.reserve, A, 1)
     assert e.limit == "tokens_per_day" and 1 <= e.retry_after <= 86400
+
+
+def test_midnight_keeps_the_original_day_total_until_corrections_settle() -> None:
+    lim, clock, wall = make(tpm=10_000, tpd=1000, wall_start=86_399)
+    first: Final = lim.reserve(A, 100)
+    rid: Final = lim.reserve(A, 250)
+    lim.end(first, 200)
+    lim.end(rid, 200)
+    clock.now += 152
+    wall.now += 152
+    lim.sweep()
+    lim.report(rid, 150)
+    lim.reserve(A, 1000)
+    wall.now -= 152
+    lim.reserve(A, 750)
+    assert refused(lim.reserve, A, 1).limit == "tokens_per_day"
 
 
 def test_reports_that_are_not_numbers_are_ignored(sent):

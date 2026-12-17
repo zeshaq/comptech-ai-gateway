@@ -1,6 +1,8 @@
 """The outermost layer of the Comptech gateway: what a request may contain.
 
-Every request passes through ``RequestFilter`` before LiteLLM sees it:
+Every request passes through ``RequestFilter``. A dedicated synthetic Reader
+grant uses reader_route.py and a pinned HTTPS client. Only the text gateway
+forwards model calls to LiteLLM.
 
 - **Paths:** only the exact paths in allowlist.py; anything else is 404.
 - **Methods:** POST for model calls, GET for the model list and the probes; anything else is 405.
@@ -12,7 +14,7 @@ Every request passes through ``RequestFilter`` before LiteLLM sees it:
 - **Headers:** only a short list reaches LiteLLM; every other header is dropped.
   LiteLLM reads many headers of its own (``x-litellm-model``, ``x-litellm-tags``,
   ``x-litellm-user-id``, other key headers, ``origin`` for browser access, ...).
-- **Bodies of model calls:** JSON only, not compressed, at most
+- **Bodies of text model calls:** JSON only, not compressed, at most
   ``COMPTECH_GW_MAX_BODY_BYTES`` (10 MB by default), and checked field by field
   and value by value against body_rules.py: only standard OpenAI fields, only
   text messages, only function tools, and ``model`` must be text. LiteLLM accepts
@@ -33,6 +35,8 @@ Every request passes through ``RequestFilter`` before LiteLLM sees it:
 A refusal is a plain JSON answer; the request never reaches LiteLLM.
 """
 
+import asyncio
+import io
 import json
 import math
 import os
@@ -50,7 +54,11 @@ from gateway.comptech.body_rules import BodyError, check_body
 from gateway.comptech.limits import Limiter, LimitError, estimate
 from gateway.comptech.logs import own_line
 from gateway.comptech.model_rules import ModelRules
-from gateway.comptech.signin import SignIn, SignInError
+from gateway.comptech.reader_backend import ReaderBackend
+from gateway.comptech.reader_body import MAX_BODY_BYTES as READER_MAX_BODY_BYTES
+from gateway.comptech.reader_route import Admission, Denied, Interrupted, ReaderRoute, deadline_for, while_connected
+from gateway.comptech.records import Ledger
+from gateway.comptech.signin import Identity, SignIn, SignInError
 from gateway.comptech.signin_hook import RESERVATION_SCOPE_KEY, SCOPE_KEY
 
 DEFAULT_MAX_BODY_BYTES: Final = 10_000_000
@@ -87,7 +95,8 @@ assert MODEL_LIST_PATHS <= GET_PATHS
 
 class _Refusal(Exception):
     def __init__(self, status: int, message: str, identity=None, retry_after: int | None = None,
-                 reason: str | None = None, model: str | None = None, model_kind: str | None = None) -> None:
+                 reason: str | None = None, model: str | None = None, model_kind: str | None = None,
+                 call_id: str | None = None) -> None:
         self.status = status
         self.message = message
         self.identity = identity
@@ -95,6 +104,7 @@ class _Refusal(Exception):
         self.reason = reason  # a short category for the record of a refusal
         self.model = model  # model-rules refusals: a model of the caller's platform, never the caller's own text
         self.model_kind = model_kind
+        self.call_id = call_id
 
 
 def _limit_refusal(error: LimitError, identity) -> "_Refusal":
@@ -217,6 +227,8 @@ async def _send_refusal(send: Send, refusal: _Refusal) -> None:
             extra.append((b"www-authenticate", b"Bearer"))
         if refusal.retry_after is not None:
             extra.append((b"retry-after", str(int(refusal.retry_after)).encode()))
+        if refusal.call_id:
+            extra.append((b"x-comptech-call-id", refusal.call_id.encode()))
         await _send_json(
             send,
             refusal.status,
@@ -229,7 +241,8 @@ class RequestFilter:
     def __init__(
         self, inner: ASGIApp, *, rules: ModelRules, signin: SignIn, max_body_bytes: int | None = None,
         limiter: Limiter | None = None,
-        ledger=None,
+        ledger: Ledger | None = None,
+        reader_backend: ReaderBackend | None = None,
     ) -> None:
         if not isinstance(rules, ModelRules):
             raise TypeError("The request filter needs the model rules: there is no 'no rules means allow'.")
@@ -238,15 +251,21 @@ class RequestFilter:
         self.signin = signin
         self.limiter = limiter
         self.ledger = ledger  # records.Ledger (step 4)
+        self.reader = (
+            ReaderRoute(rules.reader, reader_backend.complete, limiter, ledger)
+            if rules.reader is not None and reader_backend is not None and ledger is not None and limiter is not None
+            and reader_backend.model == rules.reader.model and reader_backend.host == rules.reader.host else None
+        )
         # Nothing is served until main.py's start-up checks have passed (set there).
         # With uvicorn's lifespan switched off they never run, so every answer stays 503.
         self.ready = False
         self.stop_reason: str | None = None
-        self.max_body_bytes = (
+        configured_max: Final = (
             max_body_bytes
             if max_body_bytes is not None
             else int(os.environ.get("COMPTECH_GW_MAX_BODY_BYTES", DEFAULT_MAX_BODY_BYTES))
         )
+        self.max_body_bytes = min(configured_max, READER_MAX_BODY_BYTES) if rules.reader else configured_max
 
     def stop_serving(self, reason: str) -> None:
         """Answer 503 from now on, with this reason. The probes say so too, so the platform restarts us."""
@@ -269,6 +288,25 @@ class RequestFilter:
         counted: list = []  # (caller, second) of a counted request, handed back if the call is refused
         try:
             identity, data, body_bytes = await self._check(scope, receive, counted)
+            if isinstance(data, Admission):
+                if self.reader is None:
+                    raise _Refusal(503, "The private Reader is unavailable.", identity, reason="reader_unavailable")
+                try:
+                    result: Final = await self.reader.handle(
+                        data, receive, lambda: self._read_body(receive), counted.clear
+                    )
+                except LimitError as e:
+                    raise _limit_refusal(e, identity) from None
+                except _Refusal as refusal:
+                    refusal.identity = identity
+                    raise
+                if isinstance(result, Denied):
+                    raise _Refusal(
+                        result.status, result.message, identity, reason=result.reason, call_id=result.call_id
+                    )
+                if result is not None:
+                    await result(scope, receive, send)
+                return
             body = None
             if data is not None:
                 tokens = 0
@@ -282,7 +320,11 @@ class RequestFilter:
                     except LimitError as e:
                         raise _limit_refusal(e, identity) from None
                 if self.ledger is not None and reservation is not None:
-                    await self._write_ahead(reservation, identity, scope["path"], data)
+                    await self._write_ahead(reservation, identity, scope["path"], data, tokens, receive)
+        except asyncio.CancelledError:
+            for caller, second in counted:
+                self.limiter.forget_request(caller, second)
+            raise
         except _Refusal as refusal:
             for caller, second in counted:  # a refused call is not counted as a request
                 self.limiter.forget_request(caller, second)
@@ -300,7 +342,8 @@ class RequestFilter:
                 _log_refusal(refusal.status, f"model rules: {refusal.reason}{model}", refusal.identity)
             elif refusal.identity is not None and not signin_refusal and refusal.status != 429:
                 _log_refusal(refusal.status, _LOGGED_REASONS.get(refusal.status, "refused"), refusal.identity)
-            await _send_refusal(send, refusal)
+            if refusal.status != 499:
+                await _send_refusal(send, refusal)
             return
         if data is None and identity is not None and scope["path"] in MODEL_LIST_PATHS:
             await _send_json(send, 200, self.rules.model_list(identity.name))
@@ -358,6 +401,11 @@ class RequestFilter:
             raise _Refusal(404, "Not Found")
         if scope.get("query_string"):
             raise _Refusal(400, "Query strings are not accepted by this gateway.")
+        if self.rules.reader is not None and path not in PROBE_PATHS:
+            if scope.get("scheme") != "https" or scope.get("raw_path", path.encode()) != path.encode():
+                raise _Refusal(403, "Reader needs the exact private HTTPS route.")
+            if any(name.lower() in (b"forwarded", b"x-forwarded-proto") for name, _ in scope.get("headers", ())):
+                raise _Refusal(403, "Reader requires a direct HTTPS connection.")
         identity = None if path in PROBE_PATHS else self._sign_in(scope)
         if identity is not None and self.ledger is not None and self.ledger.gate_closed(identity.name):
             raise _Refusal(503, KEEPER_DOWN, identity, reason="keeper_unavailable")  # before counting or reading
@@ -391,8 +439,17 @@ class RequestFilter:
         if encoding != "identity":
             raise _Refusal(415, "Compressed request bodies are not accepted by this gateway.")
         declared = _header(scope, b"content-length")
-        if declared is not None and (not declared.isdigit() or int(declared) > self.max_body_bytes):
+        if declared is not None and (not re.fullmatch("[0-9]{1,20}", declared) or int(declared) > self.max_body_bytes):
             raise _Refusal(413, "The request body is too large.")
+        if self.rules.reader is not None:
+            grant: Final = self.rules.reader.grants.get(identity.name)
+            if grant is None or self.rules.check(identity.name, self.rules.reader.model) is not None:
+                raise _Refusal(403, "This application has no Reader grant.", reason="no_models_allowed")
+            deadline: Final = deadline_for(scope)
+            if isinstance(deadline, Denied):
+                raise _Refusal(deadline.status, deadline.message, reason=deadline.reason)
+            cap: Final = self.signin.default_max_tokens_for(identity.name)
+            return identity, Admission(identity.name, grant, deadline, cap), 0
         body = await self._read_body(receive)
         # Parsing a large body takes time; keep it off the event loop that serves other calls.
         data = await run_in_threadpool(check_and_parse, path, body)
@@ -401,12 +458,32 @@ class RequestFilter:
             raise _rules_refusal(refusal, identity)  # before any limit is reserved or anything is recorded in advance
         return identity, data, len(body)
 
-    async def _write_ahead(self, reservation: int, identity, path: str, data: dict) -> None:
+    async def _write_ahead(
+        self, reservation: int, identity: Identity, path: str, data: Mapping[str, object], tokens: int, receive: Receive
+    ) -> None:
         """Write the record before the call. If the keeper cannot take it and the platform refuses in that
         case (the default), give the call's limits back and refuse it."""
-        model = data.get("model", "")
-        if await self.ledger.start(reservation, identity.name, model, BODY_KINDS[path], data,
-                                   model_kind=self.rules.kind_of(model), model_host=self.rules.host_of_model(model)):
+        model: Final = str(data.get("model", ""))
+        try:
+            ack: Final = await while_connected(
+                receive,
+                lambda _: self.ledger.start(
+                    reservation, identity.name, model, BODY_KINDS[path], data,
+                    model_kind=self.rules.kind_of(model), model_host=self.rules.host_of_model(model),
+                    reserved_tokens=tokens,
+                ),
+            )
+        except asyncio.CancelledError:
+            self.limiter.cancel(reservation)
+            if not self.ledger.cancel_before_dispatch(reservation, 499):
+                self.ledger.refused(identity.name, "cancelled_before_dispatch", 499)
+            raise
+        if isinstance(ack, Interrupted):
+            self.limiter.cancel(reservation)
+            closed: Final = self.ledger.cancel_before_dispatch(reservation, ack.value)
+            reason: Final = "write_ahead_failed" if closed else "cancelled_before_dispatch"
+            raise _Refusal(ack.value, "The client went away.", identity, reason=reason)
+        if ack:
             return
         platform = self.ledger.platform_of(identity.name)
         if platform.refuse:
@@ -428,19 +505,20 @@ class RequestFilter:
             raise _Refusal(e.status, e.message) from None
 
     async def _read_body(self, receive: Receive) -> bytes:
-        chunks: list[bytes] = []
-        size = 0
+        body: Final = io.BytesIO()
         while True:
-            message = await receive()
+            try:
+                message: Final = await receive()
+            except OSError:
+                raise _Refusal(499, "The client went away.") from None
             if message["type"] == "http.disconnect":
-                raise _Refusal(400, "The client went away.")
-            chunk = message.get("body", b"")
-            size += len(chunk)
-            if size > self.max_body_bytes:
+                raise _Refusal(499, "The client went away.")
+            chunk: Final = message.get("body", b"")
+            if body.tell() + len(chunk) > self.max_body_bytes:
                 raise _Refusal(413, "The request body is too large.")
-            chunks.append(chunk)
+            body.write(chunk)
             if not message.get("more_body", False):
-                return b"".join(chunks)
+                return body.getvalue()
 
 
 def _replay(body: bytes, receive: Receive) -> Callable[[], Awaitable[Message]]:

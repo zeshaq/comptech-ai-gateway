@@ -12,6 +12,11 @@ of the four staged snapshots qualifies. Keep live traffic closed
 
 ## Next development plan
 
+The [LiteLLM assessment](litellm-reuse.md) tested the built-in chat provider
+and minute limiter against the printed fixture. Keep the existing text route
+and the pinned trial client. Any replacement has to check the raw reply
+before the provider fills in missing fields
+
 The [gateway roadmap](roadmap.md) covers the product handoffs and the
 decisions for the first release. Start the first two tasks below in
 parallel. Keep working with the stand-in

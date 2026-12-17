@@ -32,6 +32,11 @@ The signed trial proved the exchange with scripted answers on whole pages
 and line crops. Model accuracy and deployment controls can be tested in
 parallel. The synthetic trial grants no access to real documents
 
+The [LiteLLM comparison](litellm-reuse.md) found that its private chat
+provider can carry the page. Reader still needs checks on the original
+reply and a daily token limit for ordinary calls. Keep one set of charges
+per application while testing the signed client on the private network
+
 | Stage | Owner | Evidence needed to move on |
 | --- | --- | --- |
 | Now, model evaluation | Bengali AI with the owner | Confirm a candidate and its licence. Agree minimum accuracy with callers before testing held-out pages. Measure Bangla, English, mixed lines and word positions separately. Require actual usage, scores and the correct copy version |

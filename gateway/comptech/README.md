@@ -223,6 +223,24 @@ Run only the stand-in with a locally built image
 COMPTECH_GW_IMAGE="comptech-gw:${tag:?set a local image tag}" pytest tests/comptech/test_reader_image.py
 ```
 
+To include the [signed network trial](../../docs/comptech/plan-document-reader.md#signed-network-results),
+point the test at a local Document Reader repository containing commit
+`a600ef3`. It verifies the committed files before starting containers
+and ignores uncommitted work. Allow about four minutes for the signed
+test. It waits for three real quota windows to clear
+
+```sh
+COMPTECH_GW_IMAGE="comptech-gw:${tag:?set a local image tag}" \
+COMPTECH_GW_READER_REPO="$HOME/comptech-document-reader" \
+  python3 -m pytest --confcutdir=tests/comptech tests/comptech/test_reader_image.py -k signed_reader
+```
+
+The temporary grant allows 10 requests and 80,000 tokens per rolling
+minute and 240,000 tokens per UTC day for each test application. The
+test reads the records again after restarting with both grants disabled.
+It removes its keys and records on exit. Never reuse these grants for
+live traffic
+
 The test gateway serves one `own` model named `reader-synthetic-<revision>`.
 The revision is 40 lowercase hexadecimal digits. Match that exact served
 name under `hosted_vllm/` and set the base to `https://<private IPv4>:<port>/v1`.

@@ -1,11 +1,10 @@
 # Document Reader and private multimodal inference
 
 **Local status on 17 December 2026.** The six gateway steps are complete.
-Reader's separate signed client and gateway `b4fc4563b1` exchanged five
-synthetic page versions and 28 printed line crops over two HTTPS hops
-with pinned certificates. Each accepted call has its own ID and charge.
-The stand-in returned prewritten answers. The shipped rules still allow
-text only
+Reader `a600ef3` and Gateway runtime `b4fc4563b1` passed the
+[signed network trial](#signed-network-results). Both applications read
+six invented pages through the isolated gateway. The model stand-in
+returned prewritten answers. The shipped rules still allow text only
 
 **The next decision is which vision release to evaluate offline.** None
 of the four staged snapshots qualifies. Keep live traffic closed
@@ -18,15 +17,14 @@ and the pinned trial client. Any replacement has to check the raw reply
 before the provider fills in missing fields
 
 The [gateway roadmap](roadmap.md) covers the product handoffs and the
-decisions for the first release. Start the first two tasks below in
-parallel. Keep working with the stand-in
-until both pass. Use the [local checks](#review-and-local-checks-on-17-december-2026)
-as the baseline for each change
+decisions for the first release. Use the [local checks](#review-and-local-checks-on-17-december-2026)
+as the baseline for each change. Keep the stand-in until the owner and
+Bengali AI qualify a candidate
 
 | Order and owner | Work | Ready to proceed when |
 | --- | --- | --- |
 | 1A. Owner and Bengali AI | Select an eligible candidate and repeat the [offline evaluation](#model-handoff-with-bengali-ai) | The approved package, actual usage and native Reader answers pass the licence, word position, score, copy version and quality checks |
-| 1B. Reader and Gateway | Exercise the signed client on an isolated front network. Agree page budgets, cancellation handling and receipt storage | Both callers pass [gates 1 through 5 and 7](#done-when) with file keepers. Their grants can be revoked independently. Include gate 6 only for line trials |
+| 1B. Reader and Gateway | Signed network and development budget checks completed with the stand-in | Repeat [gates 1 through 7](#done-when) on the intended deployment. Agree on recovery and limits before reopening access |
 | 2. Gateway and Bengali AI | Bind the verified lock, launcher, serving image, certificate and [response format](#resolve-the-model-server-protocol-before-using-a-gpu) to one release | A changed file, name, peer, launch argument or reply fails closed. The stock text stack stays separate |
 | 3. Gateway and GPU operator | Run a supervised [one-card trial](#commission-one-private-trial) with synthetic pages on one host | Measured quality, resource use, isolation, cancellation and rollback pass. The operator confirms teardown and returns the device |
 | 4. Product and platform owners | Review the intended data, deployment, application grants, record retention and quota recovery | A separate release decision names the approved image and model, callers, limits and rollback target. The synthetic grant never authorises real data |
@@ -35,6 +33,91 @@ This is a gateway follow-up to steps 1 through 6. [Step 7 in the original
 order](../../CLAUDE.md#the-order-of-work) belongs to [DataMesh milestone
 20](datamesh-integration.md). Joining Reader to DataMesh is separate work
 in milestone 26
+
+### Task 1B, signed client on the private test network
+
+Use Reader `a600ef3` unchanged. Keep its two-second page deadline, leaf
+pin and loopback address check. Use separate isolated networks, temporary
+keys, invented pages and a scripted model. Keep the shipped settings,
+live grants and GPU servers unchanged
+
+| Task | Done when |
+| --- | --- |
+| 1. Connect the signed client | Verify the local Reader export before running it. Both identities work over TLS. A wrong identity, trust anchor or pin cannot send a page. Reader cannot reach the model directly |
+| 2. Exercise a development budget | Test 10 requests and 80,000 tokens per rolling minute and 240,000 tokens per UTC day per application. Check exact limits and one over, all six pages for each caller, a mid-page 429 and a fresh attempt. Retain completed receipts without partial text |
+| 3. Recover after cancellation | Cancel during a confirmed fourth crop. Observe the model connection close. Match each attempt to its own file entries, including the full reservation for an unresolved call. Restart with grants closed, verify the original records and refuse further dispatch |
+| 4. Review the evidence | Check logs, records and denials for content and credentials. Review the tests independently and repeat them after fixes. Document which results require a real model or persistent quotas |
+
+### Signed network results
+
+The [image test](../../tests/comptech/test_reader_image.py) at
+`38b6b327f4` verifies a
+27-file export from Reader commit
+`a600ef3062d30e434b1e46a37263ea1dcc478d2d`. It reads local Git objects
+without fetching or importing the checkout. Reader runs in its own
+container. Its loopback TCP listener copies encrypted bytes to exactly
+one address on the application network. Gateway terminates TLS. Reader
+checks the gateway certificate for `127.0.0.1` and verifies the original
+leaf fingerprint. An untrusted leaf failed the handshake. A trusted
+replacement passed the handshake and received no HTTP bytes
+
+I ran the [local command](../../gateway/comptech/README.md#optional-synthetic-reader-test)
+on a CPU image built offline from the cached `bd35eb84c6` image with
+the current gateway package recompiled. All 24 gateway Python sources
+matched `b4fc4563b1`. The signed client also passed its nine standalone
+checks in a container with no network
+
+Both applications used separate caller and service signing keys. Wrong
+audiences, a conflicting caller and all 12 page attempts at the sample
+limit of three requests stopped before connection. Only Gateway could
+reach the private HTTPS stand-in. A separate observer read the two files
+without a network. No ports were published
+
+All 72 ordered pairs of the six pages, including repeats, fit the
+development budget in Reader preflight with an empty minute. The network
+run used four real rolling windows in one Gateway process. Each caller
+completed the six pages in 28 calls, reserving 122,398 tokens before
+corrections. Reader returned all 110 labelled words per caller. The
+test rotated the original word rectangles back to the prepared page
+and matched each label. The totals below include partial pages and retries
+
+| Caller | Model calls | Scripted usage on 38 answers | Reservation held on the fourth crop | Charged tokens |
+| --- | ---: | ---: | ---: | ---: |
+| digidoc | 39 | 456 | 4,659 on cancellation | 5,115 |
+| DataMesh | 39 | 456 | 4,187 at the deadline | 4,643 |
+
+Each caller completed two four-line pages, then two more crops. The
+eleventh request got 429 without a model call. Reader returned those two
+receipts and no partial text. The next attempt kept the correlation ID
+and used a fresh call ID and crop versions. A separate clock-controlled
+[route test](../../tests/comptech/test_reader_route.py#L416-L491) at
+`5a5df26a7b` checked exact request, minute and UTC day limits, one over
+each limit, refunds on refusal and a rolling minute across midnight
+
+The observer saw each fourth crop's write-ahead entry before interruption.
+Both upstream connections closed. Gateway records 499 if Reader leaves
+first. When the gateway deadline expires first, it records 504 for the
+caller and 408 for the upstream operation. An externally cancelled Reader
+task returns no receipt list. Match its caller, call ID, correlation ID and line
+index in that issuer's file to recover the gateway IDs. Keep a missing
+usage report charged at the reservation. A new attempt incurs new charges
+
+All 78 model calls had distinct gateway IDs and 156 matching entries.
+The test matched the keyed fingerprints and found no credential, image
+or line text markers in the logs or records.
+The observer verified the original files were intact after a clean stop
+and restart. Both applications got 403 after revocation. The only new
+model request was the startup model list. The files survive this restart.
+The limiter starts empty. Keep grants closed until balances are restored
+or both the previous rolling minute and UTC day have expired. A hard
+stop can still lose queued final records
+
+In a separate disposable check, the stand-in padded its JSON answers
+with spaces. Each application accepted four Gateway replies totalling
+262,144 bytes. One extra byte in the fourth reply produced
+`invalid_reply` with no partial reading. Reader retained all four IDs
+and three usage reports. The fourth ID matched the charge in the file.
+The scripted usage says nothing about real model cost or OCR accuracy
 
 ## What the six steps give us
 
@@ -115,15 +198,16 @@ request at a time. A busy trial returns 503 without queuing more work.
 Closing a request releases the slot. Only a model-side check can establish
 when GPU work stops
 
-Reader `6471416` has a separate loopback client in `bench/bridge/client.py`.
+Reader has a separate loopback client in `bench/bridge/client.py`.
 It checks the incoming caller, pins the gateway before sending a distinct
 signed service token, supplies one deadline and checks both receipt headers
 and the evidence. The original scripted lab is unchanged. The signed client
 accepts only `127.0.0.1` and a synthetic revision of 40 lowercase `a` digits.
-Before a private network trial, Reader must independently pin the approved
-model name and revision, bind its service to the approved gateway address,
-provision the two identities and repeat the pin and audience checks on
-the isolated front network
+The [network test](#signed-network-results) preserves that restriction
+with a fixed TCP listener. Before using a real model, Reader must
+independently pin its approved name and revision, bind the service to
+the approved gateway address, provision both identities and repeat the
+pin and audience checks
 
 Reader owns the page limits, grouping and coordinate checks. Gateway checks
 and accounts for one explicitly granted crop per request. A digest for a
@@ -162,7 +246,8 @@ stayed with its caller and verified each prompt fingerprint with that
 caller's record key. It caught four faults in disposable builds, a shared key,
 a copied correlation ID, acceptance of another issuer's identity and a
 model still visible after revocation. The test uses a gateway probe.
-It leaves the signed Reader client on loopback
+The [separate signed test](#signed-network-results) uses Reader's
+own client and two distinct application names
 
 ## Implementation and acceptance criteria
 
@@ -424,9 +509,9 @@ Before the first crop, check the whole page's request and token needs
 against the agreed test budget using the real model name and wire sizes.
 Skip pages that cannot fit. Reader's preflight reserves nothing. Keep the
 gateway limits on each call. The six pages need up to five calls in a
-fresh minute. Agree a dedicated budget or review a separate batch
-contract before trying these pages live. Five requests cannot cover a
-32-line page
+fresh minute. The development allowance of ten requests cannot cover an
+11-line page. Agree a live budget or review a separate batch contract
+that preserves crop identities and charges before trying longer pages
 
 Send one crop at a time. Check the remaining shared deadline and 256 KiB
 reply budget before each connection. Require distinct gateway IDs, verified
@@ -643,7 +728,7 @@ nodes. Repeat the denial and rollback checks with enforced network policy
 and observed traffic. Do not assume the Ubuntu hosts are cluster nodes.
 Reader's proposed hosted comparison is outside this private track. Even
 synthetic hosted access still needs the separate masking work and recorded
-decision in [step 5](plan-step-5.md). No relay or hosted fallback
+decision in [step 5](plan-step-5.md). No model relay or hosted fallback
 
 ## Done when
 

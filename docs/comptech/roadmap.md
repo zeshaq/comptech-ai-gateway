@@ -28,19 +28,21 @@ exact release and its usage. A refused or incomplete page returns no
 partial reading. Another application cannot retrieve its text or spend
 its quota
 
-The signed trial proved the exchange with scripted answers on whole pages
-and line crops. Model accuracy and deployment controls can be tested in
-parallel. The synthetic trial grants no access to real documents
+The [signed network trial](plan-document-reader.md#signed-network-results)
+passed with scripted line readings for both applications. Reader kept
+receipts when a page hit its request limit. Gateway kept the full charge
+for each interrupted crop with unknown usage. Both grants stayed closed
+after restart. No real documents or GPUs were involved
 
 The [LiteLLM comparison](litellm-reuse.md) found that its private chat
 provider can carry the page. Reader still needs checks on the original
 reply and a daily token limit for ordinary calls. Keep one set of charges
-per application while testing the signed client on the private network
+per application
 
 | Stage | Owner | Evidence needed to move on |
 | --- | --- | --- |
 | Now, model evaluation | Bengali AI with the owner | Confirm a candidate and its licence. Agree minimum accuracy with callers before testing held-out pages. Measure Bangla, English, mixed lines and word positions separately. Require actual usage, scores and the correct copy version |
-| Now, private integration | Document Reader and Gateway | Run the signed Reader client on the isolated application network. Verify both callers, separate file records, deadlines, receipt recovery and revocation. Agree on a page budget before enabling line calls |
+| Now, recovery before reopening | Gateway and application owners | Agree who reconciles interrupted jobs, saves the result once and restores each balance. The private trial recovered the receipts from files. Restart still clears the counters |
 | Next, one verified release | Gateway with Bengali AI | Pin the weights, processor, template, serving image, settings and certificate together. Reject a changed lock or endpoint before sending a page. Withhold replies until the model identity and response format match |
 | Then, a supervised trial | Gateway and the GPU operator | Reserve one L40S on one host. Run synthetic pages through the whole path. Measure quality, latency, memory and cancellation. Demonstrate rollback and return the device |
 | Before live use | Product and platform owners | Approve data classes, callers, limits, retention and recovery. Record the approved image, model and rollback target. Repeat the checks on that deployment. Require legal review of licences before bank use |
@@ -54,11 +56,12 @@ vision weights. The text service disables vision. The two Bangla OCR
 models remain offline under the weight policy. Scripted scores and boxes
 cannot qualify any candidate
 
-**What should one page cost?** The six line examples each require four
-or five requests. The sample limit of three per minute blocks every one.
-Five worked in isolated tests. That result sets no live quota. Agree on
-both request and token limits using measured usage. Counters live in one
-process and reset on restart. Reconcile them before reopening access
+**What should one page cost?** Each of the six printed examples took four
+or five requests. In the trial, each application had 10 requests and
+80,000 tokens per rolling minute, plus 240,000 tokens per UTC day.
+Every pair fit an empty minute. A third page could run out of requests
+partway through. Measure usage on the approved candidate before setting
+live limits or adding another pass. The shipped limits have not changed
 
 **How do we use the two servers?** Start on a single released device.
 Check the full GPU identity, current jobs and lock with Bengali AI first.
@@ -81,7 +84,7 @@ handwriting and other Reader operations each need their own evidence and
 release decision
 
 This sequence aligns with Document Reader's `docs/roadmap.md` at
-`16af5ef` and Bengali AI's `docs/ROADMAP.md` at `0a9cbe6`.
+`a600ef3` and Bengali AI's `docs/ROADMAP.md` at `0a9cbe6`.
 For implementation details see the [Reader acceptance checks](plan-document-reader.md#done-when),
 [operating guide](../../gateway/comptech/OPERATING.md) and
 [feature and weight licences](feature-licences.md)

@@ -96,7 +96,7 @@ this comparison
 For the input use `json.dumps(fixture["request"]).encode()` and the
 fixture digest from the [Reader test](../../tests/comptech/test_reader_route.py#L37-L45).
 Run `parse_reader` and `estimate` as in the route. Send the resulting
-body to the [HTTPS stand-in](../../tests/comptech/test_reader_backend.py#L81-L108)
+body to the [HTTPS stand-in](../../tests/comptech/test_reader_backend.py#L84-L111)
 with each client. For the SDK only, prefix the model with `hosted_vllm/`
 and point `api_base` at the stand-in's `/v1`. Check the captured JSON
 and compare the SDK's public response fields with the control after
@@ -111,7 +111,7 @@ using an in-memory `DualCache`. Compare admission with a fresh gateway
 
 ## Regression checks
 
-The [route test](../../tests/comptech/test_reader_route.py#L216-L251)
+The [route test](../../tests/comptech/test_reader_route.py#L231-L266)
 requires a 502, the public error alone, no verified revision and one
 linked pair of records. In four disposable copies I supplied a missing
 finish reason, supplied a missing role, supplied a missing choice index
@@ -120,8 +120,8 @@ case. With the original code all 1,212 selected CPU tests passed
 
 ## Next checks
 
-1. Continue the [signed private network test](plan-document-reader.md#next-development-plan)
-   with the stand-in. Keep the model key out of the engine and charge each call once
+1. Repeat the [signed private network test](plan-document-reader.md#signed-network-results)
+   after any adapter change. Keep the model key out of the engine and charge each call once
 2. Before replacing the client, run the same cases through the proposed
    adapter. Enforce the 256 KiB limit and reject ambiguous JSON before
    conversion. Recheck the peer and deadline before sending credentials

@@ -4,6 +4,7 @@ import os
 import re
 import secrets
 import shutil
+import subprocess
 import time
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack
@@ -56,7 +57,14 @@ def _network(resources: ExitStack, role: str) -> tuple[str, str]:
     config: Final = json.loads(docker("network", "inspect", network).stdout)[0]
     assert config["Internal"] and not config["EnableIPv6"]
     assert config["Options"]["com.docker.network.bridge.gateway_mode_ipv4"] == "isolated"
-    return network, str(network_subnet(network)[10])
+    target: Final = str(network_subnet(network)[10])
+    bridge: Final = "br-" + config["Id"][:12]
+    addresses: Final = subprocess.run(
+        ["ip", "-4", "-o", "addr", "show", "dev", bridge], capture_output=True, text=True, check=True,
+    )
+    route: Final = subprocess.run(["ip", "-4", "route", "get", target], capture_output=True, text=True)
+    assert not addresses.stdout and bridge not in route.stdout.split()
+    return network, target
 
 
 def _start(
@@ -223,6 +231,8 @@ def _records(gateway: str, call: str, failed: str) -> str:
         assert first["call"] == last["call"] and first["id"] != last["id"]
     assert start["call"] != retry["call"] and failure["status"] == 502
     assert failure["model_revision"] is None and failure["error_kind"] == "model_server_unavailable"
+    assert failure["charged_day_tokens"] == failure["charged_minute_tokens"] == 0
+    assert failure["engine_status"] is None and failure["outcome"] == "refused"
     metadata: Final = PRINTED["metadata"]
     assert isinstance(metadata, Mapping)
     for row in attempts:
@@ -243,6 +253,7 @@ def test_reader_image_authenticates_one_approved_page_without_exposing_it() -> N
         back, model_ip = _network(resources, "models")
         gateway_tls: Final = _cert(root / "signin", address)
         model_tls: Final = _cert(root / "model", model_ip)
+        replacement_tls: Final = _cert(root / "wrong-front", address)
         sign: Final = _policy(root / "signin", f"{model_ip}:8443", model_tls)
         keys: Final = {
             "COMPTECH_GW_MASTER_KEY": secrets.token_hex(32), "COMPTECH_GW_RECORD_KEY_NORTH": secrets.token_hex(32),
@@ -252,7 +263,8 @@ def test_reader_image_authenticates_one_approved_page_without_exposing_it() -> N
         model: Final = _stand_in(model_scope, back, model_ip, 8443, model_tls, keys["COMPTECH_GW_MODEL_API_KEY"])
         caller: Final = _start(resources, "caller", (
             "--network", front, "--entrypoint", PYTHON, "-v", f"{gateway_tls.certificate_path}:/front.pem:ro",
-            "-e", "SSL_CERT_FILE=/front.pem",
+            "-v", f"{replacement_tls.certificate_path}:/untrusted.pem:ro",
+            "-e", "SSL_CERT_FILE=/untrusted.pem", "-e", "COMPTECH_GW_TEST_GATEWAY_CERT=/front.pem",
         ), ("-c", IDLE))
         (root / "records").mkdir()
         (root / "records").chmod(0o733)
@@ -298,7 +310,7 @@ def test_reader_image_authenticates_one_approved_page_without_exposing_it() -> N
         docker("stop", "-t", "60", gateway)
         logs: Final = _logs(gateway)
         gateway_scope.close()
-        fake_front: Final = _stand_in(resources, front, address, 4000, _cert(root / "wrong-front", address))
+        fake_front: Final = _stand_in(resources, front, address, 4000, replacement_tls)
         refused: Final = probe_from(caller, [dict(_request(url, token))])[0]
         assert refused["status"] == -1 and "CERTIFICATE_VERIFY_FAILED" in refused["body"]
         _rejected_handshake(fake_front)

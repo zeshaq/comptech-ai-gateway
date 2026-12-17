@@ -1,16 +1,5 @@
-"""The usage recorder: a LiteLLM callback (MIT ``CustomLogger``) registered at start-up.
-
-For every report LiteLLM makes about a call (success or failure: LiteLLM retries
-failed calls, so one call can report more than once), it reads the real token
-count from LiteLLM's record of the call and hands it to the limiter, matched by
-the reservation number our sign-in hook put in the identity's metadata:
-
-- ``standard_logging_object["total_tokens"]``
-- ``standard_logging_object["metadata"]["user_api_key_auth_metadata"]["comptech_reservation"]``
-
-For the record of the call (step 4) it also hands the ledger LiteLLM's record: token counts, the
-status, the assembled answer (fingerprinted there, kept as text only where a bank turned that on)
-and the caller's name LiteLLM used.
+"""Deliver text usage reports to the limiter and ledger with the signed caller's reservation.
+Reader accounts for its pinned model response directly.
 """
 
 from litellm.integrations.custom_logger import CustomLogger

@@ -198,7 +198,7 @@ def test_certificate_is_checked_again_after_readiness_even_for_the_same_public_k
         port: Final = int(host.split(":")[1])
         async with await asyncio.start_server(unexpected, "127.0.0.1", port, ssl=impostor.context):
             assert not await backend.ready()
-            failure: Final = await backend.complete(REQUEST)
+            failure: Final = await backend.complete(REQUEST, lambda: pytest.fail("Dispatch before TLS verification"))
             assert isinstance(failure, ReaderFailure)
             assert ROWS[failure.error_kind].status == 502
             assert not seen.is_set()
@@ -236,7 +236,11 @@ def test_deny_unapproved_private_server_configuration(certificate: Certificate, 
         ) is None
 
 
-@pytest.mark.parametrize("models", (_models(), _models("other"), _models(MODEL, "other"), {"error": "internal"}))
+@pytest.mark.parametrize("models", (
+    _models(), _models("other"), _models(MODEL, "other"), {"error": "internal"},
+    {"object": "list", "data": [{"object": "model", "id": MODEL, "model": "other"}]},
+    {"object": "list", "data": [{"object": "model", "id": MODEL, "revision": "b" * 40}]},
+))
 def test_readiness_requires_the_single_approved_name(certificate: Certificate, models: object) -> None:
     async def exercise() -> None:
         async with serve(certificate, lambda _headers, _body: json_reply(models)) as host:
@@ -269,6 +273,7 @@ def _complete(certificate: Certificate, reply: bytes) -> ReaderSuccess | ReaderF
         {"choices": [{**_CHOICE, "logprobs": {"error": "private"}}]},
         {"choices": [{**_CHOICE, "stop_reason": {"error": "private"}}]},
         {"usage": None},
+        {"usage": {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10, "image_tokens": 11}},
         {"usage": {"prompt_tokens": True, "completion_tokens": 3, "total_tokens": 4}},
         {"usage": {"prompt_tokens": 1.0, "completion_tokens": 3, "total_tokens": 4}},
         {"usage": {"prompt_tokens": 7, "completion_tokens": 2, "total_tokens": 10}},

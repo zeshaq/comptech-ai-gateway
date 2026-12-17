@@ -9,7 +9,9 @@ socket instead (urllib always sends "Connection: close", which defeats the upgra
 
 import base64
 import json
+import os
 import socket
+import ssl
 import sys
 import time
 from typing import Final
@@ -42,7 +44,19 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-opener = urllib.request.build_opener(NoRedirect)
+def probe_opener() -> urllib.request.OpenerDirector:
+    certificate: Final = os.environ.get("COMPTECH_GW_TEST_GATEWAY_CERT")
+    if certificate is None:
+        return urllib.request.build_opener(NoRedirect)
+    context: Final = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.verify_flags = context.verify_flags | ssl.VERIFY_X509_PARTIAL_CHAIN
+    context.load_verify_locations(cafile=certificate)
+    return urllib.request.build_opener(
+        NoRedirect, urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context),
+    )
+
+
+opener: Final = probe_opener()
 answers = []
 def leave_after_first_chunk(url: str, body: str, token: str) -> int:
     """POST a streaming call, read until the first chunk arrives, then hang up. Returns the status."""

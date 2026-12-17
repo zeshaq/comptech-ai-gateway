@@ -9,7 +9,7 @@ from enum import Enum
 from typing import Final, TypeAlias, TypeVar
 
 from starlette.responses import Response
-from starlette.types import Receive, Scope
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from gateway.comptech.answers import ROWS, error_body
 from gateway.comptech.limits import Limiter, estimate
@@ -20,7 +20,7 @@ from gateway.comptech.records import Ledger, ReaderAttempt
 
 _T: Final = TypeVar("_T")
 _Connected: TypeAlias = Callable[[], bool]
-_Complete: TypeAlias = Callable[[bytes, _Connected], Awaitable[ReaderSuccess | ReaderFailure]]
+_Complete: TypeAlias = Callable[[bytes, _Connected, Callable[[], None]], Awaitable[ReaderSuccess | ReaderFailure]]
 _MAX_SECONDS: Final = 30
 _CALL_ID: Final = "X-Comptech-Call-ID"
 _REVISION: Final = "X-Comptech-Model-Revision"
@@ -98,10 +98,11 @@ def deadline_for(scope: Scope) -> float | Denied:
     expires: Final = values.get(_DEADLINE, b"")
     if not re.fullmatch(rb"[1-9][0-9]{0,12}", expires):
         return _INVALID
-    remaining: Final = (int(expires) - time.time_ns() // 1_000_000) / 1000
+    started: Final = asyncio.get_running_loop().time()
+    remaining: Final = (int(expires) * 1_000_000 - time.time_ns()) / 1_000_000_000
     if remaining <= 0:
         return _EXPIRED
-    return asyncio.get_running_loop().time() + min(remaining, _MAX_SECONDS)
+    return started + min(remaining, _MAX_SECONDS)
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,11 +154,15 @@ def _response_bytes(model: str, result: ReaderSuccess) -> bytes:
 
 
 class ReaderRoute:
-    def __init__(self, policy: ReaderPolicy, complete: _Complete, limiter: Limiter, ledger: Ledger) -> None:
+    def __init__(
+        self, policy: ReaderPolicy, complete: _Complete, limiter: Limiter, ledger: Ledger,
+        *, serving: Callable[[], bool],
+    ) -> None:
         self.policy = policy
         self.complete = complete
         self.limiter = limiter
         self.ledger = ledger
+        self.serving = serving
         issuers: Final = frozenset(caller.split("/", 1)[0] for caller in policy.grants)
         self.admissions = {issuer: asyncio.Semaphore(2) for issuer in issuers}
         self.decoding = asyncio.Semaphore(2)
@@ -165,14 +170,20 @@ class ReaderRoute:
 
     async def handle(
         self, ticket: Admission, receive: Receive, read: Callable[[], Awaitable[bytes]], on_dispatch: Callable[[], None]
-    ) -> Denied | Response | None:
+    ) -> Denied | ASGIApp | None:
         admission: Final = self.admissions[ticket.caller.split("/", 1)[0]]
         if self.inference.locked() or admission.locked() or self.decoding.locked():
             return _BUSY
         async with admission:
-            checked: Final = await self._check(ticket, read)
+            try:
+                checked: Final = await self._check(ticket, read)
+            except asyncio.CancelledError:
+                self.ledger.refused(ticket.caller, "cancelled_before_dispatch", 499)
+                raise
             if isinstance(checked, Denied):
                 return checked
+            if not self.serving():
+                return Denied(503, "The private Reader is unavailable.", "gateway_stopped")
             if self.inference.locked():
                 return _BUSY
             return await self._admit(ticket, checked, receive, on_dispatch)
@@ -192,7 +203,7 @@ class ReaderRoute:
 
     async def _admit(
         self, ticket: Admission, item: _Prepared, receive: Receive, on_dispatch: Callable[[], None]
-    ) -> Denied | Response | None:
+    ) -> Denied | ASGIApp | None:
         rid: Final = self.limiter.reserve(ticket.caller, item.attempt.reserved_tokens, reader=True)
         recorded: Final = asyncio.Event()
 
@@ -215,46 +226,46 @@ class ReaderRoute:
             closed_early: Final = self._cancel(rid, 503)
             return Denied(
                 503, "The Reader call could not be recorded.",
-                "write_ahead_failed" if closed_early else "keeper_unavailable",
+                "final_queued" if closed_early else "keeper_unavailable",
             )
         if isinstance(ack, Interrupted):
             closed: Final = self._cancel(rid, ack.value)
             category: Final = "cancelled_before_dispatch" if ack.value == 499 else _EXPIRED.reason
             return Denied(
-                ack.value, _EXPIRED.message, "write_ahead_failed" if closed else category,
+                ack.value, _EXPIRED.message, "final_queued" if closed else category,
                 item.attempt.gateway_call_id if recorded.is_set() else None,
             )
         if not ack:
             self.limiter.cancel(rid)
             self.ledger.keeper_refused(rid)
-            return Denied(503, "The Reader call could not be recorded.", "write_ahead_failed")
-        if self.inference.locked():
+            return Denied(503, "The Reader call could not be recorded.", "final_queued")
+        if not self.serving() or self.inference.locked():
             self._cancel(rid, 503)
-            return Denied(503, _BUSY.message, "write_ahead_failed", item.attempt.gateway_call_id)
+            message: Final = _BUSY.message if self.serving() else "The private Reader is unavailable."
+            return Denied(503, message, "final_queued", item.attempt.gateway_call_id)
         async with self.inference:
             return await self._complete(rid, ticket.deadline, item, receive, on_dispatch)
 
-    def _cancel(self, rid: int, status: int) -> bool:
+    def _cancel(self, rid: int, status: int, error_kind: str | None = None) -> bool:
         self.limiter.cancel(rid)
-        return self.ledger.cancel_before_dispatch(rid, status)
+        return self.ledger.cancel_before_dispatch(rid, status, error_kind)
 
     async def _complete(
         self, rid: int, deadline: float, item: _Prepared, receive: Receive, on_dispatch: Callable[[], None]
-    ) -> Denied | Response | None:
+    ) -> Denied | ASGIApp | None:
         dispatched: Final = asyncio.Event()
 
         async def dispatch(connected: _Connected) -> ReaderSuccess | ReaderFailure:
-            def before_send() -> bool:
-                if not connected():
-                    return False
+            def begin() -> None:
                 dispatched.set()
                 on_dispatch()
-                return True
 
-            reply: Final = await self.complete(item.body, before_send)
-            if isinstance(reply, ReaderSuccess):
-                self.limiter.report(rid, reply.total_tokens)
-                self.ledger.reader_answer(rid, reply.content, reply.prompt_tokens, reply.completion_tokens)
+            reply: Final = await self.complete(item.body, lambda: connected() and self.serving(), begin)
+            if dispatched.is_set() and isinstance(reply, ReaderSuccess):
+                charge: Final = self.limiter.report(rid, reply.total_tokens)
+                self.ledger.reader_answer(
+                    rid, reply.content, reply.prompt_tokens, reply.completion_tokens, charge=charge
+                )
             return reply
 
         call_id: Final = item.attempt.gateway_call_id
@@ -262,24 +273,27 @@ class ReaderRoute:
             result: Final = await while_connected(receive, dispatch, deadline)
         except asyncio.CancelledError:
             if dispatched.is_set():
-                self._end(rid, 499)
+                self._end(rid, 499, caller_left=True)
             else:
                 self._cancel(rid, 499)
             raise
         except Exception:
             if not dispatched.is_set():
                 self._cancel(rid, 503)
-                return Denied(503, "The private Reader is unavailable.", "write_ahead_failed", call_id)
+                return Denied(503, "The private Reader is unavailable.", "final_queued", call_id)
             self._end(rid, None, "model_server_error")
             return _failed(call_id, ReaderFailure(None, "model_server_error"))
         if not dispatched.is_set():
+            if isinstance(result, ReaderFailure) and self.serving() and result.error_kind == "model_server_unavailable":
+                self._cancel(rid, ROWS[result.error_kind].status, result.error_kind)
+                return _failed(call_id, result)
             status: Final = result.value if isinstance(result, Interrupted) else 503
             self._cancel(rid, status)
             message: Final = _EXPIRED.message if status == 408 else "The private Reader is unavailable."
-            return Denied(status, message, "write_ahead_failed", call_id)
+            return Denied(status, message, "final_queued", call_id)
         match result:
             case Interrupted.DISCONNECTED:
-                self._end(rid, 499)
+                self._end(rid, 499, caller_left=True)
                 return None
             case Interrupted.EXPIRED:
                 timeout: Final = ReaderFailure(408, "model_server_timeout")
@@ -289,6 +303,10 @@ class ReaderRoute:
                 self._end(rid, result.engine_status, result.error_kind)
                 return _failed(call_id, result)
             case ReaderSuccess():
+                if not self.serving():
+                    self.limiter.end(rid, 200)
+                    self.ledger.note_end(rid, 200, False, answer_status=503, error_kind="gateway_stopped")
+                    return Denied(503, "The private Reader is unavailable.", "final_queued", call_id)
                 body: Final = _response_bytes(self.policy.model, result)
                 if asyncio.get_running_loop().time() >= deadline:
                     self._end(rid, 408, "model_server_timeout")
@@ -297,13 +315,39 @@ class ReaderRoute:
                     failure: Final = ReaderFailure(200, "model_server_error")
                     self._end(rid, 200, failure.error_kind)
                     return _failed(call_id, failure)
-                self._end(rid, 200)
-                return Response(
+                response: Final = Response(
                     body, headers={_CALL_ID: call_id, _REVISION: self.policy.revision}, media_type="application/json"
                 )
+                return self._deliver(rid, response, deadline)
 
-    def _end(self, rid: int, status: int | None, error: str | None = None) -> None:
+    def _deliver(self, rid: int, response: Response, deadline: float) -> ASGIApp:
+        async def deliver(scope: Scope, receive: Receive, send: Send) -> None:
+            try:
+                async with asyncio.timeout_at(deadline):
+                    await send({"type": "http.response.start", "status": 200, "headers": response.raw_headers})
+                    if not self.serving():
+                        self.ledger.note_end(rid, 200, False, error_kind="gateway_stopped")
+                        return
+                    if asyncio.get_running_loop().time() >= deadline:
+                        self.ledger.note_end(rid, 200, False, error_kind="delivery_timeout")
+                        return
+                    await send({"type": "http.response.body", "body": response.body})
+            except TimeoutError:
+                self.ledger.note_end(rid, 200, False, error_kind="delivery_timeout")
+            except OSError:
+                self.ledger.note_end(rid, 200, True, answer_status=499)
+            except asyncio.CancelledError:
+                self.ledger.note_end(rid, 200, True, answer_status=499)
+                raise
+            else:
+                self.ledger.note_end(rid, 200, False)
+            finally:
+                self.limiter.end(rid, 200)
+
+        return deliver
+
+    def _end(self, rid: int, status: int | None, error: str | None = None, *, caller_left: bool = False) -> None:
         self.limiter.end(rid, status)
         self.ledger.note_end(
-            rid, status, status == 499, answer_status=ROWS[error].status if error else None, error_kind=error
+            rid, status, caller_left, answer_status=ROWS[error].status if error else None, error_kind=error
         )

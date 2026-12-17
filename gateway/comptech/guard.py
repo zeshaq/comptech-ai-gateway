@@ -609,6 +609,7 @@ def check_signin_data(data: object, resolve=None, environ: Mapping[str, str] | N
     problems = signin.settings_problems(data, address_problem)
     if problems:
         return problems
+    reader: Final = reader_policy(data) is not None
     for entry in data["issuers"]:
         for key in ("jwks_file", "jwks_ca_file"):
             if key in entry and not os.path.isfile(entry[key]):
@@ -620,8 +621,7 @@ def check_signin_data(data: object, resolve=None, environ: Mapping[str, str] | N
                 problems.append(f"The issuer {entry['label']!r}: jwks_ca_file holds no usable certificate.")
         if "jwks_file" in entry and os.path.isfile(entry["jwks_file"]):
             try:
-                with open(entry["jwks_file"], "rb") as f:
-                    signin.load_jwks(f.read())
+                signin.load_key_file(entry["jwks_file"], reader=reader)
             except (OSError, ValueError) as e:
                 problems.append(f"The issuer {entry['label']!r}: its key file is refused: {e}")
         problems += _record_environment_problems(entry, environ)

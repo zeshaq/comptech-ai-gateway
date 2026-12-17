@@ -238,7 +238,7 @@ def test_crop_scope_is_exact(before: bytes, after: bytes) -> None:
     rejected(body.replace(before, after), grant(image, f"{COPY}-line-v1-0"))
 
 
-@pytest.mark.parametrize(("version", "index"), [(PAGE, 0), (COPY, 32), ("unknown", 1)])
+@pytest.mark.parametrize(("version", "index"), [(PAGE, 0), (COPY, 32), ("unknown", 1), (COPY, False)])
 def test_configuration_cannot_expand_line_contract(version: str, index: int) -> None:
     image: Final = png()
     body: Final = payload(image, f"{version}-line-v1-{NONCE}-{index}", line_index=index)

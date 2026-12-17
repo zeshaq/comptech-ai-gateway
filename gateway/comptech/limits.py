@@ -1,26 +1,13 @@
-"""Limits per application: requests per minute, tokens per minute and tokens per day.
+"""Per-application limits for the last 60 seconds and the UTC day.
 
-The plan is docs/comptech/plan-step-3.md. In short:
+Reserve before dispatch and refund a refusal. Count each text attempt once.
+Conflicting reports retain at least the estimate. Corrections expire after
+CORRECTION_SECONDS and affect the original day. Once the original minute
+expires, only new excess is charged to the current second.
 
-- Windows are 60 one-second counters ("the last 60 seconds"); the day is the UTC day.
-- Requests are counted at sign-in; refused calls are not counted.
-- Each call reserves an estimate of its tokens before it runs (``estimate()``).
-  Reports from LiteLLM (``report()``) are added up; once their sum is above zero
-  it replaces the estimate. A sum of zero never lowers the charge: LiteLLM
-  reports 0 for a failed attempt, and a model server may leave its usage out.
-- When the call ends (``end()``), it is closed REPORT_GRACE_SECONDS later. With
-  no count above zero by then, the minute keeps the estimate. The day keeps it
-  too, unless the answer shows no model work could have been done
-  (DAY_BACK_STATUSES: a refusal such as 400 or 429, or a failure of the model
-  server, 5xx, so an outage does not use up the day). A timeout (408), a caller
-  who left (499), or an answer with no count keeps it: the model may have
-  worked. (LiteLLM sends no report at all when a caller leaves a completions
-  stream.) A late report still counts; an amount reported after the call's
-  minute has passed is charged to the current second.
-- Tokens are always charged to the second and the day the call started, so a
-  correction after midnight never changes the new day.
-- A refusal raises ``LimitError`` with a plain sentence and, when waiting helps,
-  the whole seconds to wait (at least 1).
+Reader uses one verified reply instead of text callbacks. Without a positive
+count after dispatch, the minute keeps the reservation. The day refunds
+DAY_BACK_STATUSES except Reader timeouts.
 """
 
 import hashlib
@@ -109,10 +96,11 @@ class Charge:
         return {"reserved_tokens": self.reserved, "charged_minute_tokens": minute, "charged_day_tokens": day}
 
 
-def final_charge(estimate: int, reported: int, status: int | None) -> tuple[int, int]:
+def final_charge(estimate: int, reported: int, status: int | None, *, reader: bool = False) -> tuple[int, int]:
     if reported > 0:
         return reported, reported
-    return estimate, 0 if status in DAY_BACK_STATUSES else estimate
+    refund: Final = status in DAY_BACK_STATUSES and not (reader and status == 504)
+    return estimate, 0 if refund else estimate
 
 
 def caller_matches(record: Mapping[str, object], caller: str) -> bool:
@@ -157,7 +145,7 @@ class Reservation:
     estimate: int
     start_second: int
     start_day: str
-    minute_charged: int  # what this call currently counts in the minute window
+    minute_charged: int
     day_charged: int  # what this call currently counts in its day
     reported: int = 0  # the sum of reports so far
     ended_at: float | None = None
@@ -168,6 +156,12 @@ class Reservation:
 
     def expired(self, now: float) -> bool:
         return self.ended_at is not None and now - self.ended_at >= CORRECTION_SECONDS
+
+    def adjust(self, minute: int, day: int, *, active: bool) -> tuple[int, int]:
+        effective: Final = minute if active else max(minute, self.minute_charged)
+        delta: Final = effective - self.minute_charged, day - self.day_charged
+        self.minute_charged, self.day_charged = effective, day
+        return delta
 
     def count(self, tokens: object, record: Mapping[str, object] | None) -> _Action:
         if record is not None and not caller_matches(record, self.caller):
@@ -308,13 +302,13 @@ class Limiter:
     # ----- reports and the end of a call -----
     def _set(self, r: Reservation, minute: int, day: int) -> None:
         state, now = self._state(r.caller), self._second()
-        delta = minute - r.minute_charged
-        if r.start_second > now - WINDOW_SECONDS:
+        active: Final = r.start_second > now - WINDOW_SECONDS
+        delta, day_delta = r.adjust(minute, day, active=active)
+        if active:
             state.tokens.add(r.start_second, delta, now)
         elif delta > 0:
             state.tokens.add(now, delta, now)  # the call's minute has passed: charge the extra to this second
-        state.days[r.start_day] = max(0, state.days.get(r.start_day, 0) + day - r.day_charged)
-        r.minute_charged, r.day_charged = minute, day
+        state.days[r.start_day] = max(0, state.days.get(r.start_day, 0) + day_delta)
 
     def report(
         self, rid: object, tokens: object, *, record: Mapping[str, object] | None = None,
@@ -350,8 +344,9 @@ class Limiter:
 
     def _close(self, rid: int, reservation: Reservation) -> None:
         if reservation.reported == 0:
-            self._set(reservation, *final_charge(reservation.estimate, 0, reservation.status))
-            if reservation.status not in DAY_BACK_STATUSES:
+            minute, day = final_charge(reservation.estimate, 0, reservation.status, reader=reservation.reader)
+            self._set(reservation, minute, day)
+            if day:
                 caller: Final = reservation.caller
                 self.unreported[caller] = self.unreported.get(caller, 0) + 1
         del self._open[rid]

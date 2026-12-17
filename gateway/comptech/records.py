@@ -9,7 +9,7 @@ The plan is docs/comptech/plan-step-4.md. In short:
   also gets it as an Idempotency-Key header. A "keeper_check" note is written only to test a keeper
   after a failed write-ahead record, before the gate opens again.
 - A model call gets a write-ahead record before it runs (the call waits for it) and a final record
-  once it has ended and LiteLLM has reported, or REPORT_WAIT_SECONDS after the end.
+  on completion. Text calls can wait REPORT_WAIT_SECONDS for reports and link later corrections.
 - Entries are built from a closed list of keys; no token, key, header, address or error text. (Start notes
   name each model's host and port from the rules file, so the rules in force are on record.)
 """
@@ -86,43 +86,27 @@ class FileKeeper:
         from concurrent.futures import ThreadPoolExecutor
 
         self.path = path
-        self._fd: int | None = None
         # A thread of its own: a disk that hangs blocks only this keeper, never the shared thread pool
         # (other platforms' keepers, name lookups). One thread also means one write at a time.
         self._thread = ThreadPoolExecutor(max_workers=1, thread_name_prefix="comptech-records")
 
-    def _open(self) -> int:
-        # O_NONBLOCK: opening a FIFO (or other special file) for writing must fail, never wait.
-        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
-        fd = os.open(self.path, flags, 0o600)
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            os.close(fd)
-            raise KeeperError("the record file is not a regular file")
-        try:
-            os.fchmod(fd, 0o600)  # also for a file that was there before
-        except OSError:
-            os.close(fd)
-            raise KeeperError("the record file cannot be made private (is it owned by another user?)") from None
-        return fd
-
-    def _fd_current(self) -> int:
-        """Reopen when the file was moved away or replaced (rotation)."""
-        if self._fd is not None:
-            try:
-                on_disk = os.stat(self.path, follow_symlinks=False)
-                mine = os.fstat(self._fd)
-                if (on_disk.st_ino, on_disk.st_dev) == (mine.st_ino, mine.st_dev):
-                    return self._fd
-            except FileNotFoundError:
-                pass
-            os.close(self._fd)
-            self._fd = None
-        self._fd = self._open()
-        return self._fd
-
     def _write_sync(self, lines: bytes) -> None:
-        fd = self._fd_current()
-        size = os.fstat(fd).st_size
+        flags: Final = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+        fd: Final = os.open(self.path, flags, 0o600)
+        try:
+            opened: Final = os.fstat(fd)
+            if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1:
+                raise KeeperError("the record file must be a regular file with a single link")
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                raise KeeperError("the record file cannot be made private (is it owned by another user?)") from None
+            self._append(fd, lines, opened.st_size)
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _append(fd: int, lines: bytes, size: int) -> None:
         try:
             view = memoryview(lines)
             while view:
@@ -145,9 +129,6 @@ class FileKeeper:
 
     async def close(self) -> None:
         self._thread.shutdown(wait=False, cancel_futures=True)
-        if self._fd is not None:
-            os.close(self._fd)
-            self._fd = None
 
 
 class HttpKeeper:
@@ -437,8 +418,10 @@ def outcome_of(call: Call, refused: bool = False) -> str:
         return "refused"
     if call.caller_left:
         return "caller_left"
+    if call.error_kind == "gateway_stopped":
+        return "gateway_stopped"
     status = call.status
-    if status == 408:
+    if status == 408 or (call.reader is not None and (status == 504 or call.error_kind == "delivery_timeout")):
         return "timed_out"
     if call.reader is not None and call.error_kind is not None and status is not None and status < 400:
         return "model_failed"
@@ -512,19 +495,23 @@ class Ledger:
         """The write-ahead could not be written and the call was refused: queue its final, in case it was stored."""
         self._refuse(rid, "keeper_unavailable", 503)
 
-    def cancel_before_dispatch(self, rid: int, status: int) -> bool:
-        return self._refuse(rid, "cancelled_before_dispatch", status)
+    def cancel_before_dispatch(self, rid: int, status: int, error_kind: str | None = None) -> bool:
+        return self._refuse(rid, "cancelled_before_dispatch", status, error_kind)
 
-    def _refuse(self, rid: int, reason: str, status: int) -> bool:
+    def _refuse(self, rid: int, reason: str, status: int, error_kind: str | None = None) -> bool:
         call: Final = self._calls.get(rid) if type(rid) is int else None
         if call is None or call.ended is not None:
             return False
         call.ended = self.clock()
         call.answer_status = status
+        call.error_kind = error_kind
         self._final(rid, call, "refused", reason=reason)
         return True
 
-    def reader_answer(self, rid: int, content: str, prompt_tokens: int, completion_tokens: int) -> None:
+    def reader_answer(
+        self, rid: int, content: str, prompt_tokens: int, completion_tokens: int,
+        *, charge: limits.Charge | None = None,
+    ) -> None:
         call: Final = self._calls.get(rid) if type(rid) is int else None
         if call is None or call.reader is None or call.reports:
             return
@@ -537,6 +524,7 @@ class Ledger:
             "completion_tokens": completion_tokens,
             "total_tokens": prompt_tokens + completion_tokens,
         }
+        call.charge = charge
         call.reports = 1
 
     def note_end(self, rid: int, status: int | None, caller_left: bool, answer_status: int | None = None,
@@ -720,16 +708,17 @@ def record_usage(limiter: limits.Limiter, ledger: Ledger | None, kwargs: object)
 
 
 def _accounting(call: Call, refused: bool) -> Mapping[str, str | int | None]:
-    if call.charge is not None and not refused:
-        return call.charge.fields(call.status)
+    revision: Final = {"model_revision": call.reader.revision if call.reports else None} if call.reader else {}
+    if call.charge is not None and not refused and (call.reader is None or call.charge.reported):
+        return {**call.reservation_fields(), **revision, **call.charge.fields(call.status)}
     if call.reserved_tokens is None:
         return {}
     minute, day = (0, 0) if refused else limits.final_charge(
-        call.reserved_tokens, call.tokens.get("total_tokens", 0), call.status,
+        call.reserved_tokens, call.tokens.get("total_tokens", 0), call.status, reader=call.reader is not None,
     )
     return {
         **call.reservation_fields(),
-        **({"model_revision": call.reader.revision if call.reports else None} if call.reader is not None else {}),
+        **revision,
         "charged_minute_tokens": minute,
         "charged_day_tokens": day,
     }

@@ -130,7 +130,10 @@ Not licence gates, but behaviour of MIT code that decides what reaches a model. 
 ## Synthetic Reader trial on 17 December 2026
 
 The optional [private client](../../gateway/comptech/reader_backend.py)
-uses the existing Python TLS stack, `cryptography` and `httpx`. The
+uses the existing Python TLS stack, `cryptography` and `httpx`. It uses
+the trace extension in the pinned `httpcore` 1.0.9 package to close
+a socket if the TLS handshake is cancelled. The package includes its
+BSD licence. The callback keeps no request data and emits no log. The
 [PNG checks](../../gateway/comptech/reader_body.py) use standard library
 base64, hashing and bounded zlib decompression. The gateway adds no package,
 paid engine feature, image fetcher or hosted provider. No OCR code or

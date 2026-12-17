@@ -106,7 +106,7 @@ class SignInError(Exception):
 
 
 # ----- keys -----
-def load_jwks(data: object) -> dict[str, PyJWK]:
+def load_jwks(data: object, *, reader: bool = False) -> Mapping[str, PyJWK]:
     """Check a JWKS document and return its keys by key id. Raises ValueError with a plain sentence.
 
     The whole set is refused if any key breaks a rule: a set is trusted as one."""
@@ -132,7 +132,9 @@ def load_jwks(data: object) -> dict[str, PyJWK]:
         if kid in seen_kids:
             raise ValueError(f"The key id {kid!r} appears twice.")
         seen_kids.add(kid)
-        if alg not in ALGORITHMS:
+        if reader and "key_ops" in raw and raw["key_ops"] != ["verify"]:
+            raise ValueError("A Reader signing key must permit verification only.")
+        if not isinstance(alg, str) or alg not in ALGORITHMS:
             raise ValueError(f"The key {kid!r} must name its algorithm (alg), one of {', '.join(sorted(ALGORITHMS))}.")
         if alg in RSA_ALGORITHMS and kty != "RSA":
             raise ValueError(f"The key {kid!r} names {alg} but is not an RSA key.")
@@ -150,19 +152,25 @@ def load_jwks(data: object) -> dict[str, PyJWK]:
     return keys
 
 
+def load_key_file(path: str, *, reader: bool) -> Mapping[str, PyJWK]:
+    with open(path, "rb") as source:
+        data: Final = source.read()
+    return load_jwks(decode_reader_json(data), reader=True) if reader else load_jwks(data)
+
+
 @dataclass
 class KeyStore:
     """An issuer's current keys, replaced as a whole on each successful load."""
 
-    keys: dict[str, PyJWK] = field(default_factory=dict)
+    keys: Mapping[str, PyJWK] = field(default_factory=dict)
     loaded_at: float | None = None  # clock time of the last good load; None means never
     max_age: float | None = None  # None: no limit (keys from a file)
 
-    def replace(self, keys: dict[str, PyJWK], now: float) -> None:
+    def replace(self, keys: Mapping[str, PyJWK], now: float) -> None:
         self.keys = keys
         self.loaded_at = now
 
-    def current(self, now: float) -> dict[str, PyJWK]:
+    def current(self, now: float) -> Mapping[str, PyJWK]:
         if self.loaded_at is None:
             raise SignInError(503, "The gateway has no keys for this issuer yet. Try again shortly.")
         if self.max_age is not None and now - self.loaded_at > self.max_age:
@@ -490,8 +498,7 @@ def build_issuers(settings: Mapping, clock: Callable[[], float] = time.monotonic
         if url:
             issuer.fetcher = KeyFetcher(issuer.label, url, store, getter_factory(entry.get("jwks_ca_file")), clock, early_gap)
         else:
-            with open(entry["jwks_file"], "rb") as f:
-                store.replace(load_jwks(f.read()), clock())
+            store.replace(load_key_file(entry["jwks_file"], reader=trial is not None), clock())
         issuers[issuer.issuer] = issuer
     if trial is not None:
         keys: Final = tuple(_signing_keys(i) for i in issuers.values())

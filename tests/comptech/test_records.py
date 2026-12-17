@@ -95,6 +95,7 @@ def test_file_keeper_appends_flushes_and_is_private(tmp_path):
     path = tmp_path / "a.jsonl"
     keeper = FileKeeper(str(path))
     run(keeper.write([{"id": "1"}, {"id": "2"}]))
+    path.chmod(0o640)
     run(keeper.write([{"id": "3"}]))
     assert [json.loads(l)["id"] for l in path.read_text().splitlines()] == ["1", "2", "3"]
     assert oct(path.stat().st_mode & 0o777) == "0o600"
@@ -119,6 +120,26 @@ def test_file_keeper_refuses_links_and_odd_files(tmp_path):
     os.mkfifo(tmp_path / "fifo.jsonl")
     with pytest.raises(KeeperError):
         run(FileKeeper(str(tmp_path / "fifo.jsonl")).write([{"id": "1"}]))
+
+
+def test_two_file_keepers_cannot_append_to_the_same_record_through_hard_links(tmp_path: Path) -> None:
+    first, second = tmp_path / "first.jsonl", tmp_path / "second.jsonl"
+    north, south = FileKeeper(str(first)), FileKeeper(str(second))
+    try:
+        run(north.write([{"id": "north-1"}]))
+        second.hardlink_to(first)
+        for keeper in (south, north):
+            with pytest.raises(KeeperError):
+                run(keeper.write([{"id": "private"}]))
+        assert json.loads(first.read_text()) == {"id": "north-1"}
+        second.unlink()
+        run(north.write([{"id": "north-2"}]))
+        run(south.write([{"id": "south-1"}]))
+        assert [json.loads(line)["id"] for line in first.read_text().splitlines()] == ["north-1", "north-2"]
+        assert json.loads(second.read_text()) == {"id": "south-1"}
+    finally:
+        run(north.close())
+        run(south.close())
 
 
 def test_file_keeper_failure_is_a_keeper_error(tmp_path):
@@ -481,7 +502,7 @@ def test_late_usage_is_linked_once_across_midnight_without_altering_the_final() 
     limiter: Final = limits.Limiter(lambda _: limits.Limits(4, 1000, 1000), clock=clock, wall=clock)
     caller: Final = "platform-a/report-writer"
     rid: Final = limiter.reserve(caller, 250)
-    assert run(ledger.start(rid, caller, "local-model", "chat", CHAT))
+    assert run(ledger.start(rid, caller, "local-model", "chat", CHAT, reserved_tokens=250))
     ledger.note_end(rid, 200, False)
     limiter.end(rid, 200)
     clock.now += limits.REPORT_GRACE_SECONDS + 1
@@ -502,6 +523,7 @@ def test_late_usage_is_linked_once_across_midnight_without_altering_the_final() 
     assert correction["call"] == start["call"] and correction["start_up_id"] == start["start_up_id"]
     assert correction["started"] == start["started"]
     assert correction["reserved_tokens"] == 250
+    assert correction["charged_minute_tokens"] == final["charged_minute_tokens"] == 250
     assert correction["total_tokens"] == correction["charged_day_tokens"] == 100
     assert "private-response-id" not in json.dumps(correction)
     limiter.reserve(caller, 1000)

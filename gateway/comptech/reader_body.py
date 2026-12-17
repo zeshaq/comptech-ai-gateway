@@ -24,6 +24,15 @@ _CHUNK_OVERHEAD: Final = 12
 _HEADER_LENGTH: Final = _CHUNK_OVERHEAD + 13
 _DUPLICATE: Final = object()
 _SURROGATE: Final = re.compile(r"[\ud800-\udfff]")
+_MEDIA: Final = re.compile(
+    r'application/json(?:[ \t]*;[ \t]*charset[ \t]*=[ \t]*(?:utf-8|"utf-8"))?', re.ASCII | re.IGNORECASE
+)
+
+
+def reader_json_media(content_type: str | None, encoding: str | None) -> bool:
+    if encoding is not None and encoding.strip(" \t").lower() != "identity":
+        return False
+    return content_type is not None and _MEDIA.fullmatch(content_type.strip(" \t")) is not None
 
 
 @dataclass(frozen=True, slots=True)

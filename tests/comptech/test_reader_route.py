@@ -2,11 +2,12 @@ import asyncio
 import base64
 import json
 import secrets
+import ssl
 import time
 import zlib
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -19,8 +20,8 @@ from starlette.types import Message, Receive, Scope, Send
 
 from gateway.comptech import limits, records, signin
 from gateway.comptech.model_rules import ModelRules
-from gateway.comptech.reader_backend import ReaderFailure, ReaderSuccess, build_backend
-from gateway.comptech.reader_route import Admission, ReaderRoute
+from gateway.comptech.reader_backend import MAX_REPLY_BYTES, ReaderFailure, ReaderSuccess, build_backend
+from gateway.comptech.reader_route import Admission, Denied, ReaderRoute
 from gateway.comptech.request_filter import RequestFilter
 from tests.comptech.test_reader_backend import issue_certificate, json_reply, serve
 from tests.comptech.test_reader_body import payload, png, wire
@@ -66,6 +67,7 @@ class Lab:
     token: str
     second: records.PlatformRecords
     south_token: str
+    outage: Callable[[], AbstractAsyncContextManager[tuple[int, ssl.SSLContext]]]
 
     def headers(self, budget: int = 5000) -> Mapping[str, str]:
         return {
@@ -136,7 +138,18 @@ async def lab(
         )
         return issuer, token
 
-    async with serve(certificate, handle, disconnected=disconnected) as host:
+    async with AsyncExitStack() as listeners:
+        host: Final = await listeners.enter_async_context(serve(certificate, handle, disconnected=disconnected))
+
+        @asynccontextmanager
+        async def outage() -> AsyncIterator[tuple[int, ssl.SSLContext]]:
+            port: Final = int(host.partition(":")[2])
+            await listeners.aclose()
+            try:
+                yield port, certificate.context
+            finally:
+                await listeners.enter_async_context(serve(certificate, handle, port=port, disconnected=disconnected))
+
         first, token = registered("north", PROFILE)
         second, other = registered("south", SOUTH)
         release: Final = {
@@ -161,7 +174,7 @@ async def lab(
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="https://gateway.invalid", trust_env=False
         ) as client:
-            yield Lab(client, app, platform, history, model_key, token, south, other)
+            yield Lab(client, app, platform, history, model_key, token, south, other, outage)
 
 
 def test_one_page_one_charge_and_one_record_pair(tmp_path: Path) -> None:
@@ -218,6 +231,94 @@ def test_bad_response_never_leaks_a_partial_success(tmp_path: Path, mismatch: Ma
     asyncio.run(run())
 
 
+def test_bound_applies_to_public_envelope_even_after_verified_usage(tmp_path: Path) -> None:
+    def reply() -> bytes:
+        def envelope(text: str) -> bytes:
+            message: Final = {"role": "assistant", "content": text}
+            return response({"id": "x", "choices": [{"index": 0, "finish_reason": "stop", "message": message}]})
+
+        overhead: Final = len(envelope("").partition(b"\r\n\r\n")[2])
+        return envelope("p" * (MAX_REPLY_BYTES - overhead))
+
+    async def run() -> None:
+        async with lab(tmp_path, reply) as setup:
+            result: Final = await setup.client.post(PATH, headers=setup.headers(), content=PAGE)
+            assert result.status_code == 502 and "p" * 32 not in result.text
+            assert REV_HEADER not in result.headers
+            await setup.platform.drain_once()
+            start, final = setup.platform.keeper.entries
+            assert start["gateway_call_id"] == result.headers[CALL_HEADER] == final["gateway_call_id"]
+            assert final["status"] == 502 and final["outcome"] == "model_failed"
+            assert final["charged_day_tokens"] == final["charged_minute_tokens"] == final["total_tokens"] == 12
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(("upstream", "public", "outcome"), [(499, 502, "model_refused"), (504, 504, "timed_out")])
+def test_server_status_is_distinct_from_caller_cancellation(
+    tmp_path: Path, upstream: int, public: int, outcome: str,
+) -> None:
+    async def run() -> None:
+        async with lab(tmp_path, lambda: json_reply({"error": "private-canary"}, upstream)) as setup:
+            result: Final = await setup.client.post(PATH, headers=setup.headers(), content=PAGE)
+            assert result.status_code == public and "private-canary" not in result.text
+            await setup.platform.drain_once()
+            start, final = setup.platform.keeper.entries
+            assert final["engine_status"] == upstream and final["status"] == public
+            assert final["outcome"] == outcome and final["model_revision"] is None
+            assert final["charged_day_tokens"] == final["charged_minute_tokens"] == start["reserved_tokens"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", ["replacement", "deadline", "cancel"])
+def test_stalled_tls_or_changed_certificate_refunds_before_dispatch(tmp_path: Path, failure: str) -> None:
+    async def run() -> None:
+        hello: Final = asyncio.Event()
+        closed: Final = asyncio.Event()
+
+        async def hold(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                async with asyncio.timeout(2):
+                    await reader.readexactly(1)
+                    hello.set()
+                    await reader.read()
+                closed.set()
+            except TimeoutError:
+                return
+            finally:
+                writer.close()
+
+        other: Final = issue_certificate(tmp_path).context if failure == "replacement" else None
+        async with asyncio.timeout(5), lab(tmp_path, rpm=1, tpm=6000) as setup:
+            async with setup.outage() as (port, _), await asyncio.start_server(hold, "127.0.0.1", port, ssl=other):
+                headers: Final = setup.headers(500 if failure == "deadline" else 5000)
+                task: Final = asyncio.create_task(setup.client.post(PATH, headers=headers, content=PAGE))
+                if failure == "cancel":
+                    await hello.wait()
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+                else:
+                    failed: Final = await task
+                    assert failed.status_code == (502 if failure == "replacement" else 408)
+                    assert CALL_HEADER in failed.headers and REV_HEADER not in failed.headers
+                if failure != "replacement":
+                    await asyncio.wait_for(closed.wait(), 1)
+                assert hello.is_set() == (failure != "replacement")
+            await setup.platform.drain_once()
+            start, final = setup.platform.keeper.entries
+            assert not setup.calls and start["gateway_call_id"] == final["gateway_call_id"]
+            assert final["outcome"] == "refused" and final["engine_status"] is None
+            assert final["status"] == {"replacement": 502, "deadline": 408, "cancel": 499}[failure]
+            assert final["charged_minute_tokens"] == final["charged_day_tokens"] == 0
+            retry: Final = await setup.client.post(PATH, headers=setup.headers(), content=PAGE)
+            assert retry.status_code == 200 and len(setup.calls) == 1
+            assert retry.headers[CALL_HEADER] != final["gateway_call_id"]
+
+    asyncio.run(run())
+
+
 def test_encrypted_exact_routes_and_expiry_before_body(tmp_path: Path) -> None:
     async def run() -> None:
         async with lab(tmp_path, rpm=1) as setup:
@@ -238,6 +339,10 @@ def test_encrypted_exact_routes_and_expiry_before_body(tmp_path: Path) -> None:
                 ({DEADLINE: ""}, 400), ({DEADLINE: "1"}, 408), ({DEADLINE: "9" * 14}, 400),
                 ({"X-Test-Caller": "other"}, 400), ({CALL_HEADER: "a" * 32}, 400), ({REV_HEADER: REVISION}, 400),
                 ({"content-encoding": "gzip"}, 415), ({"content-type": "application/octet-stream"}, 415),
+                ({"content-type": "application/json; charset=utf-16"}, 415),
+                ({"content-type": "application/json; charset=utf-8; charset=utf-8"}, 415),
+                ({"content-type": "application/json; extra=1, text/html"}, 415),
+                ({"content-type": "application/json; broken"}, 415), ({"content-encoding": ""}, 415),
                 ({"authorization": "Bearer untrusted"}, 401), ({"content-length": "9" * 5000}, 413),
             ):
                 answer: Final = await setup.client.post(PATH, headers={**baseline, **extra}, content=request_body())
@@ -245,7 +350,8 @@ def test_encrypted_exact_routes_and_expiry_before_body(tmp_path: Path) -> None:
             duplicated: Final = [*baseline.items(), (DEADLINE, baseline[DEADLINE])]
             assert (await setup.client.post(PATH, headers=duplicated, content=request_body())).status_code == 400
             assert not setup.calls
-            assert (await setup.client.post(PATH, headers=setup.headers(), content=PAGE)).status_code == 200
+            utf8: Final = {**setup.headers(), "content-type": 'Application/JSON; charset="UTF-8"'}
+            assert (await setup.client.post(PATH, headers=utf8, content=PAGE)).status_code == 200
 
     asyncio.run(run())
 
@@ -274,11 +380,53 @@ def test_boundaries_count_received_bytes_including_chunked_calls(tmp_path: Path)
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("interrupt", ["disconnect", "deadline", "read_error", "cancel"])
+def test_interrupted_upload_never_spends_a_request_or_gets_a_receipt(tmp_path: Path, interrupt: str) -> None:
+    async def run() -> None:
+        async with asyncio.timeout(5), lab(tmp_path, rpm=1) as setup:
+            started: Final = asyncio.Event()
+            sent: Final = asyncio.Queue[Message]()
+
+            async def receive() -> Message:
+                if not started.is_set():
+                    started.set()
+                    return {"type": "http.request", "body": PAGE[:64], "more_body": True}
+                if interrupt == "read_error":
+                    raise OSError("private-canary")
+                if interrupt in ("deadline", "cancel"):
+                    await asyncio.Event().wait()
+                return {"type": "http.disconnect"}
+
+            scope: Final = setup.scope(250 if interrupt == "deadline" else 5000)
+            task: Final = asyncio.create_task(setup.app(scope, receive, sent.put))
+            if interrupt == "cancel":
+                await started.wait()
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                await task
+            assert started.is_set() and not setup.calls
+            if interrupt == "deadline":
+                head: Final = sent.get_nowait()
+                assert head["status"] == 408 and CALL_HEADER.lower().encode() not in dict(head["headers"])
+            else:
+                assert sent.empty()
+            await setup.platform.drain_once()
+            [refusal] = setup.platform.keeper.entries
+            assert refusal["status"] == (408 if interrupt == "deadline" else 499)
+            assert "gateway_call_id" not in refusal and "private-canary" not in json.dumps(refusal)
+            assert (await setup.client.post(PATH, headers=setup.headers(), content=PAGE)).status_code == 200
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("interrupt", ["disconnect", "deadline", "cancel"])
 def test_interrupted_keeper_has_one_refund_and_no_dispatch(tmp_path: Path, interrupt: str) -> None:
     async def run() -> None:
         keeper: Final = WaitingKeeper()
-        async with asyncio.timeout(5), lab(tmp_path, keeper=keeper, rpm=1) as setup:
+        reservation: Final = (len(PAGE) + 1) // 2 + 2048
+        async with asyncio.timeout(5), lab(tmp_path, keeper=keeper, rpm=1, tpm=reservation) as setup:
             incoming: Final = asyncio.Queue[dict[str, object]]()
             incoming.put_nowait({"type": "http.request", "body": PAGE})
             sent: Final = asyncio.Queue[dict[str, object]]()
@@ -366,6 +514,150 @@ def test_stalled_issuer_cannot_occupy_another_issuers_slots(tmp_path: Path) -> N
     asyncio.run(run())
 
 
+def test_inference_taken_during_write_refunds_the_recorded_call(tmp_path: Path) -> None:
+    async def run() -> None:
+        keeper: Final = WaitingKeeper()
+        accepted: Final = asyncio.Event()
+        closed: Final = asyncio.Event()
+
+        def stall_once() -> bytes:
+            if accepted.is_set():
+                return response()
+            accepted.set()
+            return b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{"
+
+        options: Final = lab(tmp_path, stall_once, keeper=keeper, rpm=1, tpm=6000, disconnected=closed)
+        async with asyncio.timeout(5), options as setup:
+            waiting: Final = asyncio.create_task(setup.client.post(PATH, headers=setup.headers(), content=PAGE))
+            await keeper.writing.get()
+            headers: Final = {**setup.headers(), "authorization": "Bearer " + setup.south_token}
+            south: Final = wire({**PRINTED, "metadata": {**PRINTED["metadata"], **SOUTH}})
+            other: Final = asyncio.create_task(setup.client.post(PATH, headers=headers, content=south))
+            await accepted.wait()
+            keeper.release.set()
+            denied: Final = await waiting
+            assert denied.status_code == 503 and REV_HEADER not in denied.headers and len(setup.calls) == 1
+            await setup.platform.drain_once()
+            start, final = keeper.entries
+            assert start["gateway_call_id"] == final["gateway_call_id"] == denied.headers[CALL_HEADER]
+            assert final["outcome"] == "refused" and final["status"] == 503 and final["engine_status"] is None
+            assert final["charged_day_tokens"] == final["charged_minute_tokens"] == 0
+            other.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await other
+            await closed.wait()
+            assert (await setup.client.post(PATH, headers=setup.headers(), content=PAGE)).status_code == 200
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("stage", ["write", "handshake"])
+def test_stop_while_connecting_never_exposes_the_model_key_or_body(tmp_path: Path, stage: str) -> None:
+    async def run() -> None:
+        keeper: Final = WaitingKeeper()
+        hello: Final = asyncio.Event()
+        observed: Final = asyncio.Queue[int]()
+
+        def stop(peer: ssl.SSLObject, name: str | None, context: ssl.SSLContext) -> None:
+            hello.set()
+            setup.app.stop_serving("lost worker")
+
+        async def read(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                observed.put_nowait(len(await asyncio.wait_for(reader.read(1), 1)))
+            except ConnectionError:
+                observed.put_nowait(0)
+            finally:
+                writer.close()
+
+        async with asyncio.timeout(5), lab(tmp_path, keeper=keeper) as setup, setup.outage() as (port, tls):
+            tls.sni_callback = stop
+            async with await asyncio.start_server(read, "127.0.0.1", port, ssl=tls):
+                pending: Final = asyncio.create_task(setup.client.post(PATH, headers=setup.headers(), content=PAGE))
+                await keeper.writing.get()
+                if stage == "write":
+                    setup.app.stop_serving("lost worker")
+                keeper.release.set()
+                answer: Final = await pending
+                assert hello.is_set() == (stage == "handshake")
+                if stage == "handshake":
+                    assert await observed.get() == 0
+                assert answer.status_code == 503 and REV_HEADER not in answer.headers
+                await setup.platform.drain_once()
+                start, final = keeper.entries
+                assert start["gateway_call_id"] == answer.headers[CALL_HEADER] == final["gateway_call_id"]
+                assert final["status"] == 503 and final["outcome"] == "refused"
+                assert final["charged_minute_tokens"] == final["charged_day_tokens"] == 0
+
+    asyncio.run(run())
+
+
+def test_stop_while_a_page_is_in_flight_withholds_success(tmp_path: Path) -> None:
+    async def run() -> None:
+        def reply() -> bytes:
+            setup.app.stop_serving("lost worker")
+            return response()
+
+        async with asyncio.timeout(5), lab(tmp_path, reply) as setup:
+            answer: Final = await setup.client.post(PATH, headers=setup.headers(), content=PAGE)
+            assert answer.status_code == 503 and REV_HEADER not in answer.headers and ANSWER_MARKER not in answer.text
+            await setup.platform.drain_once()
+            start, final = setup.platform.keeper.entries
+            assert start["gateway_call_id"] == answer.headers[CALL_HEADER] == final["gateway_call_id"]
+            assert len(setup.calls) == 1 and final["outcome"] == "gateway_stopped" and final["status"] == 503
+            assert final["charged_minute_tokens"] == final["charged_day_tokens"] == final["total_tokens"] == 12
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("stage", ["headers", "body", "cancel", "stop", "deadline"])
+def test_interrupted_delivery_keeps_usage_and_never_records_success(tmp_path: Path, stage: str) -> None:
+    async def run() -> None:
+        async with asyncio.timeout(5), lab(tmp_path, rpm=1) as setup:
+            uploaded: Final = asyncio.Queue[Message]()
+            uploaded.put_nowait({"type": "http.request", "body": PAGE})
+            started: Final = asyncio.Event()
+            bodies: Final = asyncio.Queue[bytes]()
+
+            async def send(message: Message) -> None:
+                if message["type"] == "http.response.start":
+                    assert message["status"] == 200
+                    started.set()
+                    if stage == "headers":
+                        raise OSError("private-canary")
+                    if stage == "stop":
+                        setup.app.stop_serving("lost worker")
+                    if stage in ("cancel", "deadline"):
+                        await asyncio.Event().wait()
+                    return
+                if stage == "body":
+                    raise OSError("private-canary")
+                bodies.put_nowait(message["body"])
+
+            scope: Final = setup.scope(600 if stage == "deadline" else 5000)
+            pending: Final = asyncio.create_task(setup.app(scope, uploaded.get, send))
+            await started.wait()
+            if stage == "cancel":
+                pending.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await pending
+            else:
+                await pending
+            assert bodies.empty() and len(setup.calls) == 1
+            await setup.platform.drain_once()
+            start, final = setup.platform.keeper.entries
+            assert start["gateway_call_id"] == final["gateway_call_id"] and final["model_revision"] == REVISION
+            assert final["engine_status"] == 200 and "private-canary" not in json.dumps(final)
+            assert final["charged_minute_tokens"] == final["charged_day_tokens"] == final["total_tokens"] == 12
+            if stage in ("headers", "body", "cancel"):
+                assert final["outcome"] == "caller_left" and final["status"] == 499
+                assert (await setup.client.post(PATH, headers=setup.headers(), content=PAGE)).status_code == 429
+            else:
+                assert final["outcome"] == ("gateway_stopped" if stage == "stop" else "timed_out")
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("interrupt", ["disconnect", "cancel", "deadline"])
 def test_interrupt_after_dispatch_closes_tls_and_preserves_estimate(tmp_path: Path, interrupt: str) -> None:
     async def run() -> None:
@@ -411,20 +703,26 @@ def test_interrupt_after_dispatch_closes_tls_and_preserves_estimate(tmp_path: Pa
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("event", ["finished_on_disconnect", "finished_after_deadline", "unexpected_error"])
+@pytest.mark.parametrize("event", [
+    "finished_on_disconnect", "finished_after_deadline", "unexpected_error", "minute_elapsed", "late_dispatch",
+])
 def test_usage_and_dispatch_survive_completion_races(event: str) -> None:
     async def run() -> None:
         platform: Final = records.PlatformRecords(
             "north", MemoryKeeper(), secrets.token_bytes(32), "k1", frozenset(), True, "start"
         )
         ledger: Final = records.Ledger({"north": platform})
-        budget: Final = limits.Limiter(lambda _: limits.Limits(1, 10_000, 10_000))
+        minute_elapsed: Final = asyncio.Event()
+        budget: Final = limits.Limiter(
+            lambda _: limits.Limits(1, 10_000, 10_000), clock=lambda: 60.0 if minute_elapsed.is_set() else 0.0,
+        )
         issuer: Final = reader_issuer(reader={**PROFILE, "fixtures": FIXTURES})
         policy: Final = ModelRules(reader_rules(issuer=issuer)).reader
         assert policy is not None
         signal: Final = asyncio.Event()
         sent: Final = asyncio.Event()
-        deadline: Final = asyncio.get_running_loop().time() + (0.25 if event == "finished_after_deadline" else 2)
+        short: Final = event in ("finished_after_deadline", "late_dispatch")
+        deadline: Final = asyncio.get_running_loop().time() + (0.25 if short else 2)
         ticket: Final = Admission(CALLER, policy.grants[CALLER], deadline, 2048)
 
         async def receive() -> Message:
@@ -434,25 +732,46 @@ def test_usage_and_dispatch_survive_completion_races(event: str) -> None:
         async def read() -> bytes:
             return PAGE
 
-        async def backend(body: bytes, begin: Callable[[], bool]) -> ReaderSuccess | ReaderFailure:
-            assert begin() and sent.is_set() and json.loads(body)["model"] == MODEL
+        async def backend(
+            body: bytes, can_send: Callable[[], bool], begin: Callable[[], None],
+        ) -> ReaderSuccess | ReaderFailure:
+            if event == "late_dispatch":
+                time.sleep(max(0, deadline - asyncio.get_running_loop().time()) + 0.002)
+            if not can_send():
+                return ReaderFailure(408, "model_server_timeout")
+            assert json.loads(body)["model"] == MODEL
+            begin()
+            assert sent.is_set()
             if event == "unexpected_error":
                 raise RuntimeError("private-canary")
-            if event == "finished_after_deadline":
+            if event == "minute_elapsed":
+                minute_elapsed.set()
+                signal.set()
+            elif event == "finished_after_deadline":
                 time.sleep(max(0, deadline - asyncio.get_running_loop().time()) + 0.002)
             else:
                 signal.set()
             return ReaderSuccess(TEXT, 8, 4)
 
-        route: Final = ReaderRoute(policy, backend, budget, ledger)
+        route: Final = ReaderRoute(policy, backend, budget, ledger, serving=lambda: True)
         result: Final = await route.handle(ticket, receive, read, sent.set)
         assert budget.open_count() == 0
         await platform.drain_once()
         start, final = platform.keeper.entries
-        if event == "unexpected_error":
+        if event == "late_dispatch":
+            assert isinstance(result, Denied) and result.status == final["status"] == 408
+            assert not sent.is_set() and final["outcome"] == "refused" and final["engine_status"] is None
+            assert final["charged_day_tokens"] == final["charged_minute_tokens"] == 0
+            budget.reserve(CALLER, 10_000)
+        elif event == "unexpected_error":
             assert isinstance(result, Response) and result.status_code == 502
             assert final["engine_status"] is None and b"private-canary" not in result.body
             assert final["charged_day_tokens"] == start["reserved_tokens"]
+        elif event == "minute_elapsed":
+            assert result is None and final["status"] == 499
+            assert final["charged_minute_tokens"] == start["reserved_tokens"]
+            assert final["charged_day_tokens"] == final["total_tokens"] == 12
+            assert final["gateway_call_id"] == start["gateway_call_id"] and final["model_revision"] == REVISION
         else:
             assert final["charged_day_tokens"] == final["charged_minute_tokens"] == final["total_tokens"] == 12
             budget.reserve(CALLER, 9988)

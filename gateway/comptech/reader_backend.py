@@ -3,12 +3,14 @@ import io
 import ipaddress
 import re
 import ssl
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from hashlib import sha256
 from typing import Final
 
+import httpcore
 import httpx
 from cryptography import x509
 from cryptography.exceptions import UnsupportedAlgorithm
@@ -18,10 +20,9 @@ from gateway.comptech import model_rules
 from gateway.comptech.answers import row_for
 from gateway.comptech.egress import address_allowed
 from gateway.comptech.engine_settings import USER_AGENT
-from gateway.comptech.reader_body import MAX_BODY_BYTES, decode_reader_json
+from gateway.comptech.reader_body import MAX_BODY_BYTES, decode_reader_json, reader_json_media
 
 MAX_REPLY_BYTES: Final = 256 * 1024
-_JSON: Final = re.compile(r'application/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?', re.ASCII)
 _REQUEST_KEYS: Final = frozenset({"model", "messages", "response_format", "max_tokens"})
 
 
@@ -98,9 +99,7 @@ def _completion(data: Mapping[str, object], model: str) -> ReaderSuccess | Reade
 
 
 def _acceptable_headers(headers: httpx.Headers) -> bool:
-    if not _JSON.fullmatch(headers.get("content-type", "").strip(" \t").lower()):
-        return False
-    if headers.get("content-encoding", "identity").lower() != "identity":
+    if not reader_json_media(headers.get("content-type"), headers.get("content-encoding")):
         return False
     if any(name.startswith("x-comptech-") for name in headers):
         return False
@@ -137,24 +136,46 @@ class ReaderBackend:
     async def ready(self) -> bool:
         match await self._request(None):
             case {"object": "list", "data": [{"object": "model", "id": name} as entry]} as reply:
-                return len(reply) == 2 and name == self.model and "error" not in entry
+                return len(reply) == len(entry) == 2 and name == self.model
             case _:
                 return False
 
     async def complete(
-        self, body: bytes, before_send: Callable[[], bool] | None = None
+        self, body: bytes, can_send: Callable[[], bool] | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> ReaderSuccess | ReaderFailure:
         if len(body) > MAX_BODY_BYTES:
             return ReaderFailure(400, "call_not_accepted")
         request: Final = await asyncio.to_thread(decode_reader_json, body)
         if request is None or request.get("model") != self.model or request.keys() - _REQUEST_KEYS:
             return ReaderFailure(400, "call_not_accepted")
-        if before_send is not None and not before_send():
-            return ReaderFailure(408, "model_server_timeout")
-        result: Final = await self._request(body)
+        result: Final = await self._request(body, can_send, on_dispatch)
         return result if isinstance(result, ReaderFailure) else _completion(result, self.model)
 
-    async def _request(self, body: bytes | None) -> Mapping[str, object] | ReaderFailure:
+    async def _request(
+        self, body: bytes | None, can_send: Callable[[], bool] | None = None,
+        on_dispatch: Callable[[], None] | None = None,
+    ) -> Mapping[str, object] | ReaderFailure:
+        handshake: Final = AsyncExitStack()
+
+        async def track_handshake(event: str, info: Mapping[str, object]) -> None:
+            if event == "connection.connect_tcp.complete":
+                stream: Final = info.get("return_value")
+                if isinstance(stream, httpcore.AsyncNetworkStream):
+                    handshake.push_async_callback(stream.aclose)
+            elif event == "connection.start_tls.complete":
+                if can_send is not None and not can_send():
+                    await handshake.aclose()
+                else:
+                    handshake.pop_all()
+
+        async def page() -> AsyncIterator[bytes]:
+            if body is None or (can_send is not None and not can_send()):
+                return
+            if on_dispatch is not None:
+                on_dispatch()
+            yield body
+
         method, path = ("GET", "models") if body is None else ("POST", "chat/completions")
         headers: Final = {
             "Accept": "application/json",
@@ -162,13 +183,18 @@ class ReaderBackend:
             "Content-Type": "application/json",
             "Authorization": f"Bearer {self._api_key}",
             "User-Agent": USER_AGENT,
+            **({"Content-Length": str(len(body))} if body is not None else {}),
         }
         timeout: Final = 5.0 if body is None else 30.0
         try:
             async with (
                 asyncio.timeout(timeout),
+                handshake,
                 httpx.AsyncClient(verify=self._tls, timeout=timeout, trust_env=False, follow_redirects=False) as client,
-                client.stream(method, f"https://{self.host}/v1/{path}", headers=headers, content=body) as response,
+                client.stream(
+                    method, f"https://{self.host}/v1/{path}", headers=headers, content=None if body is None else page(),
+                    extensions={"trace": track_handshake},
+                ) as response,
             ):
                 return await _read(response)
         except (TimeoutError, httpx.TimeoutException):

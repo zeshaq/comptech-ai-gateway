@@ -56,6 +56,7 @@ from gateway.comptech.logs import own_line
 from gateway.comptech.model_rules import ModelRules
 from gateway.comptech.reader_backend import ReaderBackend
 from gateway.comptech.reader_body import MAX_BODY_BYTES as READER_MAX_BODY_BYTES
+from gateway.comptech.reader_body import reader_json_media
 from gateway.comptech.reader_route import Admission, Denied, Interrupted, ReaderRoute, deadline_for, while_connected
 from gateway.comptech.records import Ledger
 from gateway.comptech.signin import Identity, SignIn, SignInError
@@ -252,7 +253,7 @@ class RequestFilter:
         self.limiter = limiter
         self.ledger = ledger  # records.Ledger (step 4)
         self.reader = (
-            ReaderRoute(rules.reader, reader_backend.complete, limiter, ledger)
+            ReaderRoute(rules.reader, reader_backend.complete, limiter, ledger, serving=lambda: self.ready)
             if rules.reader is not None and reader_backend is not None and ledger is not None and limiter is not None
             and reader_backend.model == rules.reader.model and reader_backend.host == rules.reader.host else None
         )
@@ -300,6 +301,10 @@ class RequestFilter:
                 except _Refusal as refusal:
                     refusal.identity = identity
                     raise
+                finally:
+                    for caller, second in counted:
+                        self.limiter.forget_request(caller, second)
+                    counted.clear()
                 if isinstance(result, Denied):
                     raise _Refusal(
                         result.status, result.message, identity, reason=result.reason, call_id=result.call_id
@@ -333,7 +338,7 @@ class RequestFilter:
             # identity is not trusted.
             signin_refusal = refusal.status in (401, 403) and refusal.reason is None
             if (self.ledger is not None and refusal.identity is not None and not signin_refusal
-                    and refusal.reason != "write_ahead_failed"):
+                    and refusal.reason != "final_queued"):
                 self.ledger.refused(refusal.identity.name, refusal.reason or _REASONS.get(refusal.status, "refused"),
                                     refusal.status, model=refusal.model, model_kind=refusal.model_kind)
             # Sign-in refusals log themselves; limit refusals are events (limits.py).
@@ -432,11 +437,14 @@ class RequestFilter:
         nothing = self.rules.nothing_allowed(identity.name)
         if nothing is not None:
             raise _rules_refusal(nothing, identity)  # before the body is read
-        content_type = (_header(scope, b"content-type") or "").split(";")[0].strip().lower()
-        if content_type != "application/json":
+        content_type: Final = _header(scope, b"content-type")
+        encoding: Final = _header(scope, b"content-encoding")
+        if self.rules.reader is not None:
+            if not reader_json_media(content_type, encoding):
+                raise _Refusal(415, "Reader requires uncompressed UTF-8 application/json.")
+        elif (content_type or "").split(";")[0].strip().lower() != "application/json":
             raise _Refusal(415, "The request body must be sent as application/json.")
-        encoding = (_header(scope, b"content-encoding") or "identity").strip().lower()
-        if encoding != "identity":
+        elif (encoding or "identity").strip().lower() != "identity":
             raise _Refusal(415, "Compressed request bodies are not accepted by this gateway.")
         declared = _header(scope, b"content-length")
         if declared is not None and (not re.fullmatch("[0-9]{1,20}", declared) or int(declared) > self.max_body_bytes):
@@ -481,7 +489,7 @@ class RequestFilter:
         if isinstance(ack, Interrupted):
             self.limiter.cancel(reservation)
             closed: Final = self.ledger.cancel_before_dispatch(reservation, ack.value)
-            reason: Final = "write_ahead_failed" if closed else "cancelled_before_dispatch"
+            reason: Final = "final_queued" if closed else "cancelled_before_dispatch"
             raise _Refusal(ack.value, "The client went away.", identity, reason=reason)
         if ack:
             return
@@ -489,7 +497,7 @@ class RequestFilter:
         if platform.refuse:
             self.limiter.cancel(reservation)
             self.ledger.keeper_refused(reservation)  # its own final record: not recorded again as a refusal
-            raise _Refusal(503, KEEPER_DOWN, identity, reason="write_ahead_failed")
+            raise _Refusal(503, KEEPER_DOWN, identity, reason="final_queued")
         from gateway.comptech.events import emit_event, utc_now_text
         import time as _time
 

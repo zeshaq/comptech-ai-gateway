@@ -91,6 +91,20 @@ def test_one_issuer_owns_each_installation_product_pair() -> None:
     assert signin.settings_problems(configured("south"), lambda _: None) == []
 
 
+def test_each_feature_has_one_application_under_its_issuer() -> None:
+    def rules(other_profile: Mapping[str, object]) -> Mapping[str, object]:
+        def grant(profile: Mapping[str, object]) -> Mapping[str, object]:
+            return {"model_kinds": ["own"], "models": [MODEL], "reader": profile}
+
+        settings: Final = {APP: grant(PROFILE), "other": grant(other_profile)}
+        return reader_rules(issuer=reader_issuer(overrides={"application_settings": settings}))
+
+    second: Final = {**PROFILE, "feature": "alternate"}
+    assert signin.settings_problems(rules(second), lambda _: None) == []
+    for invalid in (PROFILE, {**second, "product": "different"}, {**second, "installation": "different"}):
+        assert signin.settings_problems(rules(invalid), lambda _: None)
+
+
 def test_line_fixtures_must_be_bound_to_a_prepared_version_and_valid_index() -> None:
     def problems(fixture: str) -> Sequence[str]:
         reader: Final = {**PROFILE, "fixtures": {fixture: [DIGEST]}}

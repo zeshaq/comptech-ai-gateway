@@ -758,3 +758,41 @@ def test_reader_issuer_keys_cannot_be_reused_under_another_id(tmp_path: Path) ->
     second.write_text(json.dumps(jwks(public_jwk(a, "renamed", "ES256"))))
     with pytest.raises(ValueError, match="signing key"):
         signin.build_issuers(rules)
+
+
+def test_reader_rejects_ambiguous_public_key_files(tmp_path: Path) -> None:
+    from gateway.comptech import guard
+    from tests.comptech.test_reader_policy import reader_issuer, reader_rules
+
+    path: Final = tmp_path / "issuer.json"
+    key: Final = json.dumps(public_jwk(ec_key("reader-profile"), "one", "ES256"))
+    rules: Final = reader_rules(issuer=reader_issuer(overrides={"jwks_file": str(path)}))
+    valid: Final = '{"keys":[' + key + ']}'
+    path.write_text(valid)
+    assert guard.check_signin_data(rules) == []
+    assert len(signin.build_issuers(rules)) == 1
+    for ambiguous in ('{"keys":[],' + valid[1:], '{"keys":[{"kid":"other",' + key[1:] + ']}'):
+        path.write_text(ambiguous)
+        assert guard.check_signin_data(rules)
+        with pytest.raises(ValueError, match="key set"):
+            signin.build_issuers(rules)
+
+
+@pytest.mark.parametrize("invalid", [
+    {"key_ops": []}, {"key_ops": ["deriveKey"]}, {"key_ops": ["sign", "verify"]},
+    {"key_ops": ["verify", "verify"]}, {"key_ops": "verify"}, {"alg": []},
+])
+def test_reader_signing_keys_must_permit_verification_only(tmp_path: Path, invalid: Mapping[str, object]) -> None:
+    from gateway.comptech import guard
+    from tests.comptech.test_reader_policy import reader_issuer, reader_rules
+
+    path: Final = tmp_path / "issuer.json"
+    key: Final = public_jwk(ec_key("reader-profile"), "one", "ES256")
+    rules: Final = reader_rules(issuer=reader_issuer(overrides={"jwks_file": str(path)}))
+    path.write_text(json.dumps(jwks({**key, "key_ops": ["verify"]})))
+    assert guard.check_signin_data(rules) == []
+    assert len(signin.build_issuers(rules)) == 1
+    path.write_text(json.dumps(jwks({**key, **invalid})))
+    assert guard.check_signin_data(rules)
+    with pytest.raises(ValueError, match="key"):
+        signin.build_issuers(rules)

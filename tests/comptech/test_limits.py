@@ -122,7 +122,7 @@ def test_no_report_keeps_the_estimate_for_minute_and_day_and_raises_an_event(sen
     assert sent[-1]["type"] == "usage_unreported" and sent[-1]["calls"] == 1 and sent[-1]["caller"] == A
 
 
-@pytest.mark.parametrize("status", [400, 401, 403, 404, 413, 422, 429, 500, 502, 503])
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 413, 422, 429, 500, 502, 503, 504])
 def test_no_model_work_possible_gives_the_day_back(sent, status):
     """Refusals before any model work, and failures of the model server (an outage must not use up the day)."""
     lim, clock, _ = make(tpm=1000, tpd=1000)
@@ -190,6 +190,26 @@ def test_delayed_duplicate_does_not_debit_another_minute_or_the_day() -> None:
     assert refused(lim.reserve, A, 1).limit == "tokens_per_day"
 
 
+@pytest.mark.parametrize(("first", "second", "room"), [(150, 200, 1000), (200, 150, 1000), (150, 1100, 800)])
+def test_conflicts_after_midnight_only_debit_excess_over_an_expired_reservation(
+    first: int, second: int, room: int,
+) -> None:
+    lim, clock, wall = make(tpm=1000, tpd=1100, wall_start=86_399)
+    rid: Final = lim.reserve(A, 900)
+    lim.end(rid, 200)
+    clock.now += limits.REPORT_GRACE_SECONDS + limits.WINDOW_SECONDS
+    wall.now += limits.REPORT_GRACE_SECONDS + limits.WINDOW_SECONDS
+    lim.sweep()
+    attempt: Final = {"litellm_call_id": "one", "metadata": {"user_api_key_alias": A}}
+    lim.report(rid, first, record=attempt)
+    lim.report(rid, second, record=attempt)
+    lim.reserve(A, room)
+    assert refused(lim.reserve, A, 1).limit == "tokens_per_minute"
+    clock.now += limits.WINDOW_SECONDS
+    lim.reserve(A, 1100 - room)
+    assert refused(lim.reserve, A, 1).limit == "tokens_per_day"
+
+
 def test_matching_totals_on_distinct_engine_attempts_still_add() -> None:
     lim, _, _ = make(tpm=1000)
     rid: Final = lim.reserve(A, 900)
@@ -252,17 +272,17 @@ def test_invalid_reservation_cannot_rewrite_the_first_charge() -> None:
 def test_only_verified_reader_usage_can_replace_a_reader_reservation() -> None:
     lim, _, _ = make(tpm=1000, tpd=1000)
     rid: Final = lim.reserve(A, 900, reader=True)
-    lim.report(rid, 1, record={"id": "engine-report"})
+    lim.report(rid, 1, record={"id": "engine-report", "metadata": {"user_api_key_alias": A}})
     assert refused(lim.reserve, A, 101).limit == "tokens_per_minute"
     lim.report(rid, 140)
     lim.report(rid, 140)
     lim.end(rid, 200)
-    lim.report(rid, 1, record={"id": "late-report"})
+    lim.report(rid, 1, record={"id": "late-report", "metadata": {"user_api_key_alias": A}})
     lim.reserve(A, 860)
     assert refused(lim.reserve, A, 1).limit == "tokens_per_minute"
 
 
-@pytest.mark.parametrize(("status", "day_charge"), [(408, 900), (499, 900), (200, 900), (500, 0)])
+@pytest.mark.parametrize(("status", "day_charge"), [(408, 900), (504, 900), (499, 900), (200, 900), (500, 0)])
 def test_reader_without_usage_has_a_known_final_charge(status: int, day_charge: int) -> None:
     lim, clock, _ = make(tpm=1000, tpd=1000)
     rid: Final = lim.reserve(A, 900, reader=True)

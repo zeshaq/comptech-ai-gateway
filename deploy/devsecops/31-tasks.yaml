@@ -1,5 +1,7 @@
-# Reusable tasks for the DevSecOps pipeline.
-# image-gate: Syft SBOM (attached to the image in Quay) -> RHACS (primary, blocking) -> Trivy image (supplementary, report).
+# Reusable tasks for the DevSecOps pipelines in comptech-devsecops.
+# ai-gateway-sbom: Syft SBOM, attached to the image in Quay. The gateway pipeline gates images with cd-image-gate
+# (deploy/cd/15-gate-tasks.yaml) through the cluster resolver, the same Task the CD pipeline uses.
+# image-gate: only CAIDP's data-platform-devsecops still uses it. Delete it once that pipeline has moved off it.
 apiVersion: tekton.dev/v1
 kind: Task
 metadata: {name: image-gate, namespace: comptech-devsecops}
@@ -36,7 +38,11 @@ spec:
         #!/bin/sh
         set -e
         export GRPC_ENFORCE_ALPN_ENABLED=false ROX_API_TOKEN=$(cat /rox/ROX_API_TOKEN) E=$(cat /rox/ROX_CENTRAL_ENDPOINT)
-        curl -sfk -H "Authorization: Bearer $ROX_API_TOKEN" -o /tmp/roxctl "https://$E/api/cli/download/roxctl-linux" && chmod +x /tmp/roxctl
+        curl -sSfL -o /tmp/roxctl "https://mirror.openshift.com/pub/rhacs/assets/5.0.0/bin/Linux/roxctl" || { echo "ERROR: roxctl download from mirror failed (see curl error above)" >&2; exit 1; }
+        echo "b29c432b7b0e40719969ae3d9e4e202559dce6a746e5b9a62eefcd3bb788fd6b  /tmp/roxctl" | sha256sum -c - || { echo "ERROR: roxctl checksum mismatch" >&2; exit 1; }
+        [ -s /tmp/roxctl ] || { echo "ERROR: roxctl download is empty or missing" >&2; exit 1; }
+        chmod +x /tmp/roxctl
+        /tmp/roxctl version || { echo "ERROR: roxctl failed to start" >&2; exit 1; }
         R=$(workspaces.source.path)/reports/$(params.label)
         /tmp/roxctl -e "$E" image scan --image "$(params.ref)" --force -o json > $R/rhacs-scan.json || true
         /tmp/roxctl -e "$E" image scan --image "$(params.ref)" -o table --severity CRITICAL,IMPORTANT 2>/dev/null | tail -40 || true
@@ -73,6 +79,33 @@ spec:
         # Block on CRITICAL; trivyignore.yaml is the documented override
         timeout 900 trivy image --quiet --scanners vuln --severity CRITICAL --ignorefile $IGN \
           --exit-code 1 --format table $(params.ref)
+---
+apiVersion: tekton.dev/v1
+kind: Task
+metadata: {name: ai-gateway-sbom, namespace: comptech-devsecops}
+spec:
+  params: [{name: ref}, {name: label}]
+  workspaces: [{name: source}, {name: dockerconfig}]
+  stepTemplate:
+    env:
+      - {name: DOCKER_CONFIG, value: /tmp/docker}
+      - {name: HOME, value: /tmp}
+  steps:
+    - name: sbom-syft
+      image: nexus-docker.apps.ocp.comptech-lab.com/anchore/syft:v1.55.0-debug
+      computeResources: {requests: {memory: 1Gi}, limits: {memory: 4Gi}}
+      script: |
+        #!/busybox/sh
+        set -e
+        R=$(workspaces.source.path)/reports/$(params.label)
+        mkdir -p $R /tmp/docker && cp $(workspaces.dockerconfig.path)/.dockerconfigjson /tmp/docker/config.json
+        /syft scan registry:$(params.ref) -q -o spdx-json=$R/sbom.spdx.json -o syft-table=$R/sbom.txt
+        echo "SBOM packages: $(wc -l < $R/sbom.txt)"
+    - name: cosign-attach-sbom
+      image: nexus-docker.apps.ocp.comptech-lab.com/sigstore/cosign/cosign:v2.5.3
+      onError: continue
+      env: [{name: DOCKER_CONFIG, value: $(workspaces.dockerconfig.path)}]
+      args: [attach, sbom, --type, spdx, --sbom, $(workspaces.source.path)/reports/$(params.label)/sbom.spdx.json, $(params.ref)]
 ---
 apiVersion: tekton.dev/v1
 kind: Task

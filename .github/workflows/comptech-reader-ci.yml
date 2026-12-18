@@ -1,0 +1,46 @@
+name: Comptech Reader CI
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "gateway/comptech/**"
+      - "tests/comptech/**"
+      - ".github/workflows/comptech-reader-ci.yml"
+      - "pyproject.toml"
+      - "uv.lock"
+  push:
+    branches:
+      - codex/reader-gateway
+    paths:
+      - "gateway/comptech/**"
+      - "tests/comptech/**"
+      - ".github/workflows/comptech-reader-ci.yml"
+      - "pyproject.toml"
+      - "uv.lock"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: comptech-reader-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  reader-tests:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, x64, gateway-ci]
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-uv-with-retries
+        with:
+          version: "0.10.9"
+      - name: Install the locked proxy development environment
+        run: make install-proxy-dev
+      - name: Run Comptech Gateway tests
+        run: uv run --frozen pytest tests/comptech -q

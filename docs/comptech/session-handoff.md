@@ -2,32 +2,12 @@
 
 ## Resume here on 18 December 2026
 
-Use `codex/session-practices` for this checkpoint. It builds on
-`codex/reader-gateway` at `a1d594391c`. The [focused workflow](https://github.com/zeshaq/comptech-ai-gateway/actions/runs/50236513983)
-passed on that earlier revision. At closeout 110 local Reader parser
-tests passed. A fresh nonce passed when both copies agreed. A mismatch
-failed. The session changes cover project settings and documentation
+Use `codex/session-practices` for this checkpoint. It adds project settings
+and documentation to `codex/reader-gateway` at `a1d594391c`. Read the
+[owner rules](../../CLAUDE.md), [working agreement](../../AGENTS.md)
+and [roadmap](roadmap.md). Check the branch and local edits before
+choosing one outcome
 
-Before reserving a GPU, get the owner's candidate decision and compare
-the proposed model's native model list, chat and usage fields against
-the [server contract](plan-document-reader.md#resolve-the-model-server-protocol-before-using-a-gpu).
-Stop at a compatibility report if the package or native word evidence
-is missing. Do not relax the parser to accommodate a candidate
-
-The [Reader handoff](https://github.com/zeshaq/comptech-document-reader/blob/codex/session-practices/docs/handoff.md)
-and [Bengali AI handoff](https://github.com/zeshaq/comptech-bengali-ai/blob/codex/session-practices/docs/SESSION-HANDOFF.md)
-record the paired page checks. Budget each crop before the first
-request. In the offline replay each of 96 pages needed eight calls.
-The three-call example could not admit a page. The ten-call case
-started with an empty window for each page. Live limits stay unchanged
-
-Read the [owner rules](../../CLAUDE.md), [working agreement](../../AGENTS.md)
-and [roadmap](roadmap.md). Check the current branch, recent commits
-and local edits before choosing one outcome
-
-## Where to resume on 18 December 2026
-
-Start on `codex/session-practices` for this note and the project guidance.
 Fetch the latest refs first. The six foundation steps and signed Reader
 trial are already on `main` at `07886659c9`. That squash commit has the
 same tree as `fd8ddc6abb` on `codex/reader-gateway`
@@ -57,9 +37,19 @@ returning partial text. Both grants stayed revoked after a clean restart.
 The [repeat instructions](../../gateway/comptech/README.md#optional-synthetic-reader-test)
 use scripted answers and require no GPU
 
-The [isolated CI run](self-hosted-ci.md) passed 1,412 tests and skipped
-157 at `a1d594391c`. Other checks were blocked or pending. At `0ada4f62a4`,
-286 focused tests passed locally with cached Python dependencies. Repeat
+In the separate [offline replay](https://github.com/zeshaq/comptech-bengali-ai/blob/main/results/READER-BUDGET103.md),
+Reader `704f612` needed eight calls per page. All 96 pages fit an empty
+ten-call window individually. None fit the three-call example. Only 58
+transcriptions were entirely correct. Budget every crop before sending
+the first request. Usage was simulated and live limits stayed unchanged.
+See the [Reader handoff](https://github.com/zeshaq/comptech-document-reader/blob/main/docs/handoff.md)
+and [Bengali AI handoff](https://github.com/zeshaq/comptech-bengali-ai/blob/main/docs/SESSION-HANDOFF.md)
+
+The [focused workflow](https://github.com/zeshaq/comptech-ai-gateway/actions/runs/50236513983)
+passed 1,412 tests and skipped 157 at `a1d594391c`. Other checks were
+[blocked or pending](self-hosted-ci.md). At `0ada4f62a4`, 286 focused tests
+passed locally with cached Python dependencies, including 110 parser tests.
+A fresh nonce passed when both copies agreed. A mismatch failed. Repeat
 from the repository root in the test environment
 
 ```sh
@@ -82,10 +72,17 @@ Keep grants closed while reconciling calls. Restore balances or wait for
 both the rolling minute and UTC day to expire before considering reopening.
 Follow the [rollback procedure](plan-document-reader.md#commission-one-private-trial)
 
+## Before a vision trial
+
 The owner and Bengali AI still need to approve an eligible vision release.
+Compare its model list, chat replies and usage fields with the
+[server contract](plan-document-reader.md#resolve-the-model-server-protocol-before-using-a-gpu).
 Require native word positions, scores, matching copy versions and measured
-usage. Keep the text service separate and hosted fallback off. Coordinate
-one released L40S with Bengali AI only after approval. See the
+usage. Stop at a compatibility report if the package or evidence is
+missing. Do not relax the parser to accommodate a candidate
+
+Keep the text service separate and hosted fallback off. Coordinate one
+released L40S with Bengali AI only after approval. See the
 [release checks](plan-document-reader.md#done-when) and [decisions](decisions.md)
 
 ## Continuing a change

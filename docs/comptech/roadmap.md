@@ -6,13 +6,17 @@ It gets only its approved models, uses its own quota and leaves a record
 its platform can verify. Applications cannot go around the gateway to
 reach a model. Hosted access stays off
 
-**Where we are on 17 December 2026.** The six foundation steps are complete
-on the local gateway branch. They cover the restricted gateway image,
-application sign-in, limits, records, model permissions and private text
-serving. [The six-step review](plan-document-reader.md#what-the-six-steps-give-us)
+**Where we are on 18 December 2026.** The six foundation steps and the
+signed Reader trial are on `main` at `07886659c9`. The six steps cover the
+restricted gateway image, application sign-in, limits, records, model
+permissions and private text serving.
+[The six-step review](plan-document-reader.md#what-the-six-steps-give-us)
 explains the guarantees and limitations. The shipped settings still accept
 text only. The separate Reader trial uses invented pages and scripted
 answers. The [live deployment](../../README.md#licence) is a different build
+
+See the [session handoff](session-handoff.md) for the tested revisions,
+open checks and the next Gateway task
 
 ## First end-to-end milestone
 

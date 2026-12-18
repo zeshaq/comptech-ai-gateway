@@ -18,6 +18,8 @@ Docker socket access. Keep the VM patched and rebuild it if the runner or
 guest appears compromised.
 
 This focused runner does not replace the upstream LiteLLM test matrix.
-The GitHub account's Actions billing block also prevents jobs from starting,
-including jobs assigned to this runner. Resolve billing and rerun workflows
-before relying on their status checks.
+On 18 December 2026 the [Reader job](https://github.com/zeshaq/comptech-ai-gateway/actions/runs/50236513983)
+at `a1d594391c` passed 1,412 tests and skipped 157. GitHub reported a
+billing block on other checks, including
+[Semgrep](https://github.com/zeshaq/comptech-ai-gateway/actions/runs/50236514160/job/154938701623).
+Check billing and rerun blocked jobs before relying on the full suite

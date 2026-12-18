@@ -1,3 +1,31 @@
+## Comptech Gateway sessions
+
+Start with [the owner rules](CLAUDE.md), the [handoff](docs/comptech/session-handoff.md)
+and the relevant [decisions](docs/comptech/decisions.md). Check the working
+tree and use a separate feature branch. Treat status and diagnosis requests
+as read-only. Reproduce the issue or check the existing evidence, then
+rank likely causes by impact, effort and risk
+
+For each change write a short plan with numbered tasks and a test for
+each outcome. Start with a failing example, check why it failed, make the
+smallest fix and try a counterexample. Use the [acceptance cases](docs/comptech/acceptance.md)
+and preserve the existing release and security requirements
+
+Use Sol at low effort for routine work and reserve Astra for specific
+design or diagnosis questions. Keep Persistent mode off by default.
+Use one independent reviewer at a time for major decisions. Preserve
+the required Fable review at xhigh for sign-in, model rules, records and
+limits. Routine review cannot replace it
+
+Reuse focused commands and save private results for repeated checks.
+Read the summary first. Run the wider checks required for the affected
+surface. Commit verified milestones locally by named paths. Obtain
+explicit approval before pushing, publishing or deploying. Close with
+changes, tests, risks, rollback and the next decision. Update the
+handoff, roadmap and decision log when the corresponding facts change
+
+## Repository conventions
+
 Do not write comments unless they are any of:
 - absolutely necessary to explain some very complex business logic (in which case, keep it concise and clear)
 - used as an input for tools to read and act on. For example:

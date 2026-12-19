@@ -5,18 +5,22 @@ on:
     branches:
       - main
     paths:
-      - "gateway/comptech/**"
+      - "gateway/**"
       - "tests/comptech/**"
+      - "litellm/**"
       - ".github/workflows/comptech-reader-ci.yml"
+      - "Makefile"
       - "pyproject.toml"
       - "uv.lock"
   push:
     branches:
       - codex/reader-gateway
     paths:
-      - "gateway/comptech/**"
+      - "gateway/**"
       - "tests/comptech/**"
+      - "litellm/**"
       - ".github/workflows/comptech-reader-ci.yml"
+      - "Makefile"
       - "pyproject.toml"
       - "uv.lock"
   workflow_dispatch:
@@ -30,16 +34,44 @@ concurrency:
 
 jobs:
   reader-tests:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, linux, x64, gateway-ci]
+    # A pull request from a fork never reaches the self-hosted runner. It fails on a
+    # GitHub-hosted runner instead, so a skipped job cannot count as a pass.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || fromJSON('["self-hosted", "linux", "x64", "gateway-ci"]') }}
     timeout-minutes: 90
     steps:
+      - name: Refuse pull requests from forks
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        run: |
+          echo "::error::The Comptech Reader tests run only for branches in this repository. A maintainer must push the change to a branch here."
+          exit 1
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup-uv-with-retries
-        with:
-          version: "0.10.9"
+      - name: Install uv into the job's temporary folder
+        env:
+          UV_VERSION: "0.10.9"
+          UV_SHA256: "20d79708222611fa540b5c9ed84f352bcd3937740e51aacc0f8b15b271c57594"
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/uv"
+          mkdir -p "$dir"
+          curl -fsSL --retry 3 -o "$dir/uv.tar.gz" \
+            "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${UV_SHA256}  $dir/uv.tar.gz" | sha256sum --check --strict -
+          tar -xzf "$dir/uv.tar.gz" -C "$dir" --strip-components=1
+          echo "$dir" >> "$GITHUB_PATH"
+          {
+            echo "UV_CACHE_DIR=$RUNNER_TEMP/uv-cache"
+            echo "UV_PYTHON_INSTALL_DIR=$RUNNER_TEMP/uv-python"
+            echo "UV_PYTHON_PREFERENCE=only-managed"
+            echo "UV_PYTHON=3.12"
+            echo "XDG_CONFIG_HOME=$RUNNER_TEMP/config"
+          } >> "$GITHUB_ENV"
+      - name: Check the uv in use
+        run: |
+          set -euo pipefail
+          test "$(command -v uv)" = "$RUNNER_TEMP/uv/uv"
+          uv --version
       - name: Install the locked proxy development environment
         run: make install-proxy-dev
       - name: Run Comptech Gateway tests

@@ -5,8 +5,8 @@ runs on a repository-scoped Ubuntu 24.04 self-hosted runner. Its custom
 `gateway-ci` label keeps it separate from unrelated workflows. It installs
 the locked proxy development dependencies and runs `tests/comptech`.
 
-The runner executes pull requests only when their branch is in this
-repository. With the workflow unchanged, a pull request from a fork runs
+With the workflow unchanged, the runner executes pull requests only when
+their branch is in this repository, and a pull request from a fork runs
 on a GitHub-hosted machine instead and fails with a message, so the check
 never passes without the tests. A fork can edit the workflow, so this is
 not the boundary: the repository requires a maintainer to approve

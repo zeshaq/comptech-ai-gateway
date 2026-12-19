@@ -4,25 +4,9 @@ on:
   pull_request:
     branches:
       - main
-    paths:
-      - "gateway/**"
-      - "tests/comptech/**"
-      - "litellm/**"
-      - ".github/workflows/comptech-reader-ci.yml"
-      - "Makefile"
-      - "pyproject.toml"
-      - "uv.lock"
   push:
     branches:
       - codex/reader-gateway
-    paths:
-      - "gateway/**"
-      - "tests/comptech/**"
-      - "litellm/**"
-      - ".github/workflows/comptech-reader-ci.yml"
-      - "Makefile"
-      - "pyproject.toml"
-      - "uv.lock"
   workflow_dispatch:
 
 permissions:
@@ -34,8 +18,9 @@ concurrency:
 
 jobs:
   reader-tests:
-    # A pull request from a fork never reaches the self-hosted runner. It fails on a
-    # GitHub-hosted runner instead, so a skipped job cannot count as a pass.
+    # An unchanged workflow sends a pull request from a fork to a GitHub-hosted runner, where it
+    # fails, so a skipped job cannot count as a pass. A fork can edit this file, so the
+    # repository's approval rule for outside contributors is the boundary, not this line.
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || fromJSON('["self-hosted", "linux", "x64", "gateway-ci"]') }}
     timeout-minutes: 90
     steps:
@@ -75,4 +60,4 @@ jobs:
       - name: Install the locked proxy development environment
         run: make install-proxy-dev
       - name: Run Comptech Gateway tests
-        run: uv run --frozen pytest tests/comptech -q
+        run: uv run --no-sync pytest tests/comptech -q
